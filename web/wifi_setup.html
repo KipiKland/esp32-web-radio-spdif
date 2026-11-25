@@ -1,0 +1,112 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101820">
+<title>Wi-Fi setup - ESP32 Web Radio</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
+*{box-sizing:border-box}
+body{width:100%;max-width:560px;min-height:100vh;margin:0 auto;padding:24px 16px calc(24px + env(safe-area-inset-bottom))}
+h1{margin:.5rem 0;font-size:clamp(1.6rem,6vw,2rem)}
+h2{margin:0 0 .4rem;font-size:1.2rem}
+p{color:#b9c5d0;line-height:1.5}
+.card{margin-top:1.25rem;padding:1rem;background:#1b2835;border-radius:.9rem}
+.field{display:grid;gap:.45rem;margin:1rem 0}
+label{font-weight:600}
+input,select,button{box-sizing:border-box;width:100%;min-height:48px;font:inherit;font-size:16px}
+input,select{padding:.75rem;border:1px solid #536576;border-radius:.55rem;background:#101820;color:#fff}
+button{padding:.75rem 1rem;border:0;border-radius:.55rem;background:#18a878;color:#fff;font-weight:700;cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.6}
+.hint{font-size:.9rem}
+#wifiStatus{min-height:2.8em;margin-top:1rem;color:#8ce0be;line-height:1.45}
+@media(min-width:600px){body{padding-top:48px}.card{padding:1.4rem}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Connect your radio</h1>
+  <p>Choose your home Wi-Fi network so the radio can connect to the internet.</p>
+  <section class="card">
+    <h2>Wi-Fi network</h2>
+    <p>Nearby networks were scanned when the radio started. You can also enter a hidden network name.</p>
+    <div class="field">
+      <label for="wifiNetworks">Nearby networks</label>
+      <select id="wifiNetworks" aria-label="Scanned Wi-Fi networks">
+        <option value="">Loading nearby networks…</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="wifiSsid">Network name</label>
+      <input id="wifiSsid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="Enter Wi-Fi name">
+    </div>
+    <div class="field">
+      <label for="wifiPassword">Password</label>
+      <input id="wifiPassword" type="password" maxlength="64" autocomplete="current-password" placeholder="Leave blank for an open network">
+    </div>
+    <button id="wifiConnect" type="button">Save and connect</button>
+    <div id="wifiStatus" role="status" aria-live="polite"></div>
+  </section>
+  <p class="hint">During setup, your phone connects to the radio’s temporary open hotspot. Credentials are sent over this local connection.</p>
+</main>
+<script>
+const wifiStatus=document.querySelector("#wifiStatus");
+const networks=document.querySelector("#wifiNetworks");
+const ssidInput=document.querySelector("#wifiSsid");
+async function loadNearbyNetworks(){
+  const response=await fetch("/api/wifi/scan");
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Could not load nearby networks");
+  networks.replaceChildren(new Option("Choose a network",""));
+  result.networks.forEach(network=>{
+    networks.add(new Option(`${network.ssid} (${network.rssi} dBm)${network.open?" - open":""}`,network.ssid));
+  });
+  wifiStatus.textContent=result.networks.length
+    ?"Choose a scanned network or type its name."
+    :"No networks found at startup; type the network name manually.";
+}
+networks.onchange=event=>{
+  if(event.target.value)ssidInput.value=event.target.value;
+};
+document.querySelector("#wifiConnect").onclick=async()=>{
+  const button=document.querySelector("#wifiConnect");
+  button.disabled=true;
+  wifiStatus.textContent="Starting connection…";
+  try{
+    const response=await fetch("/api/wifi",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ssid:ssidInput.value.trim(),password:document.querySelector("#wifiPassword").value})});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not save Wi-Fi credentials");
+    document.querySelector("#wifiPassword").value="";
+    wifiStatus.textContent="Connecting to Wi-Fi…";
+    for(let attempt=0;attempt<24;attempt++){
+      await new Promise(resolve=>setTimeout(resolve,1000));
+      try{
+        const stateResponse=await fetch("/api/wifi/status");
+        if(!stateResponse.ok)continue;
+        const state=await stateResponse.json();
+        if(state.connected){
+          wifiStatus.textContent=`Connected. Device IP: ${state.ip}. The radio is rebooting; reconnect your phone to your home Wi-Fi.`;
+          return;
+        }
+        if(!state.connecting){
+          wifiStatus.textContent=state.error||"Connection failed. Check the password and try again.";
+          return;
+        }
+      }catch(error){
+        wifiStatus.textContent="The radio changed networks. Reconnect your phone to Wi-Fi to continue.";
+        return;
+      }
+    }
+    wifiStatus.textContent="Still connecting. If this page disconnects, join your home Wi-Fi and check the device IP in Serial Monitor.";
+  }catch(error){
+    wifiStatus.textContent=error.message;
+  }finally{
+    button.disabled=false;
+  }
+};
+loadNearbyNetworks().catch(error=>{wifiStatus.textContent=error.message;});
+</script>
+</body>
+</html>

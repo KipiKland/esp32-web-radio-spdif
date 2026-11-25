@@ -1,0 +1,3231 @@
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <time.h>
+#include <esp_sntp.h>
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <new>
+#include <LittleFS.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include "radio_web_page.h"
+#include "codec_icons.h"
+
+// Affichage et tactile avant Audio.h
+#define LILYGO_LGFX_USE_T_DISPLAY_S3
+#include <LilyGo_LovyanGFX.h>
+#include <TouchDrvCST.hpp>
+#include <Audio.h>
+
+// ==========================================
+// WIFI CONFIGURATION
+// ==========================================
+constexpr char DEFAULT_DEVICE_HOSTNAME[] = "esp32s3-webradio";
+char deviceHostname[32] = "esp32s3-webradio";
+constexpr char WIFI_SETUP_SSID[] = "ESP32-Radio-Setup";
+
+// ==========================================
+// NTP - EUROPE/ZURICH
+// ==========================================
+const char* TZ_INFO = "CET-1CEST,M3.5.0,M10.5.0/3";
+struct TimeZoneOption {
+    const char* label;
+    const char* posixRule;
+};
+
+const TimeZoneOption TIME_ZONE_OPTIONS[] = {
+    {"UTC-10:00 | Honolulu, Hawaii", "HST10"},
+    {"UTC-09:00 / -08:00 | Anchorage, Alaska", "AKST9AKDT,M3.2.0,M11.1.0"},
+    {"UTC-08:00 / -07:00 | Los Angeles, Vancouver (Pacific)", "PST8PDT,M3.2.0,M11.1.0"},
+    {"UTC-07:00 / -06:00 | Denver, Edmonton (Mountain)", "MST7MDT,M3.2.0,M11.1.0"},
+    {"UTC-07:00 | Phoenix, Arizona", "MST7"},
+    {"UTC-06:00 / -05:00 | Chicago, Winnipeg (Central)", "CST6CDT,M3.2.0,M11.1.0"},
+    {"UTC-05:00 / -04:00 | New York, Toronto (Eastern)", "EST5EDT,M3.2.0,M11.1.0"},
+    {"UTC-03:00 | Sao Paulo, Brazil", "BRT3"},
+    {"UTC+00:00 | Coordinated Universal Time (UTC)", "UTC0"},
+    {"UTC+00:00 / +01:00 | London, United Kingdom", "GMT0BST,M3.5.0/1,M10.5.0/2"},
+    {"UTC+01:00 / +02:00 | Central Europe (Zurich, Paris, Berlin) - default", TZ_INFO},
+    {"UTC+02:00 / +03:00 | Eastern Europe (Athens, Helsinki)", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
+    {"UTC+02:00 | Johannesburg, South Africa", "SAST-2"},
+    {"UTC+03:00 | Moscow, Russia", "MSK-3"},
+    {"UTC+04:00 | Dubai, United Arab Emirates", "GST-4"},
+    {"UTC+05:30 | India", "IST-5:30"},
+    {"UTC+07:00 | Bangkok, Thailand", "ICT-7"},
+    {"UTC+08:00 | Beijing, Singapore, Hong Kong", "CST-8"},
+    {"UTC+08:00 | Perth, Australia", "AWST-8"},
+    {"UTC+09:00 | Tokyo, Seoul", "JST-9"},
+    {"UTC+09:30 / +10:30 | Adelaide, Australia", "ACST-9:30ACDT,M10.1.0,M4.1.0/3"},
+    {"UTC+10:00 / +11:00 | Sydney, Australia", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
+    {"UTC+12:00 / +13:00 | Auckland, New Zealand", "NZST-12NZDT,M9.5.0,M4.1.0/3"}
+};
+constexpr size_t TIME_ZONE_OPTION_COUNT =
+    sizeof(TIME_ZONE_OPTIONS) / sizeof(TIME_ZONE_OPTIONS[0]);
+constexpr size_t NTP_SERVER_COUNT = 3;
+constexpr size_t NTP_SERVER_MAX_LENGTH = 253;
+using NtpServerName = char[NTP_SERVER_MAX_LENGTH + 1];
+// lwIP retains hostname pointers. Stage web edits separately from the active list.
+NtpServerName ntpServerLists[2][NTP_SERVER_COUNT] = {};
+NtpServerName* ntpServers = ntpServerLists[0];
+const NtpServerName* activeNtpServers = nullptr;
+struct NtpSyncRecord {
+    uint32_t count;
+    time_t time;
+    char server[NTP_SERVER_MAX_LENGTH + IPADDR_STRLEN_MAX + 4];
+};
+NtpSyncRecord lastNtpSync = {};
+portMUX_TYPE ntpSyncMux = portMUX_INITIALIZER_UNLOCKED;
+char configuredTimeZone[64] = "";
+
+// The decoder handles AAC/MP3 streams; this library does not support ALAC.
+// Replace these URLs with preferred public radio streams.
+struct RadioStation {
+    uint32_t id;
+    char name[48];
+    char url[256];
+};
+
+constexpr size_t MAX_RADIO_STATIONS = 64;
+constexpr size_t MAX_RADIO_ICON_BYTES = 256 * 1024;
+constexpr struct {
+    uint32_t id;
+    const char* name;
+    const char* url;
+} DEFAULT_RADIO_STATIONS[] = {
+    {1, "Groove Salad [AAC128]", "https://ice1.somafm.com/groovesalad-128-aac"},
+    {2, "Drone Zone [MP3128]", "https://ice1.somafm.com/dronezone-128-mp3"},
+    {3, "FIP Electro [AAC192]", "https://icecast.radiofrance.fr/fipelectro-hifi.aac"},
+    {4, "Lounge Radio [OGG128]", "https://player.streamhosting.ch/lounge128.ogg"},
+    {5, "Space Station Soma [MP3128]", "https://ice1.somafm.com/spacestation-128-mp3"}
+};
+
+using StationList = std::unique_ptr<RadioStation[]>;
+StationList radioStations;
+size_t radioStationCount = 0;
+uint32_t nextRadioStationId = 6;
+bool radioIconCacheReady = false;
+WebServer radioWebServer(80);
+File radioIconUploadFile;
+bool radioIconUploadStarted = false;
+uint32_t radioIconUploadStationId = 0;
+size_t radioIconUploadBytes = 0;
+bool radioIconUploadFailed = false;
+String radioIconUploadError;
+DNSServer wifiDnsServer;
+bool wifiDnsActive = false;
+
+struct NearbyWiFiNetwork {
+    char ssid[33];
+    int32_t rssi;
+    bool open;
+};
+
+constexpr size_t MAX_NEARBY_WIFI_NETWORKS = 40;
+NearbyWiFiNetwork nearbyWiFiNetworks[MAX_NEARBY_WIFI_NETWORKS] = {};
+size_t nearbyWiFiNetworkCount = 0;
+bool nearbyWiFiScanComplete = false;
+
+// ==========================================
+// HARDWARE
+// ==========================================
+LilyGo_T_Display_S3 display;
+LGFX_Sprite mainTextSprite(&display);
+LGFX_Sprite wifiTopBarSprite(&display);
+TouchDrvCSTXXX touch;
+Audio radioAudio(I2S_NUM_1);
+bool mainTextSpriteReady = false;
+bool wifiTopBarSpriteReady = false;
+
+// Touch I2C
+constexpr int TOUCH_SDA = 18;
+constexpr int TOUCH_SCL = 17;
+constexpr int TOUCH_IRQ = 16;
+constexpr int TOUCH_RST = 21;
+
+// WM8805 I2S
+constexpr int PIN_MCLK  = 1;
+constexpr int PIN_LRCK  = 2;
+constexpr int PIN_BCLK  = 10;
+constexpr int PIN_SDATA = 11;
+
+// ==========================================
+// RADIO / AUDIO STATE
+// ==========================================
+bool audioInitialized = false;
+constexpr size_t NO_STATION = SIZE_MAX;
+size_t requestedStationIndex = NO_STATION;
+int selectedStationIndex = -1;
+bool radioPlaybackScreenPending = false;
+uint32_t lastRadioAttempt = 0;
+uint32_t lastAudioInfoDraw = 0;
+uint32_t lastAudioBufferBarUpdate = 0;
+constexpr uint32_t RADIO_RETRY_MS = 15000;
+constexpr uint32_t AUDIO_BUFFER_BAR_UPDATE_MS = 250;
+
+char streamStationName[64] = "";
+char trackArtist[64] = "";
+char trackTitle[96] = "";
+char radioStatus[48] = "Waiting for WiFi";
+char headerClockText[24] = "NTP...";
+char codecBadgeText[20] = "WAIT";
+uint16_t codecBadgeColor = 0x4208;
+bool codecBadgeLocked = false;
+bool codecBadgeDirty = true;
+enum class CodecBadgeIcon : uint8_t {
+    NONE,
+    AAC,
+    OGG,
+    MP3
+};
+CodecBadgeIcon codecBadgeIcon = CodecBadgeIcon::NONE;
+uint32_t audioBufferSmoothedBitrate = 0;
+int audioBufferBarFillWidth = -1;
+uint16_t audioBufferBarFillColor = TFT_BLACK;
+bool audioBufferBarVisible = false;
+
+portMUX_TYPE audioInfoMux = portMUX_INITIALIZER_UNLOCKED;
+char pendingStationName[64] = "";
+char pendingStreamTitle[128] = "";
+bool pendingStationNameUpdate = false;
+bool pendingStreamTitleUpdate = false;
+
+// ==========================================
+// SYSTEM STATE
+// ==========================================
+bool wifiConnected = false;
+bool ntpConfigured = false;
+bool touchInitialized = false;
+bool wifiAPActive = false;
+bool wifiCredentialsConfigured = false;
+bool wifiProvisioningConnectPending = false;
+bool wifiProvisioningConnectInProgress = false;
+uint32_t wifiProvisioningConnectAt = 0;
+uint32_t wifiProvisioningConnectStartedAt = 0;
+uint32_t wifiProvisioningRestartAt = 0;
+const char* wifiProvisioningError = nullptr;
+uint32_t deviceHostnameRestartAt = 0;
+bool wifiResetConfirmationVisible = false;
+bool wifiResetFailed = false;
+char configuredWiFiSSID[33] = "";
+char configuredWiFiPassword[65] = "";
+char pendingWiFiSSID[33] = "";
+char pendingWiFiPassword[65] = "";
+
+// Ecran courant
+enum ScreenMode {
+    SCREEN_MAIN,
+    SCREEN_MENU,
+    SCREEN_WIFI_SETUP
+};
+
+ScreenMode currentScreen = SCREEN_MAIN;
+
+volatile uint8_t wifiLastReason = 0;
+volatile uint8_t wifiEventState = 0;
+
+uint32_t lastWifiCheck = 0;
+uint32_t lastWifiAttempt = 0;
+uint32_t lastWifiDraw = 0;
+uint32_t lastClockDraw = 0;
+uint32_t lastLog = 0;
+uint32_t lastTouchCheck = 0;
+uint32_t lastNtpAttempt = 0;
+
+constexpr uint32_t WIFI_RETRY_MS = 15000;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
+constexpr uint32_t NTP_RETRY_MS = 30000;
+constexpr size_t MENU_VISIBLE_STATIONS = 3;
+constexpr int MENU_CARD_X = 16;
+constexpr int MENU_CARD_STRIDE = 96;
+constexpr int MENU_CARD_Y = 55;
+constexpr int MENU_CARD_SIZE = 82;
+constexpr int WIFI_SETUP_BUTTON_X = 114;
+constexpr int WIFI_SETUP_BUTTON_Y = 38;
+constexpr int WIFI_SETUP_BUTTON_SIZE = 92;
+constexpr int WIFI_RESET_DIALOG_X = 28;
+constexpr int WIFI_RESET_DIALOG_Y = 45;
+constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
+constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
+constexpr int MENU_TILE_HEIGHT = 170 - MENU_CARD_Y;
+constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
+constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
+constexpr int RADIO_ICON_SIZE = 64;
+constexpr int MAIN_ICON_Y = 31;
+constexpr int MAIN_ICON_SIZE = 139;
+constexpr int MAIN_ICON_X = 320 - MAIN_ICON_SIZE;
+constexpr int AUDIO_BUFFER_BAR_X = 100;
+constexpr int AUDIO_BUFFER_BAR_Y = 129;
+constexpr int AUDIO_BUFFER_BAR_WIDTH = 52;
+constexpr int AUDIO_BUFFER_BAR_HEIGHT = 4;
+constexpr uint16_t AUDIO_BUFFER_BAR_TRACK_COLOR = 0x422A;
+constexpr uint16_t AUDIO_BUFFER_BAR_SAFE_COLOR = 0x36A4;
+constexpr float AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS = 10.0f;
+constexpr float AUDIO_BUFFER_BAR_WARNING_SECONDS = 2.0f;
+constexpr float AUDIO_BUFFER_BAR_SAFE_SECONDS = 5.0f;
+constexpr int MAIN_TEXT_X = 10;
+constexpr int MAIN_TEXT_WIDTH = MAIN_ICON_X - MAIN_TEXT_X;
+constexpr int MAIN_TEXT_HEIGHT = 20;
+constexpr int MARQUEE_GAP = 24;
+constexpr uint32_t MARQUEE_START_DELAY_MS = 900;
+constexpr uint32_t MARQUEE_STEP_MS = 40;
+constexpr int MENU_SWIPE_THRESHOLD = 30;
+
+struct MarqueeLine {
+    char text[128] = "";
+    int32_t textWidth = 0;
+    int32_t offset = 0;
+    uint32_t nextStep = 0;
+    bool initialized = false;
+};
+
+MarqueeLine radioMarquee;
+MarqueeLine artistMarquee;
+MarqueeLine titleMarquee;
+LGFX_Sprite menuTileSprites[MENU_TILE_CACHE_SIZE];
+LGFX_Sprite menuCarouselFrame;
+int menuTileStationIndices[MENU_TILE_CACHE_SIZE] =
+    {-1, -1, -1, -1, -1, -1};
+uint32_t menuTileStationIds[MENU_TILE_CACHE_SIZE] = {};
+bool menuTileSelected[MENU_TILE_CACHE_SIZE] = {};
+bool menuTileCacheReady = false;
+bool menuCarouselFrameReady = false;
+int menuDisplayedPage = -1;
+
+// ==========================================
+// TOUCH HOME BUTTON
+// ==========================================
+bool homePending = false;
+uint32_t lastHomeToggle = 0;
+size_t menuFirstStation = 0;
+bool menuTouchActive = false;
+bool menuTouchMoved = false;
+bool menuIgnoreTouchUntilRelease = false;
+bool wifiSetupTouchActive = false;
+uint16_t menuTouchStartX = 0;
+uint16_t menuTouchStartY = 0;
+uint16_t menuTouchLastX = 0;
+uint32_t menuTouchStartAt = 0;
+uint32_t menuTouchLastSampleAt = 0;
+float menuScrollPositionPx = 0.0f;
+float menuTouchStartScrollPx = 0.0f;
+float menuScrollVelocity = 0.0f;
+float menuSnapTargetPx = 0.0f;
+uint32_t menuMotionLastAt = 0;
+bool menuMotionActive = false;
+bool menuSnapActive = false;
+
+constexpr uint32_t TOUCH_SCAN_MS = 40;
+constexpr uint32_t TOUCH_DEBOUNCE_MS = 450;
+
+// Callback du bouton tactile Home
+void onHomeButton(void* userData) {
+    (void)userData;
+    homePending = true;
+}
+
+void getScreenTouchPosition(const TouchPoints& points,
+                            uint16_t& screenX,
+                            uint16_t& screenY) {
+    const TouchPoint& point = points.getPoint(0);
+    const uint16_t screenHeight =
+        static_cast<uint16_t>(display.height());
+    screenX = point.y;
+    screenY = point.x < screenHeight
+        ? screenHeight - 1 - point.x
+        : 0;
+}
+
+// ==========================================
+// WIFI EVENTS
+// ==========================================
+void onWifiEvent(WiFiEvent_t event,
+                 WiFiEventInfo_t info) {
+
+    switch (event) {
+
+        case ARDUINO_EVENT_WIFI_STA_START:
+            wifiEventState = 1;
+            Serial.println("[WiFi] Radio started");
+            break;
+
+        case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+            wifiEventState = 2;
+            wifiLastReason = 0;
+            Serial.println("[WiFi] Associated");
+            break;
+
+        case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+            wifiEventState = 3;
+            wifiLastReason = 0;
+            Serial.println("[WiFi] Got IP");
+            break;
+
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            wifiEventState = 4;
+            wifiLastReason =
+                info.wifi_sta_disconnected.reason;
+
+            Serial.printf(
+                "[WiFi] Disconnected: %u\n",
+                wifiLastReason
+            );
+            break;
+
+        default:
+            break;
+    }
+}
+
+// ==========================================
+// WIFI SIGNAL - 5 LEVELS
+// ==========================================
+int getWifiLevel(int rssi) {
+
+    if (rssi >= -50) return 5;
+    if (rssi >= -60) return 4;
+    if (rssi >= -67) return 3;
+    if (rssi >= -75) return 2;
+    if (rssi >= -85) return 1;
+
+    return 0;
+}
+
+// ==========================================
+// WIFI INDICATOR
+// ==========================================
+enum TopBarInk : uint8_t { BarBlack, BarCyan, BarWhite, BarGreen, BarGrey };
+constexpr uint16_t TOP_BAR_COLORS[] = {
+    TFT_BLACK, TFT_CYAN, TFT_WHITE, TFT_GREEN, TFT_DARKGREY
+};
+
+void drawTopBar() {
+    constexpr int WIFI_BARS_X = 290;
+    constexpr int WIFI_BAR_WIDTH = 4;
+    constexpr int WIFI_BAR_STRIDE = 6;
+    constexpr int WIFI_BAR_HEIGHTS[5] = {4, 7, 10, 13, 16};
+
+    LGFX_Sprite* frame = wifiTopBarSpriteReady
+        ? &wifiTopBarSprite
+        : nullptr;
+    const auto ink = [frame](TopBarInk index) -> uint16_t {
+        return frame ? static_cast<uint16_t>(index) : TOP_BAR_COLORS[index];
+    };
+    if (frame) {
+        frame->fillSprite(ink(BarBlack));
+    } else {
+        display.fillRect(0, 0, 320, 30, TFT_BLACK);
+    }
+
+    LovyanGFX* canvas = frame
+        ? static_cast<LovyanGFX*>(frame)
+        : &display;
+    canvas->setFont(&lgfx::fonts::Font2);
+    canvas->setTextSize(1);
+    canvas->setTextColor(ink(BarCyan), ink(BarBlack));
+    canvas->drawString(headerClockText, 10, 8);
+
+    const bool connected = WiFi.status() == WL_CONNECTED;
+    int level = 0;
+    if (connected) {
+        const int rssi = WiFi.RSSI();
+        char signalStrength[16];
+        snprintf(signalStrength, sizeof(signalStrength), "%d dBm", rssi);
+        const IPAddress ip = WiFi.localIP();
+        char address[16];
+        snprintf(address, sizeof(address), "%u.%u.%u.%u",
+                 ip[0], ip[1], ip[2], ip[3]);
+
+        const int addressX = 22 + canvas->textWidth(headerClockText);
+        const int signalX =
+            WIFI_BARS_X - canvas->textWidth(signalStrength) - 8;
+        const int addressWidth = signalX - addressX - 8;
+        if (addressWidth > 0) {
+            canvas->setTextColor(ink(BarWhite), ink(BarBlack));
+            canvas->setClipRect(addressX, 0, addressWidth, 30);
+            canvas->drawString(address, addressX, 8);
+            canvas->clearClipRect();
+        }
+        canvas->setTextColor(ink(BarGreen), ink(BarBlack));
+        canvas->drawString(signalStrength, signalX, 8);
+        level = getWifiLevel(rssi);
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        const int x = WIFI_BARS_X + i * WIFI_BAR_STRIDE;
+        const int height = WIFI_BAR_HEIGHTS[i];
+        const uint16_t color = ink(i < level ? BarGreen : BarGrey);
+        canvas->fillRect(
+            x, 26 - height, WIFI_BAR_WIDTH, height, color);
+    }
+
+    if (frame) {
+        frame->pushSprite(&display, 0, 0);
+    }
+}
+
+void drawWifiStatus() {
+    drawTopBar();
+}
+
+// ==========================================
+// DATE / TIME - HEADER
+// ==========================================
+void drawClock() {
+
+    static char lastDisplayed[24] = "";
+    char currentDisplay[24];
+
+    struct tm timeInfo;
+
+    if (!getLocalTime(&timeInfo, 0)) {
+        snprintf(currentDisplay,
+                 sizeof(currentDisplay),
+                 "NTP...");
+    } else {
+        strftime(
+            currentDisplay,
+            sizeof(currentDisplay),
+            "%d.%m.%y %H:%M",
+            &timeInfo
+        );
+    }
+
+    if (strcmp(currentDisplay, lastDisplayed) == 0) {
+        return;
+    }
+
+    strcpy(lastDisplayed, currentDisplay);
+    snprintf(headerClockText, sizeof(headerClockText), "%s", currentDisplay);
+    drawTopBar();
+}
+
+// ==========================================
+// MAIN SCREEN STATUS
+// ==========================================
+void showStatus(const char* message,
+                uint16_t color) {
+
+    if (currentScreen != SCREEN_MAIN) return;
+
+    display.fillRect(10, 145, MAIN_ICON_X - 10, 20, TFT_BLACK);
+    display.setTextColor(color, TFT_BLACK);
+    display.setClipRect(10, 145, MAIN_ICON_X - 10, 20);
+    display.drawString(message, 10, 146);
+    display.clearClipRect();
+}
+
+void drawMainScreen();
+void drawWiFiSetupScreen();
+bool radioIsPlaying();
+void getStationInitials(const char* name, char initials[3]);
+void drawStationArtwork(uint32_t stationId, int x, int y, int size);
+void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
+                        int x, int y, int size);
+void resetCodecBadge();
+void invalidateMenuTileCache();
+
+void setRadioStatus(const char* message) {
+    snprintf(radioStatus, sizeof(radioStatus), "%s", message);
+
+    if (currentScreen == SCREEN_MAIN) {
+        showStatus(radioStatus, TFT_YELLOW);
+    }
+}
+
+void onAudioInfo(Audio::msg_t message) {
+    if (message.e == Audio::evt_name && message.msg) {
+        char stationName[sizeof(pendingStationName)] = {};
+        snprintf(stationName, sizeof(stationName),
+                 "%s", message.msg);
+
+        portENTER_CRITICAL(&audioInfoMux);
+        memcpy(pendingStationName, stationName, sizeof(stationName));
+        pendingStationNameUpdate = true;
+        portEXIT_CRITICAL(&audioInfoMux);
+    } else if (message.e == Audio::evt_streamtitle && message.msg) {
+        char streamTitle[sizeof(pendingStreamTitle)] = {};
+        snprintf(streamTitle, sizeof(streamTitle),
+                 "%s", message.msg);
+
+        portENTER_CRITICAL(&audioInfoMux);
+        memcpy(pendingStreamTitle, streamTitle, sizeof(streamTitle));
+        pendingStreamTitleUpdate = true;
+        portEXIT_CRITICAL(&audioInfoMux);
+    }
+}
+
+void updateAudioMetadata() {
+    char stationName[sizeof(pendingStationName)];
+    char streamTitle[sizeof(pendingStreamTitle)];
+    bool stationNameUpdated;
+    bool streamTitleUpdated;
+
+    portENTER_CRITICAL(&audioInfoMux);
+    stationNameUpdated = pendingStationNameUpdate;
+    streamTitleUpdated = pendingStreamTitleUpdate;
+
+    if (stationNameUpdated) {
+        snprintf(stationName, sizeof(stationName), "%s",
+                 pendingStationName);
+        pendingStationNameUpdate = false;
+    }
+    if (streamTitleUpdated) {
+        snprintf(streamTitle, sizeof(streamTitle), "%s",
+                 pendingStreamTitle);
+        pendingStreamTitleUpdate = false;
+    }
+    portEXIT_CRITICAL(&audioInfoMux);
+
+    if (stationNameUpdated) {
+        snprintf(streamStationName, sizeof(streamStationName), "%s",
+                 stationName);
+    }
+
+    if (streamTitleUpdated) {
+        const char* separator = strstr(streamTitle, " - ");
+        if (separator) {
+            size_t artistLength = separator - streamTitle;
+            if (artistLength >= sizeof(trackArtist)) {
+                artistLength = sizeof(trackArtist) - 1;
+            }
+            memcpy(trackArtist, streamTitle, artistLength);
+            trackArtist[artistLength] = '\0';
+            snprintf(trackTitle, sizeof(trackTitle), "%s",
+                     separator + 3);
+        } else {
+            trackArtist[0] = '\0';
+            snprintf(trackTitle, sizeof(trackTitle), "%s", streamTitle);
+        }
+    }
+}
+
+void clearAudioBufferBar(bool forceRedraw) {
+    if (audioBufferBarVisible || forceRedraw) {
+        display.fillRect(
+            AUDIO_BUFFER_BAR_X, AUDIO_BUFFER_BAR_Y,
+            AUDIO_BUFFER_BAR_WIDTH, AUDIO_BUFFER_BAR_HEIGHT,
+            TFT_BLACK);
+    }
+    audioBufferBarVisible = false;
+    audioBufferBarFillWidth = -1;
+    audioBufferBarFillColor = TFT_BLACK;
+}
+
+void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
+    if (currentScreen != SCREEN_MAIN) return;
+    if (!forceRedraw &&
+        now - lastAudioBufferBarUpdate < AUDIO_BUFFER_BAR_UPDATE_MS) {
+        return;
+    }
+    lastAudioBufferBarUpdate = now;
+
+    const bool shouldShow =
+        selectedStationIndex >= 0 &&
+        codecBadgeIcon != CodecBadgeIcon::NONE;
+    const uint32_t capacity = radioAudio.getInBufferSize();
+    if (!shouldShow || capacity == 0) {
+        audioBufferSmoothedBitrate = 0;
+        clearAudioBufferBar(forceRedraw);
+        return;
+    }
+
+    const uint32_t reportedBitrate = radioAudio.getBitRate();
+    if (reportedBitrate > 0) {
+        audioBufferSmoothedBitrate = audioBufferSmoothedBitrate == 0
+            ? reportedBitrate
+            : static_cast<uint32_t>(
+                  (static_cast<uint64_t>(audioBufferSmoothedBitrate) * 7 +
+                   reportedBitrate) / 8);
+    }
+
+    if (audioBufferSmoothedBitrate == 0) {
+        clearAudioBufferBar(forceRedraw);
+        return;
+    }
+
+    const uint32_t filled = min(radioAudio.inBufferFilled(), capacity);
+    const float bufferedSeconds =
+        (static_cast<float>(filled) * 8.0f) /
+        static_cast<float>(audioBufferSmoothedBitrate);
+    const float scale = min(
+        bufferedSeconds, AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS);
+    const int fillWidth = static_cast<int>(
+        scale * AUDIO_BUFFER_BAR_WIDTH /
+        AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS);
+    const uint16_t fillColor =
+        bufferedSeconds < AUDIO_BUFFER_BAR_WARNING_SECONDS
+            ? TFT_RED
+            : bufferedSeconds < AUDIO_BUFFER_BAR_SAFE_SECONDS
+                ? TFT_ORANGE
+                : AUDIO_BUFFER_BAR_SAFE_COLOR;
+
+    if (!forceRedraw &&
+        audioBufferBarVisible &&
+        fillWidth == audioBufferBarFillWidth &&
+        fillColor == audioBufferBarFillColor) {
+        return;
+    }
+
+    display.fillRect(
+        AUDIO_BUFFER_BAR_X, AUDIO_BUFFER_BAR_Y,
+        AUDIO_BUFFER_BAR_WIDTH, AUDIO_BUFFER_BAR_HEIGHT,
+        AUDIO_BUFFER_BAR_TRACK_COLOR);
+    if (fillWidth > 0) {
+        display.fillRect(
+            AUDIO_BUFFER_BAR_X, AUDIO_BUFFER_BAR_Y,
+            static_cast<uint32_t>(fillWidth), AUDIO_BUFFER_BAR_HEIGHT,
+            fillColor);
+    }
+    audioBufferBarFillWidth = fillWidth;
+    audioBufferBarFillColor = fillColor;
+    audioBufferBarVisible = true;
+}
+
+void drawAudioInfo() {
+    constexpr uint16_t BITRATES[] = {32, 64, 128, 160, 192, 224, 320};
+    if (!codecBadgeLocked && selectedStationIndex >= 0) {
+        const char* codec = radioAudio.getCodecname();
+        if (codec && codec[0] && strcmp(codec, "unknown") != 0) {
+            uint16_t color = 0x4208;
+            CodecBadgeIcon icon = CodecBadgeIcon::NONE;
+            if (strcmp(codec, "MP3") == 0) {
+                color = TFT_BLUE;
+                icon = CodecBadgeIcon::MP3;
+            } else if (strcmp(codec, "AAC") == 0 ||
+                       strcmp(codec, "M4A") == 0) {
+                color = 0x781F;
+                icon = CodecBadgeIcon::AAC;
+            } else if (strcmp(codec, "FLAC") == 0) {
+                color = TFT_DARKGREEN;
+            } else if (strcmp(codec, "OPUS") == 0) {
+                color = TFT_CYAN;
+            } else if (strcmp(codec, "VORBIS") == 0 ||
+                       strcmp(codec, "OGG") == 0) {
+                color = TFT_ORANGE;
+                icon = CodecBadgeIcon::OGG;
+            }
+
+            char updatedText[sizeof(codecBadgeText)];
+            const uint32_t bitrate =
+                static_cast<uint32_t>(radioAudio.getBitRate() / 1000);
+            uint16_t shownBitrate = 0;
+            if (bitrate > 0) {
+                uint32_t nearestDistance = UINT32_MAX;
+                for (uint16_t option : BITRATES) {
+                    const uint32_t distance = bitrate > option
+                        ? bitrate - option
+                        : option - bitrate;
+                    if (distance < nearestDistance) {
+                        nearestDistance = distance;
+                        shownBitrate = option;
+                    }
+                }
+            }
+
+            if (shownBitrate) {
+                if (icon == CodecBadgeIcon::NONE) {
+                    snprintf(updatedText, sizeof(updatedText), "%s%u",
+                             codec, shownBitrate);
+                } else {
+                    snprintf(updatedText, sizeof(updatedText), "%u kbps",
+                             shownBitrate);
+                }
+                codecBadgeLocked = true;
+            } else if (icon == CodecBadgeIcon::NONE) {
+                snprintf(updatedText, sizeof(updatedText), "%s--", codec);
+            } else {
+                snprintf(updatedText, sizeof(updatedText), "-- kbps");
+            }
+            if (strcmp(codecBadgeText, updatedText) != 0 ||
+                codecBadgeColor != color || codecBadgeIcon != icon) {
+                snprintf(codecBadgeText, sizeof(codecBadgeText), "%s",
+                         updatedText);
+                codecBadgeColor = color;
+                codecBadgeIcon = icon;
+                codecBadgeDirty = true;
+            }
+        }
+    }
+
+    if (currentScreen != SCREEN_MAIN || !codecBadgeDirty) return;
+
+    if (codecBadgeIcon != CodecBadgeIcon::NONE) {
+        display.fillRect(10, 103, 162, 36, TFT_BLACK);
+        const uint8_t* iconData = nullptr;
+        size_t iconSize = 0;
+        switch (codecBadgeIcon) {
+        case CodecBadgeIcon::AAC:
+            iconData = CODEC_ICON_AAC;
+            iconSize = sizeof(CODEC_ICON_AAC);
+            break;
+        case CodecBadgeIcon::OGG:
+            iconData = CODEC_ICON_OGG;
+            iconSize = sizeof(CODEC_ICON_OGG);
+            break;
+        case CodecBadgeIcon::MP3:
+            iconData = CODEC_ICON_MP3;
+            iconSize = sizeof(CODEC_ICON_MP3);
+            break;
+        case CodecBadgeIcon::NONE:
+            break;
+        }
+
+        if (iconData &&
+            !display.drawPng(iconData, iconSize, 10, 104)) {
+            Serial.println("[Display] Could not draw codec icon");
+        }
+        display.setTextColor(TFT_WHITE, TFT_BLACK);
+        display.drawString(codecBadgeText, 100, 113);
+    } else {
+        display.fillRect(10, 106, 100, 28, TFT_BLACK);
+        display.fillRoundRect(10, 110, 78, 20, 4, codecBadgeColor);
+        display.setTextColor(TFT_WHITE, codecBadgeColor);
+        display.drawString(codecBadgeText, 16, 113);
+    }
+    codecBadgeDirty = false;
+    updateAudioBufferBar(millis(), true);
+}
+
+void resetCodecBadge() {
+    snprintf(codecBadgeText, sizeof(codecBadgeText), "WAIT");
+    codecBadgeColor = 0x4208;
+    codecBadgeLocked = false;
+    codecBadgeDirty = true;
+    codecBadgeIcon = CodecBadgeIcon::NONE;
+    audioBufferSmoothedBitrate = 0;
+}
+
+void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
+                     uint32_t now, bool forceRedraw) {
+    bool changed = !line.initialized || strcmp(line.text, text) != 0;
+    if (changed) {
+        snprintf(line.text, sizeof(line.text), "%s", text);
+        display.setFont(&lgfx::fonts::Font2);
+        display.setTextSize(1);
+        line.textWidth = display.textWidth(line.text);
+        line.offset = 0;
+        line.nextStep = now + MARQUEE_START_DELAY_MS;
+        line.initialized = true;
+        forceRedraw = true;
+    }
+
+    const bool scrolls = line.textWidth > MAIN_TEXT_WIDTH;
+    if (scrolls && !forceRedraw &&
+        static_cast<int32_t>(now - line.nextStep) >= 0) {
+        const int32_t cycleWidth = line.textWidth + MARQUEE_GAP;
+        ++line.offset;
+        if (line.offset >= cycleWidth) {
+            line.offset = 0;
+            line.nextStep = now + MARQUEE_START_DELAY_MS;
+        } else {
+            line.nextStep = now + MARQUEE_STEP_MS;
+        }
+        forceRedraw = true;
+    }
+
+    if (!forceRedraw) return;
+
+    LGFX_Sprite* target = mainTextSpriteReady ? &mainTextSprite : nullptr;
+    if (target) {
+        target->fillSprite(0);
+        target->setFont(&lgfx::fonts::Font2);
+        target->setTextSize(1);
+        target->setTextColor(1, 0);
+        target->setClipRect(0, 0, MAIN_TEXT_WIDTH, MAIN_TEXT_HEIGHT);
+    } else {
+        display.fillRect(
+            MAIN_TEXT_X, y, MAIN_TEXT_WIDTH, MAIN_TEXT_HEIGHT, TFT_BLACK);
+        display.setTextColor(TFT_WHITE, TFT_BLACK);
+        display.setClipRect(
+            MAIN_TEXT_X, y, MAIN_TEXT_WIDTH, MAIN_TEXT_HEIGHT);
+    }
+
+    LovyanGFX* canvas = target ? static_cast<LovyanGFX*>(target) : &display;
+    const int textX = target ? 0 : MAIN_TEXT_X;
+    if (scrolls) {
+        const int32_t cycleWidth = line.textWidth + MARQUEE_GAP;
+        canvas->drawString(line.text, textX - line.offset, target ? 0 : y);
+        canvas->drawString(
+            line.text, textX - line.offset + cycleWidth, target ? 0 : y);
+    } else {
+        canvas->drawString(line.text, textX, target ? 0 : y);
+    }
+
+    if (target) {
+        target->clearClipRect();
+        target->pushSprite(MAIN_TEXT_X, y);
+    } else {
+        display.clearClipRect();
+    }
+}
+
+bool radioIsPlaying() {
+    return wifiConnected &&
+           audioInitialized &&
+           selectedStationIndex >= 0 &&
+           static_cast<size_t>(selectedStationIndex) < radioStationCount &&
+           radioAudio.isRunning();
+}
+
+const char* mainStationName() {
+    if (streamStationName[0]) return streamStationName;
+    if (requestedStationIndex < radioStationCount) {
+        return radioStations[requestedStationIndex].name;
+    }
+    return radioStationCount ? "No station selected" : "No radio configured";
+}
+
+void updateMainTextMarquees(uint32_t now) {
+    if (currentScreen != SCREEN_MAIN) return;
+
+    const char* stationName = mainStationName();
+    const char* artist = trackArtist[0] ? trackArtist : "Unknown";
+    const char* title =
+        trackTitle[0] ? trackTitle : "Waiting for track info";
+
+    drawMarqueeLine(radioMarquee, stationName, 40, now, false);
+    drawMarqueeLine(artistMarquee, artist, 63, now, false);
+    drawMarqueeLine(titleMarquee, title, 85, now, false);
+}
+
+// ==========================================
+// MAIN SCREEN
+// ==========================================
+void setScreenMode(ScreenMode mode);
+
+void drawMainScreen() {
+
+    setScreenMode(SCREEN_MAIN);
+
+    // Conserver la barre superieure
+    display.fillRect(
+        0, 31, 320, 139, TFT_BLACK
+    );
+    codecBadgeDirty = true;
+
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+    const char* stationName = mainStationName();
+    const char* artist = trackArtist[0] ? trackArtist : "Unknown";
+    const char* title =
+        trackTitle[0] ? trackTitle : "Waiting for track info";
+    const uint32_t now = millis();
+    drawMarqueeLine(radioMarquee, stationName, 40, now, true);
+    showStatus(radioStatus,
+               selectedStationIndex >= 0 ? TFT_GREEN : TFT_YELLOW);
+    drawMarqueeLine(artistMarquee, artist, 63, now, true);
+    drawMarqueeLine(titleMarquee, title, 85, now, true);
+
+    display.fillRoundRect(
+        MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8, 0x1929);
+    display.drawRoundRect(
+        MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8,
+        TFT_DARKGREY);
+    if (radioStationCount && requestedStationIndex < radioStationCount) {
+        char initials[3];
+        getStationInitials(
+            radioStations[requestedStationIndex].name, initials);
+        display.setTextColor(TFT_CYAN, 0x1929);
+        display.drawString(
+            initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
+            MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
+        drawStationArtwork(
+            radioStations[requestedStationIndex].id,
+            MAIN_ICON_X + 5, MAIN_ICON_Y + 5, MAIN_ICON_SIZE - 10);
+    }
+
+    drawAudioInfo();
+
+}
+
+// ==========================================
+// RADIO MENU
+// ==========================================
+void getStationInitials(const char* name, char initials[3]) {
+    initials[0] = name[0] ? name[0] : '?';
+    initials[1] = '\0';
+    initials[2] = '\0';
+
+    const char* nextWord = strchr(name, ' ');
+    if (nextWord) {
+        while (*nextWord == ' ') ++nextWord;
+        if (*nextWord && *nextWord != '[') {
+            initials[1] = *nextWord;
+            initials[2] = '\0';
+        }
+    } else if (name[1]) {
+        initials[1] = name[1];
+        initials[2] = '\0';
+    }
+
+    for (size_t i = 0; initials[i]; ++i) {
+        if (initials[i] >= 'a' && initials[i] <= 'z') {
+            initials[i] -= 'a' - 'A';
+        }
+    }
+}
+
+void initRadioIconCache() {
+    radioIconCacheReady =
+        LittleFS.begin(true, "/littlefs", 10, "radio_icons");
+    if (radioIconCacheReady) {
+        Serial.printf("[Icons] Cache ready: %lu bytes available\n",
+                      static_cast<unsigned long>(
+                          LittleFS.totalBytes() - LittleFS.usedBytes()));
+    } else {
+        Serial.println("[Icons] Cache filesystem initialization failed");
+    }
+}
+
+void makeStationIconPath(uint32_t stationId, const char* extension,
+                         char* path, size_t pathSize) {
+    snprintf(path, pathSize, "/radio_%lu.%s",
+             static_cast<unsigned long>(stationId), extension);
+}
+
+bool findStationIconPath(uint32_t stationId, char* path, size_t pathSize) {
+    char candidate[32];
+    makeStationIconPath(stationId, "jpg", candidate, sizeof(candidate));
+    if (LittleFS.exists(candidate)) {
+        snprintf(path, pathSize, "%s", candidate);
+        return true;
+    }
+    makeStationIconPath(stationId, "png", candidate, sizeof(candidate));
+    if (LittleFS.exists(candidate)) {
+        snprintf(path, pathSize, "%s", candidate);
+        return true;
+    }
+    return false;
+}
+
+int findStationIndex(uint32_t stationId) {
+    for (size_t i = 0; i < radioStationCount; ++i) {
+        if (radioStations[i].id == stationId) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+bool isValidStreamUrl(const char* url) {
+    if (!url) return false;
+    if (strncmp(url, "http://", 7) == 0) return url[7] != '\0';
+    if (strncmp(url, "https://", 8) == 0) return url[8] != '\0';
+    return false;
+}
+
+bool stationExistsIn(const RadioStation* stations, size_t count,
+                     uint32_t stationId) {
+    for (size_t i = 0; i < count; ++i) {
+        if (stations[i].id == stationId) return true;
+    }
+    return false;
+}
+
+StationList allocateStations(size_t count) {
+    return StationList(count ? new (std::nothrow) RadioStation[count] : nullptr);
+}
+
+void copyStation(RadioStation& station, uint32_t id, const char* name,
+                 const char* url) {
+    station.id = id;
+    strlcpy(station.name, name, sizeof(station.name));
+    strlcpy(station.url, url, sizeof(station.url));
+}
+
+void loadDefaultRadioStations() {
+    constexpr size_t count = sizeof(DEFAULT_RADIO_STATIONS) / sizeof(DEFAULT_RADIO_STATIONS[0]);
+    StationList defaults = allocateStations(count);
+    if (!defaults) {
+        Serial.println("[Radio] Could not allocate default station list");
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& station = DEFAULT_RADIO_STATIONS[i];
+        copyStation(defaults[i], station.id, station.name, station.url);
+    }
+    radioStations = std::move(defaults);
+    radioStationCount = count;
+    nextRadioStationId = 6;
+}
+
+bool persistRadioStations(const RadioStation* stations, size_t count) {
+    JsonDocument document;
+    JsonArray array = document["stations"].to<JsonArray>();
+    for (size_t i = 0; i < count; ++i) {
+        JsonObject station = array.add<JsonObject>();
+        station["id"] = stations[i].id;
+        station["name"] = stations[i].name;
+        station["url"] = stations[i].url;
+    }
+
+    if (document.overflowed()) return false;
+    const size_t expectedSize = measureJson(document);
+    File file = LittleFS.open("/stations.tmp", "w");
+    if (!file) return false;
+    const size_t written = serializeJson(document, file);
+    file.flush();
+    file.close();
+    file = LittleFS.open("/stations.tmp", "r");
+    bool verified = written == expectedSize && file &&
+                    file.size() == expectedSize && !deserializeJson(document, file);
+    file.close();
+    const JsonArrayConst saved = document["stations"].as<JsonArrayConst>();
+    verified = verified && !saved.isNull() && saved.size() == count;
+    for (size_t i = 0; verified && i < count; ++i) {
+        const JsonObjectConst station = saved[i].as<JsonObjectConst>();
+        verified = (station["id"] | 0U) == stations[i].id &&
+                   strcmp(station["name"] | "", stations[i].name) == 0 &&
+                   strcmp(station["url"] | "", stations[i].url) == 0;
+    }
+    // LittleFS atomically replaces the destination on the same filesystem.
+    if (!verified || !LittleFS.rename("/stations.tmp", "/stations.json")) {
+        LittleFS.remove("/stations.tmp");
+        return false;
+    }
+    if (LittleFS.exists("/stations.bak")) LittleFS.remove("/stations.bak");
+    return true;
+}
+
+bool readImageSignature(const char* path, bool& isJpeg, bool& isPng) {
+    uint8_t signature[8] = {};
+    File file = LittleFS.open(path, "r");
+    if (!file) return false;
+    const size_t length = file.read(signature, sizeof(signature));
+    file.close();
+    isJpeg = length >= 3 && signature[0] == 0xFF &&
+        signature[1] == 0xD8 && signature[2] == 0xFF;
+    isPng = length == sizeof(signature) && signature[0] == 0x89 &&
+        signature[1] == 'P' && signature[2] == 'N' &&
+        signature[3] == 'G' && signature[4] == 0x0D &&
+        signature[5] == 0x0A && signature[6] == 0x1A &&
+        signature[7] == 0x0A;
+    return isJpeg || isPng;
+}
+
+void drawMenuScreen();
+
+bool loadStationFile(const char* path) {
+    if (!LittleFS.exists(path)) return false;
+    File file = LittleFS.open(path, "r");
+    if (!file) return false;
+    JsonDocument document;
+    const DeserializationError error = deserializeJson(document, file);
+    file.close();
+    JsonArrayConst array = document["stations"].as<JsonArrayConst>();
+    if (error || array.isNull() || array.size() > MAX_RADIO_STATIONS) {
+        return false;
+    }
+
+    StationList loaded = allocateStations(array.size());
+    if (array.size() && !loaded) return false;
+    size_t count = 0;
+    uint32_t greatestId = 0;
+    for (JsonObjectConst item : array) {
+        const uint32_t id = item["id"] | 0U;
+        const char* name = item["name"] | "";
+        const char* url = item["url"] | "";
+        if (id == 0 || !name[0] || strlen(name) >= sizeof(RadioStation::name) ||
+            !isValidStreamUrl(url) ||
+            strlen(url) >= sizeof(RadioStation::url) ||
+            stationExistsIn(loaded.get(), count, id)) {
+            return false;
+        }
+        copyStation(loaded[count], id, name, url);
+        greatestId = max(greatestId, id);
+        ++count;
+    }
+
+    radioStations = std::move(loaded);
+    radioStationCount = count;
+    nextRadioStationId = greatestId + 1;
+    if (nextRadioStationId == 0) nextRadioStationId = 1;
+    Serial.printf("[Web] Loaded %u stations from %s\n",
+                  static_cast<unsigned>(radioStationCount), path);
+    return true;
+}
+
+void loadRadioStations() {
+    if (radioIconCacheReady &&
+        (loadStationFile("/stations.json") || loadStationFile("/stations.bak"))) {
+        return;
+    }
+    loadDefaultRadioStations();
+}
+
+void sendJsonError(int statusCode, const char* message) {
+    JsonDocument document;
+    document["error"] = message;
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(statusCode, "application/json", response);
+}
+
+// Batch ArduinoJson's small writes into HTTP chunks, including across records.
+class StationResponseWriter {
+public:
+    size_t write(uint8_t byte) { return write(&byte, 1); }
+
+    size_t write(const uint8_t* data, size_t length) {
+        size_t remaining = length;
+        while (remaining) {
+            const size_t n = std::min(remaining, sizeof(buffer) - used);
+            memcpy(buffer + used, data, n);
+            used += n;
+            data += n;
+            remaining -= n;
+            if (used == sizeof(buffer)) flush();
+        }
+        return length;
+    }
+
+    void flush() {
+        if (used) radioWebServer.sendContent(buffer, used);
+        used = 0;
+    }
+
+private:
+    char buffer[512];
+    size_t used = 0;
+};
+
+void sendRadioStationList() {
+    JsonDocument station;
+    // Allocate the four fields before sending headers. The strings below
+    // reference the active list for the duration of this synchronous response.
+    station["id"] = 0U;
+    station["name"] = "";
+    station["url"] = "";
+    station["hasIcon"] = false;
+    if (station.overflowed()) {
+        sendJsonError(503, "Not enough memory to send the station list");
+        return;
+    }
+    radioWebServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    radioWebServer.send(200, "application/json", "");
+    radioWebServer.sendContent("{\"stations\":[");
+    StationResponseWriter writer;
+    for (size_t i = 0; i < radioStationCount; ++i) {
+        station["id"] = radioStations[i].id;
+        station["name"] = JsonString(radioStations[i].name, true);
+        station["url"] = JsonString(radioStations[i].url, true);
+        char iconPath[32];
+        station["hasIcon"] =
+            findStationIconPath(radioStations[i].id, iconPath, sizeof(iconPath));
+        if (i) writer.write(',');
+        serializeJson(station, writer);
+    }
+    writer.flush();
+    radioWebServer.sendContent("]}");
+    radioWebServer.sendContent("", 0);
+}
+
+void deleteStationIcon(uint32_t stationId) {
+    char path[32];
+    makeStationIconPath(stationId, "jpg", path, sizeof(path));
+    LittleFS.remove(path);
+    makeStationIconPath(stationId, "png", path, sizeof(path));
+    LittleFS.remove(path);
+}
+
+void handleSaveRadioStations() {
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    JsonArrayConst array = document["stations"].as<JsonArrayConst>();
+    if (error || array.isNull()) {
+        sendJsonError(400, "Expected a stations array");
+        return;
+    }
+    if (array.size() > MAX_RADIO_STATIONS) {
+        sendJsonError(400, "The maximum is 64 stations");
+        return;
+    }
+
+    StationList stagedRadioStations = allocateStations(array.size());
+    if (array.size() && !stagedRadioStations) {
+        sendJsonError(503, "Not enough memory to stage the station list");
+        return;
+    }
+    size_t stagedCount = 0;
+    uint32_t candidateNextId = nextRadioStationId;
+    for (JsonObjectConst item : array) {
+        const char* name = item["name"] | "";
+        const char* url = item["url"] | "";
+        uint32_t id = item["id"] | 0U;
+        if (!name[0] || strlen(name) >= sizeof(stagedRadioStations[0].name)) {
+            sendJsonError(400, "Station names must be 1-47 characters");
+            return;
+        }
+        if (!isValidStreamUrl(url) ||
+            strlen(url) >= sizeof(stagedRadioStations[0].url)) {
+            sendJsonError(400, "Stream URLs must start with http:// or https:// and be under 256 characters");
+            return;
+        }
+
+        if (id != 0 && findStationIndex(id) < 0) {
+            sendJsonError(400, "Unknown station ID; reload the page and retry");
+            return;
+        }
+        if (id == 0) {
+            do {
+                id = candidateNextId++;
+                if (candidateNextId == 0) candidateNextId = 1;
+            } while (id == 0 ||
+                     findStationIndex(id) >= 0 ||
+                     stationExistsIn(stagedRadioStations.get(), stagedCount, id));
+        }
+        if (stationExistsIn(stagedRadioStations.get(), stagedCount, id)) {
+            sendJsonError(400, "Duplicate station ID");
+            return;
+        }
+
+        copyStation(stagedRadioStations[stagedCount], id, name, url);
+        ++stagedCount;
+    }
+    document.clear();
+
+    const uint32_t requestedId =
+        radioStationCount && requestedStationIndex < radioStationCount
+            ? radioStations[requestedStationIndex].id
+            : 0;
+    const uint32_t selectedId =
+        selectedStationIndex >= 0 &&
+        static_cast<size_t>(selectedStationIndex) < radioStationCount
+            ? radioStations[selectedStationIndex].id
+            : 0;
+    char oldSelectedUrl[sizeof(radioStations[0].url)] = {};
+    if (selectedId) {
+        snprintf(oldSelectedUrl, sizeof(oldSelectedUrl), "%s",
+                 radioStations[selectedStationIndex].url);
+    }
+
+    if (!persistRadioStations(stagedRadioStations.get(), stagedCount)) {
+        sendJsonError(500, "Could not save station list to flash");
+        return;
+    }
+
+    for (size_t i = 0; i < radioStationCount; ++i) {
+        if (!stationExistsIn(stagedRadioStations.get(), stagedCount,
+                             radioStations[i].id)) {
+            deleteStationIcon(radioStations[i].id);
+        }
+    }
+    radioStations = std::move(stagedRadioStations);
+    radioStationCount = stagedCount;
+    nextRadioStationId = candidateNextId;
+
+    int requestedIndex = requestedId ? findStationIndex(requestedId) : -1;
+    requestedStationIndex = NO_STATION;
+    if (requestedId && radioStationCount) {
+        requestedStationIndex = requestedIndex >= 0
+            ? static_cast<size_t>(requestedIndex) : 0;
+    }
+
+    int selectedIndex = selectedId ? findStationIndex(selectedId) : -1;
+    if (selectedIndex < 0 ||
+        strcmp(oldSelectedUrl, radioStations[selectedIndex].url) != 0) {
+        resetCodecBadge();
+        if (audioInitialized && selectedStationIndex >= 0) {
+            radioAudio.stopSong();
+        }
+        selectedStationIndex = -1;
+        radioPlaybackScreenPending = true;
+        lastRadioAttempt = 0;
+    } else {
+        selectedStationIndex = selectedIndex;
+    }
+
+    if (radioStationCount == 0) {
+        setRadioStatus("No radios configured");
+    } else if (requestedStationIndex == NO_STATION && wifiConnected && audioInitialized) {
+        setRadioStatus("Select a station");
+    }
+
+    invalidateMenuTileCache();
+    menuFirstStation = min(menuFirstStation,
+        radioStationCount > MENU_VISIBLE_STATIONS
+            ? radioStationCount - MENU_VISIBLE_STATIONS
+            : 0);
+    if (currentScreen == SCREEN_MENU) {
+        drawMenuScreen();
+    } else if (currentScreen == SCREEN_MAIN) {
+        if (radioIsPlaying()) drawMainScreen();
+        else drawMenuScreen();
+    }
+    sendRadioStationList();
+}
+
+void handleGetStationIcon() {
+    const uint32_t stationId =
+        static_cast<uint32_t>(radioWebServer.arg("id").toInt());
+    if (!stationId || findStationIndex(stationId) < 0) {
+        sendJsonError(404, "Station or icon not found");
+        return;
+    }
+
+    char path[32];
+    if (!findStationIconPath(stationId, path, sizeof(path))) {
+        sendJsonError(404, "Station has no uploaded icon");
+        return;
+    }
+
+    File file = LittleFS.open(path, "r");
+    if (!file) {
+        sendJsonError(404, "Icon file is missing");
+        return;
+    }
+    const char* contentType = strstr(path, ".jpg")
+        ? "image/jpeg"
+        : "image/png";
+    radioWebServer.streamFile(file, contentType);
+    file.close();
+}
+
+void setIconUploadError(const char* message) {
+    radioIconUploadFailed = true;
+    radioIconUploadError = message;
+    if (radioIconUploadFile) radioIconUploadFile.close();
+    LittleFS.remove("/radio_upload.tmp");
+}
+
+void handleRadioIconUpload() {
+    HTTPUpload& upload = radioWebServer.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        if (radioIconUploadFile) radioIconUploadFile.close();
+        LittleFS.remove("/radio_upload.tmp");
+        radioIconUploadStarted = true;
+        radioIconUploadFailed = false;
+        radioIconUploadError = "";
+        radioIconUploadBytes = 0;
+        const long idValue = radioWebServer.arg("id").toInt();
+        radioIconUploadStationId =
+            idValue > 0 ? static_cast<uint32_t>(idValue) : 0;
+        if (!radioIconUploadStationId ||
+            findStationIndex(radioIconUploadStationId) < 0) {
+            setIconUploadError("Save the station before uploading its icon");
+            return;
+        }
+        radioIconUploadFile = LittleFS.open("/radio_upload.tmp", "w");
+        if (!radioIconUploadFile) {
+            setIconUploadError("Could not create temporary upload file");
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (radioIconUploadFailed) return;
+        if (upload.currentSize > MAX_RADIO_ICON_BYTES - radioIconUploadBytes) {
+            setIconUploadError("Icon exceeds the 256 KB limit");
+            return;
+        }
+        if (radioIconUploadFile.write(upload.buf, upload.currentSize) !=
+            upload.currentSize) {
+            setIconUploadError("Could not write icon to flash");
+            return;
+        }
+        radioIconUploadBytes += upload.currentSize;
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (radioIconUploadFailed) return;
+        if (radioIconUploadFile) radioIconUploadFile.close();
+
+        bool isJpeg = false;
+        bool isPng = false;
+        if (!radioIconUploadBytes ||
+            !readImageSignature("/radio_upload.tmp", isJpeg, isPng)) {
+            setIconUploadError("Upload must be a JPEG or PNG image");
+            return;
+        }
+
+        char newPath[32];
+        makeStationIconPath(radioIconUploadStationId,
+                            isJpeg ? "jpg" : "png",
+                            newPath, sizeof(newPath));
+        char oldPath[32];
+        char backupPath[32];
+        const bool hadOldIcon =
+            findStationIconPath(radioIconUploadStationId,
+                                oldPath, sizeof(oldPath));
+        snprintf(backupPath, sizeof(backupPath), "/radio_%lu.bak",
+                 static_cast<unsigned long>(radioIconUploadStationId));
+        LittleFS.remove(backupPath);
+        if (hadOldIcon && !LittleFS.rename(oldPath, backupPath)) {
+            setIconUploadError("Could not replace the previous icon");
+            return;
+        }
+        if (!LittleFS.rename("/radio_upload.tmp", newPath)) {
+            if (hadOldIcon) LittleFS.rename(backupPath, oldPath);
+            setIconUploadError("Could not save uploaded icon");
+            return;
+        }
+        if (hadOldIcon) LittleFS.remove(backupPath);
+        Serial.printf("[Web] Saved icon for station ID %lu\n",
+                      static_cast<unsigned long>(radioIconUploadStationId));
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        setIconUploadError("Icon upload was interrupted");
+    }
+}
+
+void handleRadioIconUploadComplete() {
+    if (radioIconUploadFile) radioIconUploadFile.close();
+    if (!radioIconUploadStarted) {
+        sendJsonError(400, "No icon file was uploaded");
+    } else if (radioIconUploadFailed) {
+        sendJsonError(400, radioIconUploadError.c_str());
+    } else if (!radioIconUploadBytes) {
+        sendJsonError(400, "No icon file was uploaded");
+    } else {
+        radioWebServer.send(200, "application/json", "{\"ok\":true}");
+        invalidateMenuTileCache();
+        if (currentScreen == SCREEN_MENU) drawMenuScreen();
+    }
+    radioIconUploadStarted = false;
+    radioIconUploadBytes = 0;
+}
+
+bool isValidWiFiPassword(const char* password) {
+    const size_t length = strlen(password);
+    if (length == 0 || (length >= 8 && length <= 63)) return true;
+    if (length != 64) return false;
+    for (size_t i = 0; i < length; ++i) {
+        const char c = password[i];
+        if (!((c >= '0' && c <= '9') ||
+              (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isValidDeviceHostname(const char* hostname) {
+    const size_t length = strlen(hostname);
+    if (length == 0 || length > 31 ||
+        hostname[0] == '-' || hostname[length - 1] == '-') {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; ++i) {
+        const char c = hostname[i];
+        if (!((c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') ||
+              c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isValidNtpServer(const char* server) {
+    const size_t length = strlen(server);
+    if (length == 0) return true;
+    if (length > NTP_SERVER_MAX_LENGTH) return false;
+
+    size_t labelLength = 0;
+    bool labelStartsWithHyphen = false;
+    char previous = '\0';
+    for (size_t i = 0; i <= length; ++i) {
+        const char c = server[i];
+        if (c == '.' || c == '\0') {
+            if (labelLength == 0 || labelStartsWithHyphen ||
+                previous == '-') {
+                return false;
+            }
+            labelLength = 0;
+            labelStartsWithHyphen = false;
+            previous = '\0';
+            continue;
+        }
+
+        const bool alphanumeric =
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9');
+        if (!alphanumeric && c != '-') return false;
+        if (labelLength == 0) labelStartsWithHyphen = c == '-';
+        if (++labelLength > 63) return false;
+        previous = c;
+    }
+    return true;
+}
+
+const TimeZoneOption* findTimeZoneOption(const char* posixRule) {
+    for (size_t i = 0; i < TIME_ZONE_OPTION_COUNT; ++i) {
+        if (strcmp(TIME_ZONE_OPTIONS[i].posixRule, posixRule) == 0) {
+            return &TIME_ZONE_OPTIONS[i];
+        }
+    }
+    return nullptr;
+}
+
+const char* getConfiguredTimeZone() {
+    return configuredTimeZone[0] ? configuredTimeZone : TZ_INFO;
+}
+
+void loadTimeSettings() {
+    snprintf(ntpServers[0], sizeof(ntpServers[0]), "%s", "pool.ntp.org");
+    ntpServers[1][0] = '\0';
+    ntpServers[2][0] = '\0';
+    snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s", TZ_INFO);
+
+    Preferences preferences;
+    if (!preferences.begin("radio-time", true)) {
+        Serial.println("[NTP] Could not open time settings; using defaults");
+        return;
+    }
+    const String stored = preferences.getString("config", "");
+    preferences.end();
+    if (stored.isEmpty()) return;
+
+    JsonDocument document;
+    if (deserializeJson(document, stored)) {
+        Serial.println("[NTP] Saved time settings are invalid; using defaults");
+        return;
+    }
+
+    JsonArrayConst servers = document["servers"].as<JsonArrayConst>();
+    const char* timeZone = document["timezone"] | "";
+    if (servers.size() != NTP_SERVER_COUNT ||
+        !findTimeZoneOption(timeZone)) {
+        Serial.println("[NTP] Saved time settings are invalid; using defaults");
+        return;
+    }
+
+    char loadedServers[NTP_SERVER_COUNT][NTP_SERVER_MAX_LENGTH + 1] = {};
+    bool hasServer = false;
+    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+        const char* server = servers[i] | "";
+        if (!isValidNtpServer(server)) {
+            Serial.println("[NTP] Saved NTP server is invalid; using defaults");
+            return;
+        }
+        if (server[0]) hasServer = true;
+        snprintf(loadedServers[i], sizeof(loadedServers[i]), "%s", server);
+    }
+    if (!hasServer) {
+        Serial.println("[NTP] No saved NTP servers; using defaults");
+        return;
+    }
+
+    memcpy(ntpServers, loadedServers, sizeof(loadedServers));
+    snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s", timeZone);
+}
+
+void loadDeviceHostname() {
+    Preferences preferences;
+    if (!preferences.begin("radio-wifi", true)) {
+        Serial.println("[WiFi] Could not open hostname storage; using default");
+        return;
+    }
+
+    const String stored =
+        preferences.getString("hostname", DEFAULT_DEVICE_HOSTNAME);
+    preferences.end();
+    if (!isValidDeviceHostname(stored.c_str())) {
+        Serial.println("[WiFi] Saved hostname is invalid; using default");
+        return;
+    }
+    snprintf(deviceHostname, sizeof(deviceHostname), "%s", stored.c_str());
+}
+
+bool storeDeviceHostname(const char* hostname) {
+    Preferences preferences;
+    if (!preferences.begin("radio-wifi", false)) {
+        Serial.println("[WiFi] Could not open hostname storage");
+        return false;
+    }
+    const bool saved = preferences.putString("hostname", hostname) > 0;
+    preferences.end();
+    if (!saved) Serial.println("[WiFi] Could not save hostname");
+    return saved;
+}
+
+bool loadSavedWiFiCredentials() {
+    Preferences preferences;
+    if (!preferences.begin("radio-wifi", true)) {
+        Serial.println("[WiFi] Could not open credential storage");
+        return false;
+    }
+
+    const String stored = preferences.getString("credentials", "");
+    preferences.end();
+    if (stored.isEmpty()) return false;
+
+    JsonDocument document;
+    if (deserializeJson(document, stored)) {
+        Serial.println("[WiFi] Saved credentials are invalid");
+        return false;
+    }
+
+    const char* ssid = document["ssid"] | "";
+    const char* password = document["password"] | "";
+    const size_t passwordLength = strlen(password);
+    if (!ssid[0] || strlen(ssid) > 32 ||
+        passwordLength > 64 || !isValidWiFiPassword(password)) {
+        Serial.println("[WiFi] Saved credentials have invalid lengths");
+        return false;
+    }
+
+    snprintf(configuredWiFiSSID, sizeof(configuredWiFiSSID), "%s", ssid);
+    snprintf(configuredWiFiPassword, sizeof(configuredWiFiPassword),
+             "%s", password);
+    wifiCredentialsConfigured = true;
+    return true;
+}
+
+bool storeWiFiCredentials(const char* ssid, const char* password) {
+    JsonDocument document;
+    document["ssid"] = ssid;
+    document["password"] = password;
+    String serialized;
+    if (document.overflowed() ||
+        serializeJson(document, serialized) != measureJson(document)) return false;
+
+    Preferences preferences;
+    if (!preferences.begin("radio-wifi", false)) return false;
+    const bool saved =
+        preferences.putString("credentials", serialized) == serialized.length();
+    preferences.end();
+    return saved;
+}
+
+bool scanNearbyWiFiNetworks() {
+    nearbyWiFiNetworkCount = 0;
+    nearbyWiFiScanComplete = false;
+    WiFi.mode(WIFI_STA);
+
+    Serial.println("[WiFi] Scanning nearby networks before setup hotspot");
+    const int16_t found = WiFi.scanNetworks(false, true);
+    if (found < 0) {
+        WiFi.scanDelete();
+        Serial.printf("[WiFi] Startup network scan failed: %d\n", found);
+        return false;
+    }
+
+    for (int16_t i = 0; i < found; ++i) {
+        const String ssid = WiFi.SSID(i);
+        if (ssid.isEmpty() || ssid.length() > 32) continue;
+
+        const int32_t rssi = WiFi.RSSI(i);
+        const bool open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+        size_t existing = 0;
+        while (existing < nearbyWiFiNetworkCount &&
+               ssid != nearbyWiFiNetworks[existing].ssid) {
+            ++existing;
+        }
+
+        if (existing < nearbyWiFiNetworkCount) {
+            if (rssi > nearbyWiFiNetworks[existing].rssi) {
+                nearbyWiFiNetworks[existing].rssi = rssi;
+                nearbyWiFiNetworks[existing].open = open;
+            }
+            continue;
+        }
+        if (nearbyWiFiNetworkCount >= MAX_NEARBY_WIFI_NETWORKS) continue;
+
+        NearbyWiFiNetwork& network =
+            nearbyWiFiNetworks[nearbyWiFiNetworkCount++];
+        snprintf(network.ssid, sizeof(network.ssid), "%s", ssid.c_str());
+        network.rssi = rssi;
+        network.open = open;
+    }
+
+    WiFi.scanDelete();
+    nearbyWiFiScanComplete = true;
+    Serial.printf("[WiFi] Startup scan found %u networks\n",
+                  static_cast<unsigned>(nearbyWiFiNetworkCount));
+    return true;
+}
+
+bool startWiFiProvisioning() {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(true, true);
+    WiFi.mode(WIFI_AP);
+
+    if (!WiFi.softAP(WIFI_SETUP_SSID)) {
+        wifiAPActive = false;
+        Serial.println("[WiFi] Could not start setup hotspot");
+        setRadioStatus("Wi-Fi setup hotspot failed");
+        if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
+        return false;
+    }
+
+    wifiAPActive = true;
+    wifiDnsActive = wifiDnsServer.start(53, "*", WiFi.softAPIP());
+    if (wifiDnsActive) {
+        Serial.println("[WiFi] Captive portal DNS started");
+    } else {
+        Serial.println("[WiFi] Could not start captive portal DNS");
+    }
+    wifiProvisioningConnectPending = false;
+    wifiProvisioningConnectInProgress = false;
+    wifiProvisioningRestartAt = 0;
+    wifiConnected = false;
+    ntpConfigured = false;
+    lastNtpAttempt = 0;
+    requestedStationIndex = NO_STATION;
+    selectedStationIndex = -1;
+    radioPlaybackScreenPending = false;
+    streamStationName[0] = '\0';
+    trackArtist[0] = '\0';
+    trackTitle[0] = '\0';
+    portENTER_CRITICAL(&audioInfoMux);
+    pendingStationNameUpdate = false;
+    pendingStreamTitleUpdate = false;
+    portEXIT_CRITICAL(&audioInfoMux);
+    if (audioInitialized) radioAudio.stopSong();
+    setRadioStatus("Wi-Fi setup mode");
+
+    Serial.printf("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID);
+    Serial.printf("[WiFi] Open http://%s/ to configure Wi-Fi\n",
+                  WiFi.softAPIP().toString().c_str());
+    if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
+    return true;
+}
+
+bool eraseSavedWiFiCredentials() {
+    Preferences preferences;
+    if (!preferences.begin("radio-wifi", false)) {
+        Serial.println("[WiFi] Could not open credential storage to erase");
+        return false;
+    }
+
+    const bool removed = !preferences.isKey("credentials") ||
+                         preferences.remove("credentials");
+    preferences.end();
+    if (!removed) {
+        Serial.println("[WiFi] Could not erase saved credentials");
+        return false;
+    }
+
+    configuredWiFiSSID[0] = '\0';
+    configuredWiFiPassword[0] = '\0';
+    wifiCredentialsConfigured = false;
+    return true;
+}
+
+void handleWiFiProvisioningStatus() {
+    JsonDocument document;
+    document["provisioning"] = wifiAPActive;
+    document["connecting"] = wifiProvisioningConnectPending ||
+                             wifiProvisioningConnectInProgress;
+    document["connected"] = wifiConnected;
+    if (wifiProvisioningError) document["error"] = wifiProvisioningError;
+    if (wifiConnected) {
+        document["ip"] = WiFi.localIP().toString();
+    }
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleWiFiScan() {
+    if (!wifiAPActive) {
+        sendJsonError(409, "Wi-Fi setup mode is not active");
+        return;
+    }
+    if (!nearbyWiFiScanComplete) {
+        sendJsonError(503, "Startup Wi-Fi scan did not complete; restart the device and retry");
+        return;
+    }
+
+    JsonDocument document;
+    JsonArray networks = document["networks"].to<JsonArray>();
+    for (size_t i = 0; i < nearbyWiFiNetworkCount; ++i) {
+        JsonObject network = networks.add<JsonObject>();
+        network["ssid"] = nearbyWiFiNetworks[i].ssid;
+        network["rssi"] = nearbyWiFiNetworks[i].rssi;
+        network["open"] = nearbyWiFiNetworks[i].open;
+    }
+
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleSaveWiFiCredentials() {
+    if (!wifiAPActive) {
+        sendJsonError(409, "Wi-Fi setup mode is not active");
+        return;
+    }
+    if (wifiProvisioningConnectPending || wifiProvisioningConnectInProgress ||
+        wifiProvisioningRestartAt) {
+        sendJsonError(409, "A Wi-Fi connection attempt is already in progress");
+        return;
+    }
+
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    if (error) {
+        sendJsonError(400, "Expected Wi-Fi credentials in JSON");
+        return;
+    }
+
+    const char* ssid = document["ssid"] | "";
+    const char* password = document["password"] | "";
+    const size_t ssidLength = strlen(ssid);
+    if (!ssidLength || ssidLength > 32) {
+        sendJsonError(400, "Network name must be 1-32 characters");
+        return;
+    }
+    if (!isValidWiFiPassword(password)) {
+        sendJsonError(400, "Password must be empty, 8-63 characters, or 64 hexadecimal characters");
+        return;
+    }
+    wifiProvisioningError = nullptr;
+    snprintf(pendingWiFiSSID, sizeof(pendingWiFiSSID), "%s", ssid);
+    snprintf(pendingWiFiPassword, sizeof(pendingWiFiPassword), "%s", password);
+    wifiProvisioningConnectPending = true;
+    wifiProvisioningConnectAt = millis() + 1200;
+    Serial.printf("[WiFi] Testing network: %s\n", ssid);
+    radioWebServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+void sendDeviceHostname() {
+    JsonDocument document;
+    document["hostname"] = deviceHostname;
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleSaveDeviceHostname() {
+    if (wifiAPActive) {
+        sendJsonError(409, "Hostname changes are available in normal mode");
+        return;
+    }
+
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    if (error) {
+        sendJsonError(400, "Expected a hostname in JSON");
+        return;
+    }
+
+    const char* hostname = document["hostname"] | "";
+    if (!isValidDeviceHostname(hostname)) {
+        sendJsonError(
+            400,
+            "Hostname must be 1-31 letters, numbers, or hyphens; it cannot start or end with a hyphen");
+        return;
+    }
+    if (strcmp(hostname, deviceHostname) == 0) {
+        radioWebServer.send(
+            200, "application/json",
+            "{\"ok\":true,\"unchanged\":true}");
+        return;
+    }
+    if (!storeDeviceHostname(hostname)) {
+        sendJsonError(500, "Could not save hostname");
+        return;
+    }
+
+    snprintf(deviceHostname, sizeof(deviceHostname), "%s", hostname);
+    deviceHostnameRestartAt = millis() + 1500;
+    radioWebServer.send(
+        200, "application/json",
+        "{\"ok\":true,\"restarting\":true}");
+}
+
+void sendTimeSettings() {
+    JsonDocument document;
+    JsonArray servers = document["servers"].to<JsonArray>();
+    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+        servers.add(ntpServers[i]);
+    }
+    document["timezone"] = getConfiguredTimeZone();
+
+    JsonArray timeZones = document["timezones"].to<JsonArray>();
+    for (size_t i = 0; i < TIME_ZONE_OPTION_COUNT; ++i) {
+        JsonObject option = timeZones.add<JsonObject>();
+        option["label"] = TIME_ZONE_OPTIONS[i].label;
+        option["value"] = TIME_ZONE_OPTIONS[i].posixRule;
+    }
+
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleSaveTimeSettings() {
+    if (wifiAPActive) {
+        sendJsonError(409, "Time settings are available in normal mode");
+        return;
+    }
+
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    if (error) {
+        sendJsonError(400, "Expected NTP servers and a time zone in JSON");
+        return;
+    }
+
+    JsonArrayConst servers = document["servers"].as<JsonArrayConst>();
+    if (servers.isNull() || servers.size() != NTP_SERVER_COUNT) {
+        sendJsonError(400, "Exactly three NTP server fields are required");
+        return;
+    }
+
+    char requestedServers[NTP_SERVER_COUNT][NTP_SERVER_MAX_LENGTH + 1] = {};
+    bool hasServer = false;
+    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+        const char* server = servers[i] | "";
+        if (!isValidNtpServer(server)) {
+            sendJsonError(
+                400,
+                "Each NTP server must be a valid hostname or IPv4 address");
+            return;
+        }
+        if (server[0]) hasServer = true;
+        snprintf(requestedServers[i], sizeof(requestedServers[i]), "%s",
+                 server);
+    }
+    if (!hasServer) {
+        sendJsonError(400, "At least one NTP server is required");
+        return;
+    }
+
+    const char* requestedTimeZone = document["timezone"] | "";
+    const TimeZoneOption* timeZoneOption =
+        findTimeZoneOption(requestedTimeZone);
+    if (!timeZoneOption) {
+        sendJsonError(400, "Select a supported time zone");
+        return;
+    }
+
+    JsonDocument storedDocument;
+    JsonArray storedServers = storedDocument["servers"].to<JsonArray>();
+    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+        storedServers.add(requestedServers[i]);
+    }
+    storedDocument["timezone"] = timeZoneOption->posixRule;
+    String storedSettings;
+    serializeJson(storedDocument, storedSettings);
+
+    Preferences preferences;
+    if (!preferences.begin("radio-time", false)) {
+        sendJsonError(500, "Could not open time settings storage");
+        return;
+    }
+    const bool saved =
+        preferences.putString("config", storedSettings) > 0;
+    preferences.end();
+    if (!saved) {
+        sendJsonError(500, "Could not save time settings");
+        return;
+    }
+
+    ntpServers = activeNtpServers == ntpServerLists[0] ? ntpServerLists[1] : ntpServerLists[0];
+    memcpy(ntpServers, requestedServers, sizeof(requestedServers));
+    snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s",
+             timeZoneOption->posixRule);
+    ntpConfigured = false;
+    lastNtpAttempt = 0;
+    Serial.println("[NTP] Time settings saved; synchronization requested");
+    radioWebServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+void startRadioWebServer() {
+    const char* headers[] = {"Accept-Encoding"};
+    radioWebServer.collectHeaders(headers, 1);
+    radioWebServer.on("/", HTTP_GET, []() {
+        sendRadioWebPage(radioWebServer, wifiAPActive || !wifiCredentialsConfigured);
+    });
+    radioWebServer.on("/api/wifi/status", HTTP_GET,
+                      handleWiFiProvisioningStatus);
+    radioWebServer.on("/api/wifi/scan", HTTP_GET, handleWiFiScan);
+    radioWebServer.on("/api/wifi", HTTP_POST, handleSaveWiFiCredentials);
+    radioWebServer.on("/api/hostname", HTTP_GET, sendDeviceHostname);
+    radioWebServer.on("/api/hostname", HTTP_POST, handleSaveDeviceHostname);
+    radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
+    radioWebServer.on("/api/time", HTTP_POST, handleSaveTimeSettings);
+    radioWebServer.on("/api/stations", HTTP_GET, sendRadioStationList);
+    radioWebServer.on("/api/stations", HTTP_POST, handleSaveRadioStations);
+    radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
+    radioWebServer.on("/api/icon", HTTP_POST,
+                      handleRadioIconUploadComplete, handleRadioIconUpload);
+    radioWebServer.onNotFound([]() {
+        if (wifiAPActive) {
+            const String setupUrl =
+                "http://" + WiFi.softAPIP().toString() + "/";
+            radioWebServer.sendHeader("Cache-Control", "no-store");
+            radioWebServer.sendHeader("Location", setupUrl, true);
+            radioWebServer.send(302, "text/plain", "");
+            return;
+        }
+        sendJsonError(404, "Not found");
+    });
+    radioWebServer.begin();
+    Serial.println("[Web] Radio settings server listening on port 80");
+}
+
+void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
+                        int x, int y, int size) {
+    if (!radioIconCacheReady) return;
+
+    char path[32];
+    if (!findStationIconPath(stationId, path, sizeof(path))) {
+        return;
+    }
+
+    const bool drawn = strstr(path, ".jpg")
+        ? target.drawJpgFile(
+              LittleFS, path, x, y, size, size, 0, 0,
+              0.0f, 0.0f, datum_t::middle_center)
+        : target.drawPngFile(
+              LittleFS, path, x, y, size, size, 0, 0,
+              0.0f, 0.0f, datum_t::middle_center);
+    if (!drawn) {
+        deleteStationIcon(stationId);
+        Serial.printf("[Icons] Could not decode artwork for station ID %lu\n",
+                      static_cast<unsigned long>(stationId));
+    }
+}
+
+void drawStationArtwork(uint32_t stationId, int x, int y, int size) {
+    drawStationArtwork(display, stationId, x, y, size);
+}
+
+void invalidateMenuTileCache() {
+    for (size_t slot = 0; slot < MENU_TILE_CACHE_SIZE; ++slot) {
+        menuTileStationIndices[slot] = -1;
+    }
+}
+
+void clampMenuScrollPosition() {
+    const size_t maxFirstStation =
+        radioStationCount > MENU_VISIBLE_STATIONS
+            ? radioStationCount - MENU_VISIBLE_STATIONS
+            : 0;
+    const float maxScroll =
+        static_cast<float>(maxFirstStation * MENU_CARD_STRIDE);
+    if (menuScrollPositionPx < 0.0f) menuScrollPositionPx = 0.0f;
+    if (menuScrollPositionPx > maxScroll) menuScrollPositionPx = maxScroll;
+    menuFirstStation =
+        static_cast<size_t>(menuScrollPositionPx / MENU_CARD_STRIDE);
+    if (menuFirstStation > maxFirstStation) {
+        menuFirstStation = maxFirstStation;
+    }
+}
+
+void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
+                          int x, int y) {
+    const bool selected = stationIndex == requestedStationIndex;
+    const uint16_t background = selected ? 0x03E0 :
+        (stationIndex % 2 == 0 ? 0x1929 : 0x1106);
+
+    target.setFont(&lgfx::fonts::Font2);
+    target.setTextSize(1);
+    target.fillRoundRect(
+        x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8, background);
+    target.drawRoundRect(
+        x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8,
+        selected ? TFT_CYAN : TFT_DARKGREY);
+
+    char initials[3];
+    getStationInitials(radioStations[stationIndex].name, initials);
+    target.setTextColor(TFT_CYAN, background);
+    target.drawString(initials, x + 30, y + 30);
+
+    const int iconOffset = (MENU_CARD_SIZE - RADIO_ICON_SIZE) / 2;
+    drawStationArtwork(
+        target, radioStations[stationIndex].id,
+        x + iconOffset, y + iconOffset, RADIO_ICON_SIZE);
+
+    const char* name = radioStations[stationIndex].name;
+    char firstLine[14];
+    char secondLine[14];
+    snprintf(firstLine, sizeof(firstLine), "%.13s", name);
+    snprintf(secondLine, sizeof(secondLine), "%s",
+             strlen(name) > 13 ? name + 13 : "");
+    target.setTextColor(TFT_WHITE, TFT_BLACK);
+    target.drawString(firstLine, x, y + MENU_CARD_SIZE + 3);
+    if (secondLine[0]) {
+        target.drawString(secondLine, x, y + MENU_CARD_SIZE + 17);
+    }
+}
+
+void renderMenuTile(size_t stationIndex, size_t slot) {
+    LGFX_Sprite& tile = menuTileSprites[slot];
+    const bool selected = stationIndex == requestedStationIndex;
+    tile.fillSprite(TFT_BLACK);
+    drawMenuTileContents(tile, stationIndex, 0, 0);
+
+    menuTileStationIndices[slot] = static_cast<int>(stationIndex);
+    menuTileStationIds[slot] = radioStations[stationIndex].id;
+    menuTileSelected[slot] = selected;
+}
+
+void drawMenuPageIndicator() {
+    if (menuDisplayedPage == static_cast<int>(menuFirstStation)) return;
+    menuDisplayedPage = static_cast<int>(menuFirstStation);
+
+    display.fillRect(248, 31, 72, 22, TFT_BLACK);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+
+    char page[24];
+    if (radioStationCount == 0) {
+        snprintf(page, sizeof(page), "No stations");
+    } else {
+        const size_t lastStation =
+            menuFirstStation + MENU_VISIBLE_STATIONS < radioStationCount
+                ? menuFirstStation + MENU_VISIBLE_STATIONS
+                : radioStationCount;
+        snprintf(page, sizeof(page), "%u-%u of %u",
+                 static_cast<unsigned>(menuFirstStation + 1),
+                 static_cast<unsigned>(lastStation),
+                 static_cast<unsigned>(radioStationCount));
+    }
+    display.drawString(page, 248, 35);
+}
+
+void drawMenuCarousel() {
+    clampMenuScrollPosition();
+    if (!menuCarouselFrameReady) {
+        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, TFT_BLACK);
+        display.setClipRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT);
+        const size_t firstTile =
+            menuFirstStation > 0 ? menuFirstStation - 1 : 0;
+        const size_t lastTile = min(
+            radioStationCount,
+            menuFirstStation + MENU_VISIBLE_STATIONS + 2);
+        for (size_t stationIndex = firstTile;
+             stationIndex < lastTile;
+             ++stationIndex) {
+            const int x = static_cast<int>(
+                MENU_CARD_X + stationIndex * MENU_CARD_STRIDE -
+                menuScrollPositionPx);
+            drawMenuTileContents(
+                display, stationIndex, x, MENU_CARD_Y);
+        }
+        display.clearClipRect();
+        drawMenuPageIndicator();
+        return;
+    }
+
+    menuCarouselFrame.fillSprite(TFT_BLACK);
+    const size_t firstTile =
+        menuFirstStation > 0 ? menuFirstStation - 1 : 0;
+    const size_t lastTile = min(
+        radioStationCount,
+        menuFirstStation + MENU_VISIBLE_STATIONS + 2);
+
+    for (size_t stationIndex = firstTile;
+         stationIndex < lastTile;
+         ++stationIndex) {
+        const size_t slot = stationIndex % MENU_TILE_CACHE_SIZE;
+        if (menuTileCacheReady &&
+            (menuTileStationIndices[slot] !=
+                 static_cast<int>(stationIndex) ||
+             menuTileStationIds[slot] != radioStations[stationIndex].id ||
+             menuTileSelected[slot] !=
+                 (stationIndex == requestedStationIndex))) {
+            renderMenuTile(stationIndex, slot);
+        }
+
+        const int x = static_cast<int>(
+            MENU_CARD_X + stationIndex * MENU_CARD_STRIDE -
+            menuScrollPositionPx);
+        if (menuTileCacheReady) {
+            menuTileSprites[slot].pushSprite(&menuCarouselFrame, x, 0);
+        } else {
+            drawMenuTileContents(menuCarouselFrame, stationIndex, x, 0);
+        }
+    }
+
+    menuCarouselFrame.pushSprite(&display, 0, MENU_CARD_Y);
+    drawMenuPageIndicator();
+}
+
+void initMenuCarousel() {
+    menuCarouselFrame.setPsram(true);
+    menuCarouselFrame.setColorDepth(16);
+    menuCarouselFrameReady =
+        menuCarouselFrame.createSprite(320, MENU_TILE_HEIGHT) != nullptr;
+    if (!menuCarouselFrameReady) {
+        Serial.println("[Menu] Could not allocate carousel frame");
+        return;
+    }
+
+    menuTileCacheReady = menuCarouselFrameReady;
+    for (size_t slot = 0; slot < MENU_TILE_CACHE_SIZE; ++slot) {
+        menuTileSprites[slot].setPsram(true);
+        menuTileSprites[slot].setColorDepth(16);
+        if (!menuTileSprites[slot].createSprite(
+                MENU_CARD_STRIDE, MENU_TILE_HEIGHT)) {
+            menuTileCacheReady = false;
+            Serial.printf("[Menu] Could not allocate tile cache %u\n",
+                          static_cast<unsigned>(slot));
+            for (size_t i = 0; i < slot; ++i) menuTileSprites[i].deleteSprite();
+            break;
+        }
+    }
+}
+
+void setScreenMode(ScreenMode mode) {
+    if (mode == currentScreen) return;
+    if (currentScreen == SCREEN_MENU) {
+        display.waitDMA();
+        for (auto& tile : menuTileSprites) tile.deleteSprite();
+        menuCarouselFrame.deleteSprite();
+        menuTileCacheReady = false;
+        menuCarouselFrameReady = false;
+    }
+    currentScreen = mode;
+    if (mode == SCREEN_MENU) initMenuCarousel();
+}
+
+void drawMenuScreen() {
+    setScreenMode(SCREEN_MENU);
+    clampMenuScrollPosition();
+    menuDisplayedPage = -1;
+
+    display.fillRect(0, 31, 320, 139, TFT_BLACK);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+    display.drawString("Swipe to browse - tap to play", 10, 35);
+    invalidateMenuTileCache();
+    drawMenuCarousel();
+}
+
+void drawWiFiResetConfirmation() {
+    display.fillRoundRect(WIFI_RESET_DIALOG_X, WIFI_RESET_DIALOG_Y,
+                          WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
+                          8, 0x2104);
+    display.drawRoundRect(WIFI_RESET_DIALOG_X, WIFI_RESET_DIALOG_Y,
+                          WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
+                          8, TFT_ORANGE);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextDatum(middle_center);
+    display.setTextColor(TFT_WHITE, 0x2104);
+    display.drawString("Reset Wi-Fi?", 160, 61);
+    display.drawString(wifiResetFailed
+                           ? "Could not erase credentials"
+                           : "Erase saved network and password?",
+                       160, 84);
+    display.fillRoundRect(40, 106, 112, 38, 5, 0x4208);
+    display.drawRoundRect(40, 106, 112, 38, 5, TFT_LIGHTGREY);
+    display.fillRoundRect(168, 106, 112, 38, 5, 0xA000);
+    display.drawRoundRect(168, 106, 112, 38, 5, TFT_RED);
+    display.setTextColor(TFT_WHITE, 0x4208);
+    display.drawString("Cancel", 96, 125);
+    display.setTextColor(TFT_WHITE, 0xA000);
+    display.drawString("Reset", 224, 125);
+    display.setTextDatum(top_left);
+}
+
+void drawWiFiSetupScreen() {
+    setScreenMode(SCREEN_WIFI_SETUP);
+    display.fillRect(0, 31, 320, 139, TFT_BLACK);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+
+    if (!wifiCredentialsConfigured) {
+        display.drawString("Initial Wi-Fi setup", 10, 39);
+        if (wifiAPActive) {
+            display.drawString("Join open Wi-Fi: ESP32-Radio-Setup", 10, 65);
+            char hostnameLabel[48];
+            snprintf(hostnameLabel, sizeof(hostnameLabel),
+                     "Device: %s", deviceHostname);
+            display.setClipRect(10, 89, 300, 18);
+            display.drawString(hostnameLabel, 10, 89);
+            display.clearClipRect();
+            display.drawString("Open http://192.168.4.1", 10, 113);
+            display.drawString("Configure Wi-Fi in your browser", 10, 143);
+        } else {
+            display.drawString("Setup hotspot failed to start", 10, 82);
+            display.drawString("Check power and restart device", 10, 111);
+        }
+        return;
+    }
+
+    const uint16_t tileColor = 0x2638;
+    display.fillRoundRect(WIFI_SETUP_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
+                          8, tileColor);
+    display.drawRoundRect(WIFI_SETUP_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
+                          8, TFT_CYAN);
+    display.setTextDatum(middle_center);
+    display.setTextColor(TFT_WHITE, tileColor);
+    display.drawString("WiFi-", 160, 67);
+    display.drawString("Reset", 160, 93);
+    display.setTextDatum(top_left);
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+    display.drawString("Tap to erase saved Wi-Fi details", 10, 140);
+
+    if (wifiResetConfirmationVisible) {
+        drawWiFiResetConfirmation();
+    }
+}
+
+// ==========================================
+// SCREEN TOGGLE
+// ==========================================
+void toggleScreen() {
+    if (!wifiCredentialsConfigured) {
+        drawWiFiSetupScreen();
+        return;
+    }
+
+    if (currentScreen == SCREEN_MAIN) {
+
+        Serial.println("[Touch] Opening menu");
+        drawMenuScreen();
+
+    } else if (currentScreen == SCREEN_MENU) {
+
+        Serial.println("[Touch] Opening Wi-Fi setup");
+        drawWiFiSetupScreen();
+
+    } else {
+
+        wifiResetConfirmationVisible = false;
+        wifiResetFailed = false;
+        if (radioIsPlaying()) {
+            Serial.println("[Touch] Returning to radio");
+            drawMainScreen();
+        } else {
+            Serial.println("[Touch] Returning to radio selection");
+            drawMenuScreen();
+        }
+    }
+}
+
+// ==========================================
+// TOUCH INITIALIZATION
+// ==========================================
+void initTouch() {
+
+    Serial.println("[Touch] Initializing...");
+
+    touch.setPins(TOUCH_RST, TOUCH_IRQ);
+
+    // The T-Display-S3 usually uses CST816; CST328 is the fallback
+    touchInitialized = touch.begin(
+        Wire,
+        CST816_SLAVE_ADDRESS,
+        TOUCH_SDA,
+        TOUCH_SCL
+    );
+
+    // Try CST328 family if CST816 was not detected
+    if (!touchInitialized) {
+
+        touchInitialized = touch.begin(
+            Wire,
+            CST328_SLAVE_ADDRESS,
+            TOUCH_SDA,
+            TOUCH_SCL
+        );
+    }
+
+    if (!touchInitialized) {
+        Serial.println("[Touch] Controller NOT found");
+        return;
+    }
+
+    Serial.printf(
+        "[Touch] Controller: %s\n",
+        touch.getModelName()
+    );
+
+    // Coordinate from LilyGO example
+    touch.setCenterButtonCoordinate(85, 360);
+
+    touch.setHomeButtonCallback(
+        onHomeButton, nullptr
+    );
+
+    // Required for regular polling on CST816
+    touch.disableAutoSleep();
+
+    Serial.println("[Touch] Ready");
+}
+
+// ==========================================
+// TOUCH MONITORING
+// ==========================================
+void selectRadio(size_t stationIndex) {
+    if (stationIndex >= radioStationCount) return;
+
+    const bool sameStation =
+        selectedStationIndex >= 0 &&
+        static_cast<size_t>(selectedStationIndex) < radioStationCount &&
+        radioStations[selectedStationIndex].id == radioStations[stationIndex].id;
+    requestedStationIndex = stationIndex;
+    radioPlaybackScreenPending = false;
+    if (sameStation && radioIsPlaying()) {
+        drawMainScreen();
+        return;
+    }
+
+    menuMotionActive = false;
+    menuSnapActive = false;
+    resetCodecBadge();
+    selectedStationIndex = -1;
+    lastRadioAttempt = 0;
+    trackArtist[0] = '\0';
+    trackTitle[0] = '\0';
+    streamStationName[0] = '\0';
+
+    if (!audioInitialized) setRadioStatus("I2S initialization failed");
+    else if (!wifiConnected) setRadioStatus("Waiting for WiFi");
+    else setRadioStatus("Connecting to radio");
+    drawMainScreen();
+
+    // Closing the previous stream can block. Show the selection first,
+    // then discard any metadata the old stream delivered during the switch.
+    if (audioInitialized) radioAudio.stopSong();
+    portENTER_CRITICAL(&audioInfoMux);
+    pendingStationNameUpdate = false;
+    pendingStreamTitleUpdate = false;
+    portEXIT_CRITICAL(&audioInfoMux);
+
+    Serial.printf("[Radio] Selected: %s\n",
+                  radioStations[stationIndex].name);
+}
+
+void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
+    Serial.printf("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
+                  screenX, screenY, wifiResetConfirmationVisible);
+
+    if (wifiResetConfirmationVisible) {
+        if (screenY >= 98 && screenY < 153 &&
+            screenX >= 34 && screenX < 158) {
+            Serial.println("[Touch] Wi-Fi reset cancelled");
+            wifiResetConfirmationVisible = false;
+            wifiResetFailed = false;
+            drawWiFiSetupScreen();
+        } else if (screenY >= 98 && screenY < 153 &&
+                   screenX >= 162 && screenX < 286) {
+            Serial.println("[Touch] Wi-Fi reset confirmed");
+            if (eraseSavedWiFiCredentials()) {
+                Serial.println("[WiFi] Credentials erased; rebooting");
+                display.fillScreen(TFT_BLACK);
+                display.setTextColor(TFT_WHITE, TFT_BLACK);
+                display.drawString("Wi-Fi reset; rebooting", 10, 70);
+                delay(500);
+                ESP.restart();
+            } else {
+                wifiResetFailed = true;
+                drawWiFiSetupScreen();
+            }
+        } else {
+            Serial.println("[Touch] Wi-Fi dialog press outside buttons");
+        }
+        return;
+    }
+
+    if (screenX >= WIFI_SETUP_BUTTON_X &&
+        screenX < WIFI_SETUP_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
+        screenY >= WIFI_SETUP_BUTTON_Y &&
+        screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
+        Serial.println("[Touch] Opening Wi-Fi reset confirmation");
+        wifiResetConfirmationVisible = true;
+        wifiResetFailed = false;
+        drawWiFiSetupScreen();
+    }
+}
+
+void updateTouch() {
+
+    if (!touchInitialized) return;
+
+    uint32_t now = millis();
+
+    if (now - lastTouchCheck < TOUCH_SCAN_MS) {
+        return;
+    }
+
+    lastTouchCheck = now;
+
+    // Also triggers the Home callback.
+    const TouchPoints& points = touch.getTouchPoints();
+
+    if (homePending) {
+
+        if (currentScreen == SCREEN_WIFI_SETUP) {
+            Serial.println("[Touch] Wi-Fi screen received home-button event");
+        }
+        homePending = false;
+        menuTouchActive = false;
+        wifiSetupTouchActive = false;
+        menuIgnoreTouchUntilRelease = points.hasPoints();
+        menuMotionActive = false;
+
+        if (now - lastHomeToggle >=
+            TOUCH_DEBOUNCE_MS) {
+
+            lastHomeToggle = now;
+            toggleScreen();
+        }
+        return;
+    }
+
+    if (menuIgnoreTouchUntilRelease) {
+        if (!points.hasPoints()) {
+            menuIgnoreTouchUntilRelease = false;
+        }
+        return;
+    }
+
+    if (currentScreen == SCREEN_WIFI_SETUP) {
+        menuTouchActive = false;
+        menuMotionActive = false;
+
+        if (!wifiCredentialsConfigured) {
+            wifiSetupTouchActive = false;
+            return;
+        }
+
+        if (points.hasPoints()) {
+            uint16_t screenX;
+            uint16_t screenY;
+            getScreenTouchPosition(points, screenX, screenY);
+            if (!wifiSetupTouchActive) {
+                wifiSetupTouchActive = true;
+                handleWiFiSetupPress(screenX, screenY);
+            }
+        } else {
+            wifiSetupTouchActive = false;
+        }
+        return;
+    }
+
+    if (currentScreen != SCREEN_MENU) {
+        menuTouchActive = false;
+        menuMotionActive = false;
+        return;
+    }
+
+    if (points.hasPoints()) {
+        uint16_t screenX;
+        uint16_t screenY;
+        getScreenTouchPosition(points, screenX, screenY);
+
+        if (!menuTouchActive) {
+            menuTouchActive = true;
+            menuTouchMoved = false;
+            menuMotionActive = false;
+            menuSnapActive = false;
+            menuScrollVelocity = 0.0f;
+            menuTouchStartX = screenX;
+            menuTouchStartY = screenY;
+            menuTouchLastX = screenX;
+            menuTouchStartAt = now;
+            menuTouchLastSampleAt = now;
+            menuTouchStartScrollPx = menuScrollPositionPx;
+        } else {
+            const int previousX = menuTouchLastX;
+            const uint32_t previousSampleAt = menuTouchLastSampleAt;
+            const bool dragStarted = !menuTouchMoved &&
+                abs(static_cast<int>(screenX) - menuTouchStartX) >=
+                    MENU_SWIPE_THRESHOLD;
+            if (dragStarted) {
+                menuTouchMoved = true;
+            }
+
+            if (menuTouchMoved) {
+                const float oldPosition = menuScrollPositionPx;
+                menuScrollPositionPx =
+                    menuTouchStartScrollPx -
+                    (static_cast<int>(screenX) - menuTouchStartX);
+                clampMenuScrollPosition();
+
+                const uint32_t elapsed = dragStarted
+                    ? now - menuTouchStartAt
+                    : now - previousSampleAt;
+                if (elapsed) {
+                    const float sampleVelocity =
+                        (menuScrollPositionPx - oldPosition) / elapsed;
+                    menuScrollVelocity =
+                        menuScrollVelocity * 0.35f +
+                        sampleVelocity * 0.65f;
+                }
+                if (menuScrollPositionPx == oldPosition) {
+                    menuScrollVelocity = 0.0f;
+                }
+                drawMenuCarousel();
+            }
+
+            menuTouchLastX = screenX;
+            menuTouchLastSampleAt = now;
+        }
+        return;
+    }
+
+    if (menuTouchActive) {
+        menuTouchActive = false;
+
+        if (menuTouchMoved) {
+            menuMotionActive = true;
+            menuSnapActive = false;
+            menuMotionLastAt = now;
+        } else if (menuTouchStartY >= MENU_CARD_Y &&
+                   menuTouchStartY < MENU_CARD_Y + MENU_CARD_SIZE &&
+                   menuTouchStartX >= MENU_CARD_X) {
+            const float contentX =
+                menuTouchStartX - MENU_CARD_X + menuScrollPositionPx;
+            if (contentX >= 0.0f) {
+                const size_t stationIndex =
+                    static_cast<size_t>(contentX / MENU_CARD_STRIDE);
+                const int cardOffset =
+                    static_cast<int>(contentX) % MENU_CARD_STRIDE;
+                if (stationIndex < radioStationCount &&
+                    cardOffset < MENU_CARD_SIZE) {
+                    selectRadio(stationIndex);
+                }
+            }
+        }
+    }
+}
+
+void updateMenuMotion(uint32_t now) {
+    if (!menuMotionActive) return;
+    if (currentScreen != SCREEN_MENU || menuTouchActive) {
+        menuMotionActive = false;
+        return;
+    }
+    if (now - menuMotionLastAt < MENU_MOTION_FRAME_MS) return;
+
+    uint32_t elapsed = now - menuMotionLastAt;
+    menuMotionLastAt = now;
+    if (elapsed > 50) elapsed = 50;
+
+    const float oldPosition = menuScrollPositionPx;
+    if (!menuSnapActive) {
+        const float proposedPosition =
+            menuScrollPositionPx + menuScrollVelocity * elapsed;
+        menuScrollPositionPx = proposedPosition;
+        clampMenuScrollPosition();
+        if (menuScrollPositionPx != proposedPosition) {
+            menuScrollVelocity = 0.0f;
+        } else {
+            menuScrollVelocity *= std::exp(
+                -static_cast<float>(elapsed) / 220.0f);
+        }
+
+        if (fabsf(menuScrollVelocity) < 0.06f) {
+            const size_t maxFirstStation =
+                radioStationCount > MENU_VISIBLE_STATIONS
+                    ? radioStationCount - MENU_VISIBLE_STATIONS
+                    : 0;
+            const float maxScroll =
+                static_cast<float>(maxFirstStation * MENU_CARD_STRIDE);
+            menuSnapTargetPx = static_cast<float>(
+                static_cast<int>(
+                    menuScrollPositionPx / MENU_CARD_STRIDE + 0.5f) *
+                MENU_CARD_STRIDE);
+            if (menuSnapTargetPx > maxScroll) {
+                menuSnapTargetPx = maxScroll;
+            }
+            menuSnapActive = true;
+        }
+    } else {
+        const float distance = menuSnapTargetPx - menuScrollPositionPx;
+        menuScrollPositionPx += distance *
+            (1.0f - std::exp(-static_cast<float>(elapsed) / 90.0f));
+        if (fabsf(distance) < 0.5f) {
+            menuScrollPositionPx = menuSnapTargetPx;
+            menuMotionActive = false;
+        }
+        clampMenuScrollPosition();
+    }
+
+    if (fabsf(menuScrollPositionPx - oldPosition) >= 0.1f) {
+        drawMenuCarousel();
+    }
+}
+
+// ==========================================
+// WIFI INITIALIZATION
+// ==========================================
+void initWiFi() {
+
+    Serial.println("[WiFi] Initializing...");
+
+    loadTimeSettings();
+    loadDeviceHostname();
+    WiFi.persistent(false);
+    WiFi.onEvent(onWifiEvent);
+    if (!WiFi.setHostname(deviceHostname)) {
+        Serial.printf("[WiFi] Could not set hostname: %s\n",
+                      deviceHostname);
+    }
+    WiFi.setAutoReconnect(false);
+
+    lastWifiAttempt = millis();
+
+    if (loadSavedWiFiCredentials()) {
+        WiFi.mode(WIFI_STA);
+        Serial.printf("[WiFi] Connecting to saved network: %s\n",
+                      configuredWiFiSSID);
+        WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
+        drawMenuScreen();
+    } else {
+        wifiCredentialsConfigured = false;
+        Serial.println("[WiFi] No saved network; scanning before setup");
+        scanNearbyWiFiNetworks();
+        startWiFiProvisioning();
+        drawWiFiSetupScreen();
+    }
+}
+
+// ==========================================
+// NTP MONITORING
+// ==========================================
+void printNtpSync(const char* event, const NtpSyncRecord& sync) {
+    struct tm utc;
+    char timestamp[32];
+    gmtime_r(&sync.time, &utc);
+    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S UTC", &utc);
+    Serial.printf("[NTP] %s #%lu at %s from %s\n", event,
+                  static_cast<unsigned long>(sync.count), timestamp, sync.server);
+}
+
+void onNtpSync(struct timeval* tv) {
+    // This callback runs inside lwIP's receive handler for the accepted reply.
+    NtpSyncRecord sync = {};
+    sync.time = tv->tv_sec;
+    char address[IPADDR_STRLEN_MAX] = "unknown address";
+    const char* hostname = nullptr;
+    if (ip_current_netif()) {
+        const ip_addr_t* peer = ip_current_src_addr();
+        ipaddr_ntoa_r(peer, address, sizeof(address));
+        for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+            const ip_addr_t* configured = esp_sntp_getserver(i);
+            if (configured && ip_addr_cmp(peer, configured)) {
+                // Multiple pool names can resolve to the same address.
+                if (hostname) {
+                    hostname = nullptr;
+                    break;
+                }
+                hostname = esp_sntp_getservername(i);
+            }
+        }
+    }
+    if (hostname && strcmp(hostname, address) != 0) {
+        snprintf(sync.server, sizeof(sync.server), "%s (%s)", hostname, address);
+    } else {
+        snprintf(sync.server, sizeof(sync.server), "%s", address);
+    }
+    portENTER_CRITICAL(&ntpSyncMux);
+    sync.count = lastNtpSync.count + 1;
+    lastNtpSync = sync;
+    portEXIT_CRITICAL(&ntpSyncMux);
+    printNtpSync("Synchronized", sync);
+}
+
+void printNtpDiagnostics() {
+    portENTER_CRITICAL(&ntpSyncMux);
+    const NtpSyncRecord sync = lastNtpSync;
+    portEXIT_CRITICAL(&ntpSyncMux);
+    if (sync.count) {
+        printNtpSync("Last sync", sync);
+    } else {
+        Serial.println(wifiConnected ? "[NTP] Waiting for first sync"
+                                     : "[NTP] Waiting for Wi-Fi");
+    }
+}
+
+void updateNtp(uint32_t now) {
+
+    if (!wifiConnected) return;
+
+    if (!ntpConfigured) {
+
+        if (now - lastNtpAttempt >= NTP_RETRY_MS ||
+            lastNtpAttempt == 0) {
+
+            Serial.println(lastNtpAttempt ? "[NTP] Retrying synchronization"
+                                          : "[NTP] Starting synchronization");
+            lastNtpAttempt = now;
+
+            const char* configuredServers[NTP_SERVER_COUNT] = {
+                nullptr, nullptr, nullptr
+            };
+            size_t configuredServerCount = 0;
+            for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+                if (ntpServers[i][0]) {
+                    configuredServers[configuredServerCount++] = ntpServers[i];
+                    Serial.printf("[NTP] Configured server %u: %s\n",
+                                  static_cast<unsigned>(configuredServerCount), ntpServers[i]);
+                }
+            }
+            configTzTime(
+                getConfiguredTimeZone(),
+                configuredServers[0],
+                configuredServers[1],
+                configuredServers[2]);
+            activeNtpServers = ntpServers;
+        }
+
+        struct tm timeInfo;
+
+        if (getLocalTime(&timeInfo, 0)) {
+            ntpConfigured = true;
+        }
+    }
+}
+
+// ==========================================
+// WIFI MONITORING
+// ==========================================
+void updateWiFi() {
+
+    uint32_t now = millis();
+
+    if (wifiProvisioningConnectPending &&
+        static_cast<int32_t>(now - wifiProvisioningConnectAt) >= 0) {
+        wifiProvisioningConnectPending = false;
+        WiFi.mode(WIFI_AP_STA);
+        WiFi.disconnect(false, false);
+        WiFi.begin(pendingWiFiSSID, pendingWiFiPassword);
+        wifiProvisioningConnectInProgress = true;
+        wifiProvisioningConnectStartedAt = now;
+        lastWifiAttempt = now;
+        Serial.printf("[WiFi] Connecting to configured network: %s\n",
+                      pendingWiFiSSID);
+    }
+
+    if (wifiProvisioningRestartAt &&
+        static_cast<int32_t>(now - wifiProvisioningRestartAt) >= 0) {
+        Serial.println("[WiFi] Setup successful; rebooting to use saved network");
+        delay(100);
+        ESP.restart();
+    }
+
+    if (now - lastWifiCheck < 1000) {
+        return;
+    }
+
+    lastWifiCheck = now;
+
+    bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress();
+    if (wifiProvisioningConnectInProgress) {
+        if (connected) {
+            if (storeWiFiCredentials(pendingWiFiSSID, pendingWiFiPassword)) {
+                wifiProvisioningRestartAt = now + 3000;
+                Serial.println("[WiFi] Credentials saved; restarting in 3 seconds");
+            } else {
+                wifiProvisioningError = "Connected, but saving Wi-Fi credentials failed. Try again.";
+            }
+        } else if (now - wifiProvisioningConnectStartedAt >= WIFI_CONNECT_TIMEOUT_MS) {
+            wifiProvisioningError = "Connection failed. Check the network and password and try again.";
+        } else {
+            return;
+        }
+        wifiProvisioningConnectInProgress = false;
+        pendingWiFiPassword[0] = '\0';
+        if (wifiProvisioningError) {
+            WiFi.disconnect(false, false);
+            WiFi.mode(WIFI_AP);
+            connected = false;
+            Serial.println(wifiProvisioningError);
+        }
+    }
+
+    if (connected != wifiConnected) {
+
+        wifiConnected = connected;
+
+        if (connected) {
+
+            Serial.printf(
+                "[WiFi] Connected: %s\n",
+                WiFi.localIP().toString().c_str()
+            );
+            Serial.printf(
+                "[Web] Open http://%s/ to edit radios\n",
+                WiFi.localIP().toString().c_str()
+            );
+
+            Serial.printf(
+                "[WiFi] Hostname: %s\n",
+                WiFi.getHostname()
+            );
+
+            if (!wifiAPActive) {
+                lastRadioAttempt = 0;
+                if (requestedStationIndex == NO_STATION && audioInitialized) {
+                    setRadioStatus(radioStationCount ? "Select a station" : "No radios configured");
+                }
+            }
+
+        } else {
+            Serial.println("[WiFi] Connection lost");
+            Serial.println("[NTP] Waiting for Wi-Fi to reconnect");
+            ntpConfigured = false;
+            lastNtpAttempt = 0;
+            lastRadioAttempt = 0;
+            if (audioInitialized) {
+                radioAudio.stopSong();
+            }
+            selectedStationIndex = -1;
+            radioPlaybackScreenPending = true;
+            streamStationName[0] = '\0';
+            trackArtist[0] = '\0';
+            trackTitle[0] = '\0';
+            portENTER_CRITICAL(&audioInfoMux);
+            pendingStationNameUpdate = false;
+            pendingStreamTitleUpdate = false;
+            portEXIT_CRITICAL(&audioInfoMux);
+            setRadioStatus("Waiting for WiFi");
+            if (currentScreen == SCREEN_MAIN) {
+                drawMenuScreen();
+            }
+        }
+
+        drawWifiStatus();
+        lastWifiDraw = now;
+    }
+
+    if (now - lastWifiDraw >= 5000) {
+        lastWifiDraw = now;
+        drawWifiStatus();
+    }
+
+    if (!connected &&
+        !wifiAPActive &&
+        now - lastWifiAttempt >= WIFI_RETRY_MS) {
+
+        lastWifiAttempt = now;
+        Serial.println("[WiFi] Reconnecting...");
+        WiFi.reconnect();
+    }
+}
+
+// ==========================================
+// AUDIO INITIALIZATION
+// ==========================================
+bool initAudio() {
+    Audio::audio_info_callback = onAudioInfo;
+    audioInitialized = radioAudio.setPinout(
+        PIN_BCLK,
+        PIN_LRCK,
+        PIN_SDATA,
+        PIN_MCLK
+    );
+
+    if (audioInitialized) {
+        radioAudio.setOutputSampleRate(Audio::SR_48000);
+        radioAudio.setVolume(15);
+        Serial.println("[I2S] Radio audio output initialized");
+        setRadioStatus("I2S ready; waiting for WiFi");
+
+    } else {
+        Serial.println("[I2S] Radio audio output initialization failed");
+        setRadioStatus("I2S initialization failed");
+    }
+
+    return audioInitialized;
+}
+
+void updateRadio() {
+    if (!audioInitialized) return;
+
+    radioAudio.loop();
+    updateAudioMetadata();
+    const uint32_t now = millis();
+    if (wifiConnected && selectedStationIndex >= 0 && !radioAudio.isRunning()) {
+        selectedStationIndex = -1;
+        radioPlaybackScreenPending = true;
+        lastRadioAttempt = now;
+        resetCodecBadge();
+        streamStationName[0] = '\0';
+        trackArtist[0] = '\0';
+        trackTitle[0] = '\0';
+        setRadioStatus("Stream stopped; retrying");
+        if (currentScreen == SCREEN_MAIN) drawMenuScreen();
+    }
+
+    if (wifiConnected &&
+        requestedStationIndex < radioStationCount && selectedStationIndex < 0 &&
+        (lastRadioAttempt == 0 ||
+         now - lastRadioAttempt >= RADIO_RETRY_MS)) {
+        lastRadioAttempt = now;
+        setRadioStatus("Connecting to radio");
+
+        if (radioAudio.connecttohost(radioStations[requestedStationIndex].url)) {
+            selectedStationIndex = requestedStationIndex;
+            Serial.printf("[Radio] Connecting to %s\n",
+                          radioStations[requestedStationIndex].name);
+            setRadioStatus("Buffering radio stream");
+        } else {
+            selectedStationIndex = -1;
+            Serial.printf("[Radio] Connection failed: %s\n",
+                          radioStations[requestedStationIndex].name);
+            setRadioStatus("Connection failed; retrying");
+        }
+    }
+
+    if (radioPlaybackScreenPending && radioIsPlaying()) {
+        radioPlaybackScreenPending = false;
+        if (currentScreen == SCREEN_MENU) {
+            Serial.println("[Radio] Stream active; opening playback screen");
+            drawMainScreen();
+        }
+    }
+
+    if (now - lastAudioInfoDraw >= 1000) {
+        lastAudioInfoDraw = now;
+        drawAudioInfo();
+    }
+}
+
+// ==========================================
+// DISPLAY INITIALIZATION
+// ==========================================
+void initDisplay() {
+
+    display.begin(1);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.fillScreen(TFT_BLACK);
+
+    wifiTopBarSprite.setPsram(true);
+    wifiTopBarSprite.setColorDepth(4);
+    wifiTopBarSpriteReady =
+        wifiTopBarSprite.createSprite(320, 30) && wifiTopBarSprite.getPalette();
+    if (wifiTopBarSpriteReady) {
+        for (size_t i = 0; i < sizeof(TOP_BAR_COLORS) / sizeof(TOP_BAR_COLORS[0]); ++i) {
+            wifiTopBarSprite.setPaletteColor(i, TOP_BAR_COLORS[i]);
+        }
+    } else {
+        wifiTopBarSprite.deleteSprite();
+        Serial.println("[Display] Top-bar sprite allocation failed");
+    }
+
+    mainTextSprite.setColorDepth(1);
+    mainTextSpriteReady = mainTextSprite.createSprite(
+        MAIN_TEXT_WIDTH, MAIN_TEXT_HEIGHT) && mainTextSprite.getPalette();
+    if (mainTextSpriteReady) {
+        mainTextSprite.setBitmapColor(TFT_WHITE, TFT_BLACK);
+    } else {
+        mainTextSprite.deleteSprite();
+        Serial.println("[Display] Text sprite allocation failed");
+    }
+
+    drawClock();
+    drawWifiStatus();
+
+    display.drawFastHLine(
+        10, 30, 300, TFT_DARKGREY
+    );
+
+}
+
+// ==========================================
+// SETUP
+// ==========================================
+void setup() {
+
+    Serial.begin(115200);
+    delay(500);
+
+    Serial.println("=== ESP32 WEB RADIO ===");
+
+    initRadioIconCache();
+    loadRadioStations();
+    initDisplay();
+    initTouch();
+    esp_sntp_set_time_sync_notification_cb(onNtpSync);
+    initWiFi();
+    startRadioWebServer();
+    initAudio();
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+void loop() {
+
+    uint32_t now = millis();
+
+    // Touch: cycle through the available screens
+    updateTouch();
+    updateMenuMotion(now);
+
+    // WiFi management
+    updateWiFi();
+    updateNtp(now);
+    updateRadio();
+    updateAudioBufferBar(millis());
+    updateMainTextMarquees(now);
+    if (wifiDnsActive) {
+        wifiDnsServer.processNextRequest();
+    }
+    radioWebServer.handleClient();
+    if (deviceHostnameRestartAt &&
+        static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
+        Serial.println("[WiFi] Rebooting to apply the new hostname");
+        delay(100);
+        ESP.restart();
+    }
+
+    // Clock display
+    if (now - lastClockDraw >= 1000) {
+        lastClockDraw = now;
+        drawClock();
+    }
+
+    // System diagnostics
+    if (now - lastLog >= 10000) {
+
+        lastLog = now;
+
+        printNtpDiagnostics();
+        Serial.printf(
+            "[System] Uptime: %lu s\n",
+            (unsigned long)(now / 1000)
+        );
+        Serial.printf(
+            "[Memory] Internal free/min/largest: %lu/%lu/%lu B of %lu B\n",
+            static_cast<unsigned long>(ESP.getFreeHeap()),
+            static_cast<unsigned long>(ESP.getMinFreeHeap()),
+            static_cast<unsigned long>(ESP.getMaxAllocHeap()),
+            static_cast<unsigned long>(ESP.getHeapSize())
+        );
+        Serial.printf(
+            "[Memory] PSRAM free/min/largest: %lu/%lu/%lu B of %lu B\n",
+            static_cast<unsigned long>(ESP.getFreePsram()),
+            static_cast<unsigned long>(ESP.getMinFreePsram()),
+            static_cast<unsigned long>(ESP.getMaxAllocPsram()),
+            static_cast<unsigned long>(ESP.getPsramSize())
+        );
+        Serial.printf(
+            "[Flash] Firmware: %lu B; free OTA space: %lu B; chip: %lu B\n",
+            static_cast<unsigned long>(ESP.getSketchSize()),
+            static_cast<unsigned long>(ESP.getFreeSketchSpace()),
+            static_cast<unsigned long>(ESP.getFlashChipSize())
+        );
+        if (radioIconCacheReady) {
+            Serial.printf(
+                "[Flash] Radio filesystem used/total: %lu/%lu B\n",
+                static_cast<unsigned long>(LittleFS.usedBytes()),
+                static_cast<unsigned long>(LittleFS.totalBytes())
+            );
+        }
+
+        if (wifiConnected) {
+            Serial.printf(
+                "[WiFi] RSSI: %d dBm (%d/5)\n",
+                WiFi.RSSI(),
+                getWifiLevel(WiFi.RSSI())
+            );
+        }
+    }
+
+    delay(1);
+}

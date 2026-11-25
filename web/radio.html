@@ -1,0 +1,294 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101820">
+<title>ESP32 Web Radio</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
+*{box-sizing:border-box}
+body{width:100%;max-width:980px;margin:0 auto;padding:24px 18px calc(24px + env(safe-area-inset-bottom))}
+h1{margin:.5rem 0;font-size:clamp(1.6rem,4vw,2rem)}
+h2{margin:0 0 .4rem;font-size:1.2rem}
+p{color:#b9c5d0;line-height:1.5}
+.panel{margin:1rem 0;padding:1rem;background:#1b2835;border-radius:.8rem}
+.hostname-fields{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.7rem;align-items:end}
+.hostname-fields label,.time-fields label{display:block;margin-bottom:.4rem;font-weight:600}
+input,select{width:100%;min-width:0;min-height:48px;padding:.7rem;border:1px solid #536576;border-radius:.5rem;background:#101820;color:#fff;font:inherit;font-size:16px}
+.time-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem}
+.time-fields .timezone-field{grid-column:1/-1}
+section.station-row{display:grid;grid-template-columns:2rem minmax(9rem,1fr) minmax(14rem,2fr) minmax(10rem,1fr) auto;gap:.6rem;align-items:center;margin:.75rem 0;padding:.8rem;background:#1b2835;border-radius:.7rem}
+.station-number{color:#b9c5d0;font-weight:700;text-align:center}
+button.remove{background:#a33}button.secondary{background:#46596b}
+button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:.5rem;background:#18a878;color:#fff;font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.6}
+.remove{white-space:nowrap}
+.station-icon{display:flex;align-items:center;gap:.5rem;min-width:0}
+.station-icon img{flex:none;width:3rem;height:3rem;object-fit:contain;background:#fff;border-radius:.3rem}
+.station-icon input[type=file]{flex:1;width:0;min-width:0;padding:.4rem;font-size:16px}
+.actions{display:flex;gap:.7rem;flex-wrap:wrap;margin:1rem 0}
+#stationEditor{border:0;margin:0;padding:0;min-width:0}
+#status{min-height:1.5em;color:#8ce0be}
+#hostnameStatus{min-height:1.5em;margin:.7rem 0 0;color:#8ce0be}
+@media(max-width:720px){
+  body{padding:16px 14px calc(20px + env(safe-area-inset-bottom))}
+  .panel{padding:.9rem}
+  .hostname-fields{grid-template-columns:minmax(0,1fr)}
+  .hostname-fields button{width:100%}
+  .time-fields{grid-template-columns:minmax(0,1fr)}
+  .time-fields .timezone-field{grid-column:auto}
+  section.station-row{
+    grid-template-columns:minmax(0,1fr) auto;
+    grid-template-areas:"number remove" "name name" "url url" "icon icon";
+    gap:.65rem;
+    padding:.8rem;
+  }
+  .station-number{grid-area:number;text-align:left}
+  .station-row .name{grid-area:name}
+  .station-row .url{grid-area:url}
+  .station-icon{grid-area:icon}
+  .station-row .remove{grid-area:remove}
+  .actions{flex-direction:column}
+  .actions button{width:100%}
+}
+</style>
+</head>
+<body>
+<h1>ESP32 Web Radio</h1>
+<p>Manage your radio stations and device name. Changes are saved on the radio.</p>
+<div class="panel">
+  <h2>Device hostname</h2>
+  <p>This is the hostname advertised to your router. The radio restarts after a change; its IP address may change.</p>
+  <div class="hostname-fields">
+    <div>
+      <label for="deviceHostname">Hostname</label>
+      <input id="deviceHostname" maxlength="31" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" placeholder="esp32s3-webradio">
+    </div>
+    <button id="saveHostname" type="button">Save and restart</button>
+  </div>
+  <div id="hostnameStatus" role="status" aria-live="polite"></div>
+</div>
+<div class="panel">
+  <h2>Time</h2>
+  <p>NTP servers are tried in order. Leave optional fields blank to skip them.</p>
+  <div class="time-fields">
+    <label>NTP server 1<input id="ntpServer1" class="ntp-server" maxlength="253" value="pool.ntp.org" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label>NTP server 2<input id="ntpServer2" class="ntp-server" maxlength="253" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label>NTP server 3<input id="ntpServer3" class="ntp-server" maxlength="253" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label class="timezone-field">Time zone
+      <select id="timeZone" aria-describedby="timeZoneHint">
+        <option value="CET-1CEST,M3.5.0,M10.5.0/3">UTC+01:00 / +02:00 | Central Europe (Zurich, Paris, Berlin) - default</option>
+      </select>
+    </label>
+  </div>
+  <p id="timeZoneHint">Zones are sorted by their standard UTC offset. A second offset shows local time during daylight saving.</p>
+  <div class="actions">
+    <button id="saveTime" type="button">Save time settings</button>
+  </div>
+  <div id="timeStatus" role="status" aria-live="polite"></div>
+</div>
+<h2>Radios</h2>
+<p>Manage up to 64 radios. Choose a JPEG or PNG file to upload its tile icon (max 256 KB).</p>
+<fieldset id="stationEditor" aria-label="Radio stations" disabled>
+<div id="stations"></div>
+<div class="actions">
+  <button id="add" class="secondary" type="button">Add radio</button>
+  <button id="save" type="button">Save radios and upload icons</button>
+</div>
+</fieldset>
+<button id="retryStations" class="secondary" type="button" hidden>Reload station list</button>
+<div id="status" role="status">Loading stations…</div>
+<script>
+const list=document.querySelector("#stations"),status=document.querySelector("#status");
+const stationEditor=document.querySelector("#stationEditor");
+const retryStations=document.querySelector("#retryStations");
+let savedStationsJson;
+const hostnameInput=document.querySelector("#deviceHostname");
+const hostnameStatus=document.querySelector("#hostnameStatus");
+const timeStatus=document.querySelector("#timeStatus");
+function makeInput(className,value,placeholder){
+  const input=document.createElement("input");
+  input.className=className;
+  input.value=value||"";
+  input.placeholder=placeholder;
+  input.setAttribute("aria-label",className==="name"?"Station name":"Radio stream URL");
+  return input;
+}
+function renumberRows(){
+  [...list.querySelectorAll(".station-row")].forEach((row,index)=>{
+    row.querySelector(".station-number").textContent=String(index+1);
+  });
+}
+function showStationIcon(container,id){
+  let image=container.querySelector("img");
+  if(!image){
+    image=document.createElement("img");
+    image.alt="Current icon";
+    container.prepend(image);
+  }
+  image.src="/api/icon?id="+encodeURIComponent(id)+"&v="+Date.now();
+}
+function addRow(station={id:0,name:"",url:"",hasIcon:false}){
+  const row=document.createElement("section");
+  row.className="station-row";
+  row.dataset.id=station.id||0;
+  const number=document.createElement("span");
+  number.className="station-number";
+  number.textContent=String(list.children.length+1);
+  row.append(number);
+  const name=makeInput("name",station.name,"Station name");
+  row.append(name);
+  const url=makeInput("url",station.url,"https://stream.example/radio");
+  url.type="url";
+  row.append(url);
+  const icon=document.createElement("div");
+  icon.className="station-icon";
+  if(station.hasIcon)showStationIcon(icon,station.id);
+  const file=document.createElement("input");
+  file.type="file";
+  file.accept="image/jpeg,image/png";
+  file.setAttribute("aria-label","Choose JPEG or PNG icon");
+  icon.append(file);
+  row.append(icon);
+  const remove=document.createElement("button");
+  remove.className="remove";
+  remove.type="button";
+  remove.textContent="Remove";
+  remove.onclick=()=>{row.remove();renumberRows();};
+  row.append(remove);
+  list.append(row);
+}
+async function loadStations(){
+  stationEditor.disabled=true;
+  retryStations.hidden=true;
+  status.textContent="Loading stations…";
+  try{
+    const response=await fetch("/api/stations",{cache:"no-store"});
+    if(!response.ok)throw new Error("Could not load station list.");
+    const data=await response.json();
+    if(!Array.isArray(data.stations))throw new Error("Invalid station list.");
+    list.replaceChildren();
+    data.stations.forEach(addRow);
+    savedStationsJson=JSON.stringify(data.stations.map(({id,name,url})=>({id,name,url})));
+    stationEditor.disabled=false;
+    status.textContent="";
+  }catch(error){
+    status.textContent=error.message;
+    retryStations.hidden=false;
+  }
+}
+retryStations.onclick=loadStations;
+async function loadHostname(){
+  const response=await fetch("/api/hostname");
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Could not load device hostname");
+  hostnameInput.value=result.hostname;
+}
+async function loadTimeSettings(){
+  const response=await fetch("/api/time");
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Could not load time settings");
+  document.querySelectorAll(".ntp-server").forEach((input,index)=>{
+    input.value=result.servers[index]||"";
+  });
+  const timeZone=document.querySelector("#timeZone");
+  timeZone.replaceChildren();
+  result.timezones.forEach(zone=>{
+    const option=document.createElement("option");
+    option.value=zone.value;
+    option.textContent=zone.label;
+    timeZone.append(option);
+  });
+  timeZone.value=result.timezone;
+  if(timeZone.value!==result.timezone)throw new Error("Saved time zone is not available");
+}
+document.querySelector("#saveTime").onclick=async()=>{
+  const button=document.querySelector("#saveTime");
+  button.disabled=true;
+  timeStatus.textContent="Saving time settings…";
+  try{
+    const response=await fetch("/api/time",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
+      servers:[...document.querySelectorAll(".ntp-server")].map(input=>input.value.trim()),
+      timezone:document.querySelector("#timeZone").value
+    })});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not save time settings");
+    timeStatus.textContent="Time settings saved. NTP synchronization will use them.";
+  }catch(error){
+    timeStatus.textContent=error.message;
+  }finally{
+    button.disabled=false;
+  }
+};
+document.querySelector("#saveHostname").onclick=async()=>{
+  const button=document.querySelector("#saveHostname");
+  button.disabled=true;
+  let restarting=false;
+  hostnameStatus.textContent="Saving hostname…";
+  try{
+    const response=await fetch("/api/hostname",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({hostname:hostnameInput.value.trim()})});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not save hostname");
+    restarting=Boolean(result.restarting);
+    hostnameStatus.textContent=result.unchanged
+      ?"Hostname is unchanged."
+      :"Hostname saved. The radio is restarting to apply it.";
+  }catch(error){
+    hostnameStatus.textContent=error.message;
+  }finally{
+    if(!restarting)button.disabled=false;
+  }
+};
+document.querySelector("#add").onclick=()=>addRow();
+document.querySelector("#save").onclick=async()=>{
+  if(stationEditor.disabled)return;
+  stationEditor.disabled=true;
+  status.textContent="Saving…";
+  let needsReload=false;
+  try{
+    const rows=[...list.querySelectorAll(".station-row")];
+    const stations=rows.map(row=>({id:Number(row.dataset.id)||0,name:row.querySelector(".name").value.trim(),url:row.querySelector(".url").value.trim()}));
+    if(JSON.stringify(stations)!==savedStationsJson){
+      needsReload=true;
+      const response=await fetch("/api/stations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({stations})});
+      const result=await response.json();
+      if(!response.ok){
+        needsReload=false;
+        throw new Error(result.error||"Could not save radios");
+      }
+      if(result.stations.length!==rows.length||!result.stations.every(station=>Number.isInteger(station.id)&&station.id>0)){
+        throw new Error("Invalid station save response.");
+      }
+      rows.forEach((row,i)=>{
+        stations[i].id=result.stations[i].id;
+        row.dataset.id=stations[i].id;
+      });
+      savedStationsJson=JSON.stringify(stations);
+      needsReload=false;
+    }
+    for(const row of rows){
+      const input=row.querySelector('input[type="file"]');
+      const file=input.files[0];
+      if(!file)continue;
+      const form=new FormData();form.append("icon",file,file.name);
+      const upload=await fetch("/api/icon?id="+encodeURIComponent(row.dataset.id),{method:"POST",body:form});
+      const uploadResult=await upload.json();if(!upload.ok)throw new Error(uploadResult.error||"Icon upload failed");
+      input.value="";
+      showStationIcon(row.querySelector(".station-icon"),row.dataset.id);
+    }
+    status.textContent="Saved.";
+  }catch(error){
+    status.textContent=needsReload?"Save result unknown. Reload the station list before editing.":error.message;
+  }finally{
+    stationEditor.disabled=needsReload;
+    retryStations.hidden=!needsReload;
+  }
+};
+loadStations();
+loadHostname().catch(error=>{hostnameStatus.textContent=error.message;});
+loadTimeSettings().catch(error=>{timeStatus.textContent=error.message;});
+</script>
+</body>
+</html>
