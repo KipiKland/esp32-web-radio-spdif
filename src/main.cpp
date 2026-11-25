@@ -4,6 +4,7 @@
 #include <Wire.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -232,6 +233,11 @@ uint32_t lastWifiAttempt = 0;
 uint32_t lastWifiDraw = 0;
 uint32_t lastClockDraw = 0;
 uint32_t lastLog = 0;
+std::atomic<bool> serialDiagnosticsEnabled{false};
+constexpr char DIAGNOSTICS_NAMESPACE[] = "radio-diag";
+constexpr char DIAGNOSTICS_KEY[] = "serial";
+
+#define DIAGNOSTICS_LOG(call) do { if (serialDiagnosticsEnabled.load()) { call; } } while (false)
 uint32_t lastTouchCheck = 0;
 uint32_t lastNtpAttempt = 0;
 
@@ -349,19 +355,19 @@ void onWifiEvent(WiFiEvent_t event,
 
         case ARDUINO_EVENT_WIFI_STA_START:
             wifiEventState = 1;
-            Serial.println("[WiFi] Radio started");
+            DIAGNOSTICS_LOG(Serial.println("[WiFi] Radio started"));
             break;
 
         case ARDUINO_EVENT_WIFI_STA_CONNECTED:
             wifiEventState = 2;
             wifiLastReason = 0;
-            Serial.println("[WiFi] Associated");
+            DIAGNOSTICS_LOG(Serial.println("[WiFi] Associated"));
             break;
 
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
             wifiEventState = 3;
             wifiLastReason = 0;
-            Serial.println("[WiFi] Got IP");
+            DIAGNOSTICS_LOG(Serial.println("[WiFi] Got IP"));
             break;
 
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
@@ -369,10 +375,10 @@ void onWifiEvent(WiFiEvent_t event,
             wifiLastReason =
                 info.wifi_sta_disconnected.reason;
 
-            Serial.printf(
+            DIAGNOSTICS_LOG(Serial.printf(
                 "[WiFi] Disconnected: %u\n",
                 wifiLastReason
-            );
+            ));
             break;
 
         default:
@@ -776,7 +782,7 @@ void drawAudioInfo() {
 
         if (iconData &&
             !display.drawPng(iconData, iconSize, 10, 104)) {
-            Serial.println("[Display] Could not draw codec icon");
+            DIAGNOSTICS_LOG(Serial.println("[Display] Could not draw codec icon"));
         }
         display.setTextColor(TFT_WHITE, TFT_BLACK);
         display.drawString(codecBadgeText, 100, 113);
@@ -976,11 +982,11 @@ void initRadioIconCache() {
     radioIconCacheReady =
         LittleFS.begin(true, "/littlefs", 10, "radio_icons");
     if (radioIconCacheReady) {
-        Serial.printf("[Icons] Cache ready: %lu bytes available\n",
+        DIAGNOSTICS_LOG(Serial.printf("[Icons] Cache ready: %lu bytes available\n",
                       static_cast<unsigned long>(
-                          LittleFS.totalBytes() - LittleFS.usedBytes()));
+                          LittleFS.totalBytes() - LittleFS.usedBytes())));
     } else {
-        Serial.println("[Icons] Cache filesystem initialization failed");
+        DIAGNOSTICS_LOG(Serial.println("[Icons] Cache filesystem initialization failed"));
     }
 }
 
@@ -1042,7 +1048,7 @@ void loadDefaultRadioStations() {
     constexpr size_t count = sizeof(DEFAULT_RADIO_STATIONS) / sizeof(DEFAULT_RADIO_STATIONS[0]);
     StationList defaults = allocateStations(count);
     if (!defaults) {
-        Serial.println("[Radio] Could not allocate default station list");
+        DIAGNOSTICS_LOG(Serial.println("[Radio] Could not allocate default station list"));
         return;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -1145,8 +1151,8 @@ bool loadStationFile(const char* path) {
     radioStationCount = count;
     nextRadioStationId = greatestId + 1;
     if (nextRadioStationId == 0) nextRadioStationId = 1;
-    Serial.printf("[Web] Loaded %u stations from %s\n",
-                  static_cast<unsigned>(radioStationCount), path);
+    DIAGNOSTICS_LOG(Serial.printf("[Web] Loaded %u stations from %s\n",
+                  static_cast<unsigned>(radioStationCount), path));
     return true;
 }
 
@@ -1461,8 +1467,8 @@ void handleRadioIconUpload() {
             return;
         }
         if (hadOldIcon) LittleFS.remove(backupPath);
-        Serial.printf("[Web] Saved icon for station ID %lu\n",
-                      static_cast<unsigned long>(radioIconUploadStationId));
+        DIAGNOSTICS_LOG(Serial.printf("[Web] Saved icon for station ID %lu\n",
+                      static_cast<unsigned long>(radioIconUploadStationId)));
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         setIconUploadError("Icon upload was interrupted");
     }
@@ -1572,7 +1578,7 @@ void loadTimeSettings() {
 
     Preferences preferences;
     if (!preferences.begin("radio-time", true)) {
-        Serial.println("[NTP] Could not open time settings; using defaults");
+        DIAGNOSTICS_LOG(Serial.println("[NTP] Could not open time settings; using defaults"));
         return;
     }
     const String stored = preferences.getString("config", "");
@@ -1581,7 +1587,7 @@ void loadTimeSettings() {
 
     JsonDocument document;
     if (deserializeJson(document, stored)) {
-        Serial.println("[NTP] Saved time settings are invalid; using defaults");
+        DIAGNOSTICS_LOG(Serial.println("[NTP] Saved time settings are invalid; using defaults"));
         return;
     }
 
@@ -1589,7 +1595,7 @@ void loadTimeSettings() {
     const char* timeZone = document["timezone"] | "";
     if (servers.size() != NTP_SERVER_COUNT ||
         !findTimeZoneOption(timeZone)) {
-        Serial.println("[NTP] Saved time settings are invalid; using defaults");
+        DIAGNOSTICS_LOG(Serial.println("[NTP] Saved time settings are invalid; using defaults"));
         return;
     }
 
@@ -1598,14 +1604,14 @@ void loadTimeSettings() {
     for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
         const char* server = servers[i] | "";
         if (!isValidNtpServer(server)) {
-            Serial.println("[NTP] Saved NTP server is invalid; using defaults");
+            DIAGNOSTICS_LOG(Serial.println("[NTP] Saved NTP server is invalid; using defaults"));
             return;
         }
         if (server[0]) hasServer = true;
         snprintf(loadedServers[i], sizeof(loadedServers[i]), "%s", server);
     }
     if (!hasServer) {
-        Serial.println("[NTP] No saved NTP servers; using defaults");
+        DIAGNOSTICS_LOG(Serial.println("[NTP] No saved NTP servers; using defaults"));
         return;
     }
 
@@ -1616,7 +1622,7 @@ void loadTimeSettings() {
 void loadDeviceHostname() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", true)) {
-        Serial.println("[WiFi] Could not open hostname storage; using default");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open hostname storage; using default"));
         return;
     }
 
@@ -1624,7 +1630,7 @@ void loadDeviceHostname() {
         preferences.getString("hostname", DEFAULT_DEVICE_HOSTNAME);
     preferences.end();
     if (!isValidDeviceHostname(stored.c_str())) {
-        Serial.println("[WiFi] Saved hostname is invalid; using default");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved hostname is invalid; using default"));
         return;
     }
     snprintf(deviceHostname, sizeof(deviceHostname), "%s", stored.c_str());
@@ -1633,19 +1639,19 @@ void loadDeviceHostname() {
 bool storeDeviceHostname(const char* hostname) {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", false)) {
-        Serial.println("[WiFi] Could not open hostname storage");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open hostname storage"));
         return false;
     }
     const bool saved = preferences.putString("hostname", hostname) > 0;
     preferences.end();
-    if (!saved) Serial.println("[WiFi] Could not save hostname");
+    if (!saved) DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not save hostname"));
     return saved;
 }
 
 bool loadSavedWiFiCredentials() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", true)) {
-        Serial.println("[WiFi] Could not open credential storage");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open credential storage"));
         return false;
     }
 
@@ -1655,7 +1661,7 @@ bool loadSavedWiFiCredentials() {
 
     JsonDocument document;
     if (deserializeJson(document, stored)) {
-        Serial.println("[WiFi] Saved credentials are invalid");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved credentials are invalid"));
         return false;
     }
 
@@ -1664,7 +1670,7 @@ bool loadSavedWiFiCredentials() {
     const size_t passwordLength = strlen(password);
     if (!ssid[0] || strlen(ssid) > 32 ||
         passwordLength > 64 || !isValidWiFiPassword(password)) {
-        Serial.println("[WiFi] Saved credentials have invalid lengths");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved credentials have invalid lengths"));
         return false;
     }
 
@@ -1696,11 +1702,11 @@ bool scanNearbyWiFiNetworks() {
     nearbyWiFiScanComplete = false;
     WiFi.mode(WIFI_STA);
 
-    Serial.println("[WiFi] Scanning nearby networks before setup hotspot");
+    DIAGNOSTICS_LOG(Serial.println("[WiFi] Scanning nearby networks before setup hotspot"));
     const int16_t found = WiFi.scanNetworks(false, true);
     if (found < 0) {
         WiFi.scanDelete();
-        Serial.printf("[WiFi] Startup network scan failed: %d\n", found);
+        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Startup network scan failed: %d\n", found));
         return false;
     }
 
@@ -1734,8 +1740,8 @@ bool scanNearbyWiFiNetworks() {
 
     WiFi.scanDelete();
     nearbyWiFiScanComplete = true;
-    Serial.printf("[WiFi] Startup scan found %u networks\n",
-                  static_cast<unsigned>(nearbyWiFiNetworkCount));
+    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Startup scan found %u networks\n",
+                  static_cast<unsigned>(nearbyWiFiNetworkCount)));
     return true;
 }
 
@@ -1746,7 +1752,7 @@ bool startWiFiProvisioning() {
 
     if (!WiFi.softAP(WIFI_SETUP_SSID)) {
         wifiAPActive = false;
-        Serial.println("[WiFi] Could not start setup hotspot");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not start setup hotspot"));
         setRadioStatus("Wi-Fi setup hotspot failed");
         if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
         return false;
@@ -1755,9 +1761,9 @@ bool startWiFiProvisioning() {
     wifiAPActive = true;
     wifiDnsActive = wifiDnsServer.start(53, "*", WiFi.softAPIP());
     if (wifiDnsActive) {
-        Serial.println("[WiFi] Captive portal DNS started");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Captive portal DNS started"));
     } else {
-        Serial.println("[WiFi] Could not start captive portal DNS");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not start captive portal DNS"));
     }
     wifiProvisioningConnectPending = false;
     wifiProvisioningConnectInProgress = false;
@@ -1778,9 +1784,9 @@ bool startWiFiProvisioning() {
     if (audioInitialized) radioAudio.stopSong();
     setRadioStatus("Wi-Fi setup mode");
 
-    Serial.printf("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID);
-    Serial.printf("[WiFi] Open http://%s/ to configure Wi-Fi\n",
-                  WiFi.softAPIP().toString().c_str());
+    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID));
+    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Open http://%s/ to configure Wi-Fi\n",
+                  WiFi.softAPIP().toString().c_str()));
     if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
     return true;
 }
@@ -1788,7 +1794,7 @@ bool startWiFiProvisioning() {
 bool eraseSavedWiFiCredentials() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", false)) {
-        Serial.println("[WiFi] Could not open credential storage to erase");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open credential storage to erase"));
         return false;
     }
 
@@ -1796,7 +1802,7 @@ bool eraseSavedWiFiCredentials() {
                          preferences.remove("credentials");
     preferences.end();
     if (!removed) {
-        Serial.println("[WiFi] Could not erase saved credentials");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not erase saved credentials"));
         return false;
     }
 
@@ -1880,7 +1886,7 @@ void handleSaveWiFiCredentials() {
     snprintf(pendingWiFiPassword, sizeof(pendingWiFiPassword), "%s", password);
     wifiProvisioningConnectPending = true;
     wifiProvisioningConnectAt = millis() + 1200;
-    Serial.printf("[WiFi] Testing network: %s\n", ssid);
+    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Testing network: %s\n", ssid));
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -2026,8 +2032,33 @@ void handleSaveTimeSettings() {
              timeZoneOption->posixRule);
     ntpConfigured = false;
     lastNtpAttempt = 0;
-    Serial.println("[NTP] Time settings saved; synchronization requested");
+    DIAGNOSTICS_LOG(Serial.println("[NTP] Time settings saved; synchronization requested"));
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+void sendSerialDiagnosticsSetting() {
+    radioWebServer.send(200, "application/json", serialDiagnosticsEnabled.load()
+        ? "{\"enabled\":true}" : "{\"enabled\":false}");
+}
+
+void handleSaveSerialDiagnosticsSetting() {
+    JsonDocument document;
+    if (deserializeJson(document, radioWebServer.arg("plain")) ||
+        !document["enabled"].is<bool>()) {
+        sendJsonError(400, "Expected a boolean diagnostics setting");
+        return;
+    }
+    const bool enabled = document["enabled"].as<bool>();
+    if (enabled != serialDiagnosticsEnabled.load()) {
+        Preferences preferences;
+        if (!preferences.begin(DIAGNOSTICS_NAMESPACE, false) ||
+            !preferences.putBool(DIAGNOSTICS_KEY, enabled)) {
+            sendJsonError(500, "Could not save the serial diagnostics setting");
+            return;
+        }
+        serialDiagnosticsEnabled.store(enabled);
+    }
+    sendSerialDiagnosticsSetting();
 }
 
 void startRadioWebServer() {
@@ -2042,6 +2073,8 @@ void startRadioWebServer() {
     radioWebServer.on("/api/wifi", HTTP_POST, handleSaveWiFiCredentials);
     radioWebServer.on("/api/hostname", HTTP_GET, sendDeviceHostname);
     radioWebServer.on("/api/hostname", HTTP_POST, handleSaveDeviceHostname);
+    radioWebServer.on("/api/diagnostics", HTTP_GET, sendSerialDiagnosticsSetting);
+    radioWebServer.on("/api/diagnostics", HTTP_POST, handleSaveSerialDiagnosticsSetting);
     radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
     radioWebServer.on("/api/time", HTTP_POST, handleSaveTimeSettings);
     radioWebServer.on("/api/stations", HTTP_GET, sendRadioStationList);
@@ -2061,7 +2094,7 @@ void startRadioWebServer() {
         sendJsonError(404, "Not found");
     });
     radioWebServer.begin();
-    Serial.println("[Web] Radio settings server listening on port 80");
+    DIAGNOSTICS_LOG(Serial.println("[Web] Radio settings server listening on port 80"));
 }
 
 void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
@@ -2082,8 +2115,8 @@ void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
               0.0f, 0.0f, datum_t::middle_center);
     if (!drawn) {
         deleteStationIcon(stationId);
-        Serial.printf("[Icons] Could not decode artwork for station ID %lu\n",
-                      static_cast<unsigned long>(stationId));
+        DIAGNOSTICS_LOG(Serial.printf("[Icons] Could not decode artwork for station ID %lu\n",
+                      static_cast<unsigned long>(stationId)));
     }
 }
 
@@ -2250,7 +2283,7 @@ void initMenuCarousel() {
     menuCarouselFrameReady =
         menuCarouselFrame.createSprite(320, MENU_TILE_HEIGHT) != nullptr;
     if (!menuCarouselFrameReady) {
-        Serial.println("[Menu] Could not allocate carousel frame");
+        DIAGNOSTICS_LOG(Serial.println("[Menu] Could not allocate carousel frame"));
         return;
     }
 
@@ -2261,8 +2294,8 @@ void initMenuCarousel() {
         if (!menuTileSprites[slot].createSprite(
                 MENU_CARD_STRIDE, MENU_TILE_HEIGHT)) {
             menuTileCacheReady = false;
-            Serial.printf("[Menu] Could not allocate tile cache %u\n",
-                          static_cast<unsigned>(slot));
+            DIAGNOSTICS_LOG(Serial.printf("[Menu] Could not allocate tile cache %u\n",
+                          static_cast<unsigned>(slot)));
             for (size_t i = 0; i < slot; ++i) menuTileSprites[i].deleteSprite();
             break;
         }
@@ -2380,12 +2413,12 @@ void toggleScreen() {
 
     if (currentScreen == SCREEN_MAIN) {
 
-        Serial.println("[Touch] Opening menu");
+        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening menu"));
         drawMenuScreen();
 
     } else if (currentScreen == SCREEN_MENU) {
 
-        Serial.println("[Touch] Opening Wi-Fi setup");
+        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi setup"));
         drawWiFiSetupScreen();
 
     } else {
@@ -2393,10 +2426,10 @@ void toggleScreen() {
         wifiResetConfirmationVisible = false;
         wifiResetFailed = false;
         if (radioIsPlaying()) {
-            Serial.println("[Touch] Returning to radio");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Returning to radio"));
             drawMainScreen();
         } else {
-            Serial.println("[Touch] Returning to radio selection");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Returning to radio selection"));
             drawMenuScreen();
         }
     }
@@ -2407,7 +2440,7 @@ void toggleScreen() {
 // ==========================================
 void initTouch() {
 
-    Serial.println("[Touch] Initializing...");
+    DIAGNOSTICS_LOG(Serial.println("[Touch] Initializing..."));
 
     touch.setPins(TOUCH_RST, TOUCH_IRQ);
 
@@ -2431,14 +2464,14 @@ void initTouch() {
     }
 
     if (!touchInitialized) {
-        Serial.println("[Touch] Controller NOT found");
+        DIAGNOSTICS_LOG(Serial.println("[Touch] Controller NOT found"));
         return;
     }
 
-    Serial.printf(
+    DIAGNOSTICS_LOG(Serial.printf(
         "[Touch] Controller: %s\n",
         touch.getModelName()
-    );
+    ));
 
     // Coordinate from LilyGO example
     touch.setCenterButtonCoordinate(85, 360);
@@ -2450,7 +2483,7 @@ void initTouch() {
     // Required for regular polling on CST816
     touch.disableAutoSleep();
 
-    Serial.println("[Touch] Ready");
+    DIAGNOSTICS_LOG(Serial.println("[Touch] Ready"));
 }
 
 // ==========================================
@@ -2492,26 +2525,26 @@ void selectRadio(size_t stationIndex) {
     pendingStreamTitleUpdate = false;
     portEXIT_CRITICAL(&audioInfoMux);
 
-    Serial.printf("[Radio] Selected: %s\n",
-                  radioStations[stationIndex].name);
+    DIAGNOSTICS_LOG(Serial.printf("[Radio] Selected: %s\n",
+                  radioStations[stationIndex].name));
 }
 
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
-    Serial.printf("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
-                  screenX, screenY, wifiResetConfirmationVisible);
+    DIAGNOSTICS_LOG(Serial.printf("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
+                  screenX, screenY, wifiResetConfirmationVisible));
 
     if (wifiResetConfirmationVisible) {
         if (screenY >= 98 && screenY < 153 &&
             screenX >= 34 && screenX < 158) {
-            Serial.println("[Touch] Wi-Fi reset cancelled");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi reset cancelled"));
             wifiResetConfirmationVisible = false;
             wifiResetFailed = false;
             drawWiFiSetupScreen();
         } else if (screenY >= 98 && screenY < 153 &&
                    screenX >= 162 && screenX < 286) {
-            Serial.println("[Touch] Wi-Fi reset confirmed");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi reset confirmed"));
             if (eraseSavedWiFiCredentials()) {
-                Serial.println("[WiFi] Credentials erased; rebooting");
+                DIAGNOSTICS_LOG(Serial.println("[WiFi] Credentials erased; rebooting"));
                 display.fillScreen(TFT_BLACK);
                 display.setTextColor(TFT_WHITE, TFT_BLACK);
                 display.drawString("Wi-Fi reset; rebooting", 10, 70);
@@ -2522,7 +2555,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                 drawWiFiSetupScreen();
             }
         } else {
-            Serial.println("[Touch] Wi-Fi dialog press outside buttons");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi dialog press outside buttons"));
         }
         return;
     }
@@ -2531,7 +2564,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         screenX < WIFI_SETUP_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
         screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
-        Serial.println("[Touch] Opening Wi-Fi reset confirmation");
+        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi reset confirmation"));
         wifiResetConfirmationVisible = true;
         wifiResetFailed = false;
         drawWiFiSetupScreen();
@@ -2556,7 +2589,7 @@ void updateTouch() {
     if (homePending) {
 
         if (currentScreen == SCREEN_WIFI_SETUP) {
-            Serial.println("[Touch] Wi-Fi screen received home-button event");
+            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi screen received home-button event"));
         }
         homePending = false;
         menuTouchActive = false;
@@ -2753,15 +2786,15 @@ void updateMenuMotion(uint32_t now) {
 // ==========================================
 void initWiFi() {
 
-    Serial.println("[WiFi] Initializing...");
+    DIAGNOSTICS_LOG(Serial.println("[WiFi] Initializing..."));
 
     loadTimeSettings();
     loadDeviceHostname();
     WiFi.persistent(false);
     WiFi.onEvent(onWifiEvent);
     if (!WiFi.setHostname(deviceHostname)) {
-        Serial.printf("[WiFi] Could not set hostname: %s\n",
-                      deviceHostname);
+        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Could not set hostname: %s\n",
+                      deviceHostname));
     }
     WiFi.setAutoReconnect(false);
 
@@ -2769,13 +2802,13 @@ void initWiFi() {
 
     if (loadSavedWiFiCredentials()) {
         WiFi.mode(WIFI_STA);
-        Serial.printf("[WiFi] Connecting to saved network: %s\n",
-                      configuredWiFiSSID);
+        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Connecting to saved network: %s\n",
+                      configuredWiFiSSID));
         WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
         drawMenuScreen();
     } else {
         wifiCredentialsConfigured = false;
-        Serial.println("[WiFi] No saved network; scanning before setup");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] No saved network; scanning before setup"));
         scanNearbyWiFiNetworks();
         startWiFiProvisioning();
         drawWiFiSetupScreen();
@@ -2790,8 +2823,8 @@ void printNtpSync(const char* event, const NtpSyncRecord& sync) {
     char timestamp[32];
     gmtime_r(&sync.time, &utc);
     strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S UTC", &utc);
-    Serial.printf("[NTP] %s #%lu at %s from %s\n", event,
-                  static_cast<unsigned long>(sync.count), timestamp, sync.server);
+    DIAGNOSTICS_LOG(Serial.printf("[NTP] %s #%lu at %s from %s\n", event,
+                  static_cast<unsigned long>(sync.count), timestamp, sync.server));
 }
 
 void onNtpSync(struct timeval* tv) {
@@ -2824,7 +2857,7 @@ void onNtpSync(struct timeval* tv) {
     sync.count = lastNtpSync.count + 1;
     lastNtpSync = sync;
     portEXIT_CRITICAL(&ntpSyncMux);
-    printNtpSync("Synchronized", sync);
+    DIAGNOSTICS_LOG(printNtpSync("Synchronized", sync));
 }
 
 void printNtpDiagnostics() {
@@ -2834,8 +2867,8 @@ void printNtpDiagnostics() {
     if (sync.count) {
         printNtpSync("Last sync", sync);
     } else {
-        Serial.println(wifiConnected ? "[NTP] Waiting for first sync"
-                                     : "[NTP] Waiting for Wi-Fi");
+        DIAGNOSTICS_LOG(Serial.println(wifiConnected ? "[NTP] Waiting for first sync"
+                                     : "[NTP] Waiting for Wi-Fi"));
     }
 }
 
@@ -2848,8 +2881,8 @@ void updateNtp(uint32_t now) {
         if (now - lastNtpAttempt >= NTP_RETRY_MS ||
             lastNtpAttempt == 0) {
 
-            Serial.println(lastNtpAttempt ? "[NTP] Retrying synchronization"
-                                          : "[NTP] Starting synchronization");
+            DIAGNOSTICS_LOG(Serial.println(lastNtpAttempt ? "[NTP] Retrying synchronization"
+                                          : "[NTP] Starting synchronization"));
             lastNtpAttempt = now;
 
             const char* configuredServers[NTP_SERVER_COUNT] = {
@@ -2859,8 +2892,8 @@ void updateNtp(uint32_t now) {
             for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
                 if (ntpServers[i][0]) {
                     configuredServers[configuredServerCount++] = ntpServers[i];
-                    Serial.printf("[NTP] Configured server %u: %s\n",
-                                  static_cast<unsigned>(configuredServerCount), ntpServers[i]);
+                    DIAGNOSTICS_LOG(Serial.printf("[NTP] Configured server %u: %s\n",
+                                  static_cast<unsigned>(configuredServerCount), ntpServers[i]));
                 }
             }
             configTzTime(
@@ -2895,13 +2928,13 @@ void updateWiFi() {
         wifiProvisioningConnectInProgress = true;
         wifiProvisioningConnectStartedAt = now;
         lastWifiAttempt = now;
-        Serial.printf("[WiFi] Connecting to configured network: %s\n",
-                      pendingWiFiSSID);
+        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Connecting to configured network: %s\n",
+                      pendingWiFiSSID));
     }
 
     if (wifiProvisioningRestartAt &&
         static_cast<int32_t>(now - wifiProvisioningRestartAt) >= 0) {
-        Serial.println("[WiFi] Setup successful; rebooting to use saved network");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Setup successful; rebooting to use saved network"));
         delay(100);
         ESP.restart();
     }
@@ -2917,7 +2950,7 @@ void updateWiFi() {
         if (connected) {
             if (storeWiFiCredentials(pendingWiFiSSID, pendingWiFiPassword)) {
                 wifiProvisioningRestartAt = now + 3000;
-                Serial.println("[WiFi] Credentials saved; restarting in 3 seconds");
+                DIAGNOSTICS_LOG(Serial.println("[WiFi] Credentials saved; restarting in 3 seconds"));
             } else {
                 wifiProvisioningError = "Connected, but saving Wi-Fi credentials failed. Try again.";
             }
@@ -2932,7 +2965,7 @@ void updateWiFi() {
             WiFi.disconnect(false, false);
             WiFi.mode(WIFI_AP);
             connected = false;
-            Serial.println(wifiProvisioningError);
+            DIAGNOSTICS_LOG(Serial.println(wifiProvisioningError));
         }
     }
 
@@ -2942,19 +2975,19 @@ void updateWiFi() {
 
         if (connected) {
 
-            Serial.printf(
+            DIAGNOSTICS_LOG(Serial.printf(
                 "[WiFi] Connected: %s\n",
                 WiFi.localIP().toString().c_str()
-            );
-            Serial.printf(
+            ));
+            DIAGNOSTICS_LOG(Serial.printf(
                 "[Web] Open http://%s/ to edit radios\n",
                 WiFi.localIP().toString().c_str()
-            );
+            ));
 
-            Serial.printf(
+            DIAGNOSTICS_LOG(Serial.printf(
                 "[WiFi] Hostname: %s\n",
                 WiFi.getHostname()
-            );
+            ));
 
             if (!wifiAPActive) {
                 lastRadioAttempt = 0;
@@ -2964,8 +2997,8 @@ void updateWiFi() {
             }
 
         } else {
-            Serial.println("[WiFi] Connection lost");
-            Serial.println("[NTP] Waiting for Wi-Fi to reconnect");
+            DIAGNOSTICS_LOG(Serial.println("[WiFi] Connection lost"));
+            DIAGNOSTICS_LOG(Serial.println("[NTP] Waiting for Wi-Fi to reconnect"));
             ntpConfigured = false;
             lastNtpAttempt = 0;
             lastRadioAttempt = 0;
@@ -3001,7 +3034,7 @@ void updateWiFi() {
         now - lastWifiAttempt >= WIFI_RETRY_MS) {
 
         lastWifiAttempt = now;
-        Serial.println("[WiFi] Reconnecting...");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Reconnecting..."));
         WiFi.reconnect();
     }
 }
@@ -3021,11 +3054,11 @@ bool initAudio() {
     if (audioInitialized) {
         radioAudio.setOutputSampleRate(Audio::SR_48000);
         radioAudio.setVolume(15);
-        Serial.println("[I2S] Radio audio output initialized");
+        DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialized"));
         setRadioStatus("I2S ready; waiting for WiFi");
 
     } else {
-        Serial.println("[I2S] Radio audio output initialization failed");
+        DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialization failed"));
         setRadioStatus("I2S initialization failed");
     }
 
@@ -3059,13 +3092,13 @@ void updateRadio() {
 
         if (radioAudio.connecttohost(radioStations[requestedStationIndex].url)) {
             selectedStationIndex = requestedStationIndex;
-            Serial.printf("[Radio] Connecting to %s\n",
-                          radioStations[requestedStationIndex].name);
+            DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",
+                          radioStations[requestedStationIndex].name));
             setRadioStatus("Buffering radio stream");
         } else {
             selectedStationIndex = -1;
-            Serial.printf("[Radio] Connection failed: %s\n",
-                          radioStations[requestedStationIndex].name);
+            DIAGNOSTICS_LOG(Serial.printf("[Radio] Connection failed: %s\n",
+                          radioStations[requestedStationIndex].name));
             setRadioStatus("Connection failed; retrying");
         }
     }
@@ -3073,7 +3106,7 @@ void updateRadio() {
     if (radioPlaybackScreenPending && radioIsPlaying()) {
         radioPlaybackScreenPending = false;
         if (currentScreen == SCREEN_MENU) {
-            Serial.println("[Radio] Stream active; opening playback screen");
+            DIAGNOSTICS_LOG(Serial.println("[Radio] Stream active; opening playback screen"));
             drawMainScreen();
         }
     }
@@ -3104,7 +3137,7 @@ void initDisplay() {
         }
     } else {
         wifiTopBarSprite.deleteSprite();
-        Serial.println("[Display] Top-bar sprite allocation failed");
+        DIAGNOSTICS_LOG(Serial.println("[Display] Top-bar sprite allocation failed"));
     }
 
     mainTextSprite.setColorDepth(1);
@@ -3114,7 +3147,7 @@ void initDisplay() {
         mainTextSprite.setBitmapColor(TFT_WHITE, TFT_BLACK);
     } else {
         mainTextSprite.deleteSprite();
-        Serial.println("[Display] Text sprite allocation failed");
+        DIAGNOSTICS_LOG(Serial.println("[Display] Text sprite allocation failed"));
     }
 
     drawClock();
@@ -3132,9 +3165,14 @@ void initDisplay() {
 void setup() {
 
     Serial.begin(115200);
+    Preferences preferences;
+    if (preferences.begin(DIAGNOSTICS_NAMESPACE, true)) {
+        serialDiagnosticsEnabled.store(preferences.getBool(DIAGNOSTICS_KEY, false));
+        preferences.end();
+    }
     delay(500);
 
-    Serial.println("=== ESP32 WEB RADIO ===");
+    DIAGNOSTICS_LOG(Serial.println("=== ESP32 WEB RADIO ==="));
 
     initRadioIconCache();
     loadRadioStations();
@@ -3149,6 +3187,20 @@ void setup() {
 // ==========================================
 // MAIN LOOP
 // ==========================================
+void printMemoryUsage(const char* label, unsigned long freeBytes,
+                      unsigned long totalBytes, unsigned long minimumFreeBytes,
+                      unsigned long largestBlock) {
+    if (totalBytes == 0) {
+        Serial.printf("[%s] Unavailable\n", label);
+        return;
+    }
+    constexpr unsigned long bytesPerKiB = 1024;
+    Serial.printf("[%s] %lu / %lu KiB free (%lu%%) | Low since boot: %lu KiB | Largest free block: %lu KiB\n",
+                  label, freeBytes / bytesPerKiB, totalBytes / bytesPerKiB,
+                  freeBytes * 100 / totalBytes, minimumFreeBytes / bytesPerKiB,
+                  largestBlock / bytesPerKiB);
+}
+
 void loop() {
 
     uint32_t now = millis();
@@ -3169,7 +3221,7 @@ void loop() {
     radioWebServer.handleClient();
     if (deviceHostnameRestartAt &&
         static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
-        Serial.println("[WiFi] Rebooting to apply the new hostname");
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] Rebooting to apply the new hostname"));
         delay(100);
         ESP.restart();
     }
@@ -3181,7 +3233,7 @@ void loop() {
     }
 
     // System diagnostics
-    if (now - lastLog >= 10000) {
+    if (serialDiagnosticsEnabled.load() && now - lastLog >= 10000) {
 
         lastLog = now;
 
@@ -3190,20 +3242,10 @@ void loop() {
             "[System] Uptime: %lu s\n",
             (unsigned long)(now / 1000)
         );
-        Serial.printf(
-            "[Memory] Internal free/min/largest: %lu/%lu/%lu B of %lu B\n",
-            static_cast<unsigned long>(ESP.getFreeHeap()),
-            static_cast<unsigned long>(ESP.getMinFreeHeap()),
-            static_cast<unsigned long>(ESP.getMaxAllocHeap()),
-            static_cast<unsigned long>(ESP.getHeapSize())
-        );
-        Serial.printf(
-            "[Memory] PSRAM free/min/largest: %lu/%lu/%lu B of %lu B\n",
-            static_cast<unsigned long>(ESP.getFreePsram()),
-            static_cast<unsigned long>(ESP.getMinFreePsram()),
-            static_cast<unsigned long>(ESP.getMaxAllocPsram()),
-            static_cast<unsigned long>(ESP.getPsramSize())
-        );
+        printMemoryUsage("RAM", ESP.getFreeHeap(), ESP.getHeapSize(),
+                         ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
+        printMemoryUsage("PSRAM", ESP.getFreePsram(), ESP.getPsramSize(),
+                         ESP.getMinFreePsram(), ESP.getMaxAllocPsram());
         Serial.printf(
             "[Flash] Firmware: %lu B; free OTA space: %lu B; chip: %lu B\n",
             static_cast<unsigned long>(ESP.getSketchSize()),

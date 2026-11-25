@@ -31,7 +31,8 @@ button:disabled{opacity:.6}
 .actions{display:flex;gap:.7rem;flex-wrap:wrap;margin:1rem 0}
 #stationEditor{border:0;margin:0;padding:0;min-width:0}
 #status{min-height:1.5em;color:#8ce0be}
-#hostnameStatus{min-height:1.5em;margin:.7rem 0 0;color:#8ce0be}
+#hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:#8ce0be}
+#serialDiagnostics{width:auto;min-height:0}
 @media(max-width:720px){
   body{padding:16px 14px calc(20px + env(safe-area-inset-bottom))}
   .panel{padding:.9rem}
@@ -71,6 +72,11 @@ button:disabled{opacity:.6}
   <div id="hostnameStatus" role="status" aria-live="polite"></div>
 </div>
 <div class="panel">
+  <h2>Diagnostics</h2>
+  <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
+  <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
+</div>
+<div class="panel">
   <h2>Time</h2>
   <p>NTP servers are tried in order. Leave optional fields blank to skip them.</p>
   <div class="time-fields">
@@ -107,6 +113,8 @@ const retryStations=document.querySelector("#retryStations");
 let savedStationsJson;
 const hostnameInput=document.querySelector("#deviceHostname");
 const hostnameStatus=document.querySelector("#hostnameStatus");
+const diagnosticsToggle=document.querySelector("#serialDiagnostics");
+const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const timeStatus=document.querySelector("#timeStatus");
 function makeInput(className,value,placeholder){
   const input=document.createElement("input");
@@ -180,6 +188,32 @@ async function loadStations(){
   }
 }
 retryStations.onclick=loadStations;
+async function loadDiagnostics(){
+  const response=await fetch("/api/diagnostics",{cache:"no-store"});
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Could not load serial diagnostics");
+  diagnosticsToggle.checked=result.enabled;
+  diagnosticsToggle.disabled=false;
+}
+diagnosticsToggle.onchange=async()=>{
+  const enabled=diagnosticsToggle.checked;
+  diagnosticsToggle.disabled=true;
+  diagnosticsStatus.textContent="Saving…";
+  try{
+    const response=await fetch("/api/diagnostics",{method:"POST",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled})});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not save serial diagnostics");
+    diagnosticsToggle.checked=result.enabled;
+    diagnosticsStatus.textContent=result.enabled?"Serial diagnostics enabled.":"Serial diagnostics disabled.";
+    diagnosticsToggle.disabled=false;
+  }catch(error){
+    diagnosticsToggle.checked=!enabled;
+    diagnosticsStatus.textContent=error.message;
+    try{await loadDiagnostics();}
+    catch{diagnosticsStatus.textContent+=" Reload the page to check the saved setting.";}
+  }
+};
 async function loadHostname(){
   const response=await fetch("/api/hostname");
   const result=await response.json();
@@ -288,6 +322,7 @@ document.querySelector("#save").onclick=async()=>{
 };
 loadStations();
 loadHostname().catch(error=>{hostnameStatus.textContent=error.message;});
+loadDiagnostics().catch(error=>{diagnosticsStatus.textContent=error.message;});
 loadTimeSettings().catch(error=>{timeStatus.textContent=error.message;});
 </script>
 </body>
