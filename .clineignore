@@ -1,0 +1,10 @@
+.pio/
+.git/
+build/
+managed_components/
+node_modules/
+*.bin
+*.elf
+*.map
+*.o
+*.a
