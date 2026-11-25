@@ -3201,6 +3201,29 @@ void printMemoryUsage(const char* label, unsigned long freeBytes,
                   largestBlock / bytesPerKiB);
 }
 
+void printFlashUsage() {
+    constexpr unsigned long bytesPerKiB = 1024;
+    Serial.printf("[Flash firmware]\n"
+                  "  Installed image: %lu KiB\n"
+                  "  Next OTA slot:   %lu KiB capacity\n"
+                  "  Flash chip:      %lu KiB capacity\n\n",
+                  static_cast<unsigned long>(ESP.getSketchSize()) / bytesPerKiB,
+                  static_cast<unsigned long>(ESP.getFreeSketchSpace()) / bytesPerKiB,
+                  static_cast<unsigned long>(ESP.getFlashChipSize()) / bytesPerKiB);
+
+    Serial.println("[Flash radio filesystem]");
+    if (!radioIconCacheReady) {
+        Serial.println("  Unavailable\n");
+        return;
+    }
+    const unsigned long used = LittleFS.usedBytes();
+    const unsigned long total = LittleFS.totalBytes();
+    Serial.printf("  Used: %lu / %lu KiB (%lu%%)\n"
+                  "  Free: %lu KiB\n\n",
+                  used / bytesPerKiB, total / bytesPerKiB,
+                  total ? used * 100 / total : 0UL, (total - used) / bytesPerKiB);
+}
+
 void loop() {
 
     uint32_t now = millis();
@@ -3237,32 +3260,23 @@ void loop() {
 
         lastLog = now;
 
+        Serial.println();
         printNtpDiagnostics();
+        Serial.println();
         Serial.printf(
-            "[System] Uptime: %lu s\n",
+            "[System] Uptime: %lu s\n\n",
             (unsigned long)(now / 1000)
         );
         printMemoryUsage("RAM", ESP.getFreeHeap(), ESP.getHeapSize(),
                          ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
         printMemoryUsage("PSRAM", ESP.getFreePsram(), ESP.getPsramSize(),
                          ESP.getMinFreePsram(), ESP.getMaxAllocPsram());
-        Serial.printf(
-            "[Flash] Firmware: %lu B; free OTA space: %lu B; chip: %lu B\n",
-            static_cast<unsigned long>(ESP.getSketchSize()),
-            static_cast<unsigned long>(ESP.getFreeSketchSpace()),
-            static_cast<unsigned long>(ESP.getFlashChipSize())
-        );
-        if (radioIconCacheReady) {
-            Serial.printf(
-                "[Flash] Radio filesystem used/total: %lu/%lu B\n",
-                static_cast<unsigned long>(LittleFS.usedBytes()),
-                static_cast<unsigned long>(LittleFS.totalBytes())
-            );
-        }
+        Serial.println();
+        printFlashUsage();
 
         if (wifiConnected) {
             Serial.printf(
-                "[WiFi] RSSI: %d dBm (%d/5)\n",
+                "[WiFi] RSSI: %d dBm (%d/5)\n\n",
                 WiFi.RSSI(),
                 getWifiLevel(WiFi.RSSI())
             );

@@ -21,6 +21,11 @@ input,select{width:100%;min-width:0;min-height:48px;padding:.7rem;border:1px sol
 .time-fields .timezone-field{grid-column:1/-1}
 section.station-row{display:grid;grid-template-columns:2rem minmax(9rem,1fr) minmax(14rem,2fr) minmax(10rem,1fr) auto;gap:.6rem;align-items:center;margin:.75rem 0;padding:.8rem;background:#1b2835;border-radius:.7rem}
 .station-number{color:#b9c5d0;font-weight:700;text-align:center}
+.station-order{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.4rem}
+.station-order button{min-height:36px;padding:.35rem .65rem}
+.drag-handle{display:inline-flex;align-items:center;padding:.35rem .65rem;min-height:36px;cursor:grab;touch-action:none;user-select:none}
+.station-row.drop-target{outline:2px solid #8ce0be}
+.station-row.dragging{opacity:.65}
 button.remove{background:#a33}button.secondary{background:#46596b}
 button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:.5rem;background:#18a878;color:#fff;font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.6}
@@ -42,7 +47,7 @@ button:disabled{opacity:.6}
   .time-fields .timezone-field{grid-column:auto}
   section.station-row{
     grid-template-columns:minmax(0,1fr) auto;
-    grid-template-areas:"number remove" "name name" "url url" "icon icon";
+    grid-template-areas:"number remove" "name name" "url url" "icon icon" "order order";
     gap:.65rem;
     padding:.8rem;
   }
@@ -50,6 +55,7 @@ button:disabled{opacity:.6}
   .station-row .name{grid-area:name}
   .station-row .url{grid-area:url}
   .station-icon{grid-area:icon}
+  .station-order{grid-area:order}
   .station-row .remove{grid-area:remove}
   .actions{flex-direction:column}
   .actions button{width:100%}
@@ -97,6 +103,7 @@ button:disabled{opacity:.6}
 </div>
 <h2>Radios</h2>
 <p>Manage up to 64 radios. Choose a JPEG or PNG file to upload its tile icon (max 256 KB).</p>
+<p>Drag a row by its handle or use the Up and Down buttons. Select Save radios to apply the order on the radio.</p>
 <fieldset id="stationEditor" aria-label="Radio stations" disabled>
 <div id="stations"></div>
 <div class="actions">
@@ -128,6 +135,70 @@ function renumberRows(){
   [...list.querySelectorAll(".station-row")].forEach((row,index)=>{
     row.querySelector(".station-number").textContent=String(index+1);
   });
+}
+function moveStation(row,target,after){
+  if(stationEditor.disabled||!target||target===row)return false;
+  if(after)target.after(row);
+  else target.before(row);
+  renumberRows();
+  status.textContent="Station order changed. Save radios to apply.";
+  return true;
+}
+function addOrderControls(row){
+  const controls=document.createElement("div");
+  controls.className="station-order";
+  const handle=document.createElement("span");
+  handle.className="drag-handle";
+  handle.textContent="↕ Drag";
+  handle.setAttribute("aria-hidden","true");
+  controls.append(handle);
+  let pointerId=null,target=null,after=false;
+  const clearTarget=()=>target?.classList.remove("drop-target");
+  const finishDrag=event=>{
+    if(event.pointerId!==pointerId)return;
+    clearTarget();
+    row.classList.remove("dragging");
+    pointerId=null;
+    target=null;
+  };
+  handle.onpointerdown=event=>{
+    if(stationEditor.disabled||event.button!==0||pointerId!==null)return;
+    handle.setPointerCapture(event.pointerId);
+    pointerId=event.pointerId;
+    row.classList.add("dragging");
+  };
+  handle.onpointermove=event=>{
+    if(event.pointerId!==pointerId)return;
+    clearTarget();
+    const hovered=document.elementFromPoint(event.clientX,event.clientY)?.closest(".station-row");
+    target=hovered?.parentElement===list&&hovered!==row?hovered:null;
+    if(target){
+      const bounds=target.getBoundingClientRect();
+      after=event.clientY>=bounds.top+bounds.height/2;
+      target.classList.add("drop-target");
+    }
+  };
+  handle.onpointerup=event=>{
+    if(event.pointerId!==pointerId)return;
+    const destination=target;
+    finishDrag(event);
+    moveStation(row,destination,after);
+  };
+  handle.onpointercancel=finishDrag;
+  handle.onlostpointercapture=finishDrag;
+  for(const down of [false,true]){
+    const button=document.createElement("button");
+    button.type="button";
+    button.className="secondary";
+    button.textContent=down?"Down":"Up";
+    button.setAttribute("aria-label",down?"Move station down":"Move station up");
+    button.onclick=()=>{
+      const target=down?row.nextElementSibling:row.previousElementSibling;
+      if(moveStation(row,target,down))button.focus();
+    };
+    controls.append(button);
+  }
+  row.append(controls);
 }
 function showStationIcon(container,id){
   let image=container.querySelector("img");
@@ -166,6 +237,7 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   remove.textContent="Remove";
   remove.onclick=()=>{row.remove();renumberRows();};
   row.append(remove);
+  addOrderControls(row);
   list.append(row);
 }
 async function loadStations(){
