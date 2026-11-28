@@ -30,6 +30,9 @@ button:disabled{opacity:.5;cursor:default}
 .codec-icon{width:40px;height:18px;object-fit:contain}
 .controls{display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem}
 .controls button{flex:1}
+.volume-control{flex:1.5;min-width:0;display:grid;grid-template-columns:1fr auto;align-content:center;column-gap:.5rem}
+.volume-control output{font-variant-numeric:tabular-nums}
+#volume{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:#28d49b}
 .station-grid{
   --row-height:clamp(6.5rem,22vw,12rem);
   --gap:clamp(.25rem,1.4vw,.8rem);
@@ -49,7 +52,6 @@ button:disabled{opacity:.5;cursor:default}
  .panel{padding:.85rem}
  .now-playing{grid-template-columns:88px minmax(0,1fr);gap:.8rem}
  .controls{display:grid;grid-template-columns:1fr 1fr}
- .controls #mute{grid-column:1/-1}
  .station{padding:.25rem;font-size:.8rem}
  header a{font-size:.9rem}
 }
@@ -80,6 +82,10 @@ button:disabled{opacity:.5;cursor:default}
       <button id="play" type="button" disabled>Play</button>
       <button id="stop" class="secondary" type="button" disabled>Stop</button>
       <button id="mute" class="secondary" type="button" aria-pressed="false">Mute</button>
+      <div class="volume-control">
+        <label for="volume">Volume</label><output id="volumeLevel" for="volume"></output>
+        <input id="volume" type="range" min="0" step="1" disabled>
+      </div>
     </div>
     <p id="message" role="status" aria-live="polite"></p>
   </section>
@@ -91,6 +97,11 @@ button:disabled{opacity:.5;cursor:default}
 <script>
 const stationList=document.querySelector("#stations");
 const message=document.querySelector("#message");
+const volume=document.querySelector("#volume");
+const volumeLevel=document.querySelector("#volumeLevel");
+let draggingVolume=false;
+let controlPending=false;
+let controlVersion=0;
 const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false};
 let stations=[];
 let stationListVersion=null;
@@ -184,6 +195,12 @@ function updateSelection(){
   const mute=document.querySelector("#mute");
   mute.textContent=playerState.muted?"Unmute":"Mute";
   mute.setAttribute("aria-pressed",String(playerState.muted));
+  volume.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
+  if(!volume.disabled&&!draggingVolume){
+    volume.max=playerState.volumeMax;
+    volume.value=playerState.volume;
+    volumeLevel.value=volume.value+" / "+volume.max;
+  }
   document.querySelector("#play").disabled=!stations.length||playerState.playing;
   document.querySelector("#stop").disabled=!playerState.playing;
   if(!initialSelectionApplied&&station){
@@ -200,7 +217,11 @@ async function requestJson(path,options){
 }
 async function refreshPlayer(){
   try{
-    Object.assign(playerState,await requestJson("/api/player"));
+    if(controlPending)return;
+    const version=controlVersion;
+    const state=await requestJson("/api/player");
+    if(version!==controlVersion)return;
+    Object.assign(playerState,state);
     updateSelection();
     if(!playerState.wifiConnected)message.textContent="Waiting for Wi-Fi connection.";
     else if(playerState.status==="Playback stopped")message.textContent="Playback is stopped.";
@@ -216,6 +237,10 @@ async function refreshPlayer(){
   finally{window.setTimeout(refreshPlayer,2000);}
 }
 async function sendControl(control){
+  if(controlPending)return;
+  controlPending=true;
+  controlVersion++;
+  volume.disabled=true;
   const controls=[...document.querySelectorAll(".controls button"),...stationList.querySelectorAll("button")];
   controls.forEach(button=>button.disabled=true);
   message.textContent="Updating radio…";
@@ -225,6 +250,7 @@ async function sendControl(control){
     message.textContent=playerState.status||"";
   }catch(error){message.textContent=error.message;}
   finally{
+    controlPending=false;
     controls.forEach(button=>button.disabled=false);
     updateSelection();
   }
@@ -232,6 +258,13 @@ async function sendControl(control){
 document.querySelector("#play").onclick=()=>sendControl({action:"play"});
 document.querySelector("#stop").onclick=()=>sendControl({action:"stop"});
 document.querySelector("#mute").onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
+volume.onpointerdown=()=>{draggingVolume=true;};
+window.addEventListener("pointerup",()=>{draggingVolume=false;});
+window.addEventListener("pointercancel",()=>{
+  if(draggingVolume){draggingVolume=false;updateSelection();}
+});
+volume.oninput=()=>{volumeLevel.value=volume.value+" / "+volume.max;};
+volume.onchange=()=>sendControl({action:"volume",volume:Number(volume.value)});
 refreshPlayer();
 </script>
 </body>

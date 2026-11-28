@@ -263,6 +263,15 @@ constexpr int RADIO_ICON_SIZE = 64;
 constexpr int MAIN_ICON_Y = 31;
 constexpr int MAIN_ICON_SIZE = 139;
 constexpr int MAIN_ICON_X = 320 - MAIN_ICON_SIZE;
+constexpr int VOLUME_BUTTON_WIDTH = 42;
+constexpr int VOLUME_BUTTON_HEIGHT = 36;
+constexpr int VOLUME_BUTTON_X = MAIN_ICON_X - VOLUME_BUTTON_WIDTH;
+constexpr int VOLUME_BUTTON_Y = MAIN_ICON_Y + MAIN_ICON_SIZE - VOLUME_BUTTON_HEIGHT;
+constexpr int VOLUME_TRACK_LEFT = MAIN_ICON_X + 14;
+constexpr int VOLUME_TRACK_RIGHT = MAIN_ICON_X + MAIN_ICON_SIZE - 15;
+constexpr int VOLUME_TRACK_Y = MAIN_ICON_Y + 72;
+bool volumePanelOpen = false;
+bool volumeDragging = false;
 constexpr int AUDIO_BUFFER_BAR_X = 100;
 constexpr int AUDIO_BUFFER_BAR_Y = 129;
 constexpr int AUDIO_BUFFER_BAR_WIDTH = 52;
@@ -523,9 +532,10 @@ void showStatus(const char* message,
 
     if (currentScreen != SCREEN_MAIN) return;
 
-    display.fillRect(10, 145, MAIN_ICON_X - 10, 20, TFT_BLACK);
+    constexpr int statusWidth = VOLUME_BUTTON_X - 10;
+    display.fillRect(10, 145, statusWidth, 20, TFT_BLACK);
     display.setTextColor(color, TFT_BLACK);
-    display.setClipRect(10, 145, MAIN_ICON_X - 10, 20);
+    display.setClipRect(10, 145, statusWidth, 20);
     display.drawString(message, 10, 146);
     display.clearClipRect();
 }
@@ -911,6 +921,44 @@ void updateMainTextMarquees(uint32_t now) {
 // ==========================================
 void setScreenMode(ScreenMode mode);
 
+void drawVolumeButton() {
+    constexpr int x = VOLUME_BUTTON_X + 6;
+    constexpr int y = VOLUME_BUTTON_Y + 7;
+    if (volumePanelOpen) {
+        display.drawWideLine(x + 7, y + 6, x + 21, y + 20, 1, TFT_CYAN);
+        display.drawWideLine(x + 21, y + 6, x + 7, y + 20, 1, TFT_CYAN);
+    } else {
+        display.fillRect(x + 1, y + 9, 13, 9, TFT_CYAN);
+        display.fillTriangle(x + 5, y + 9, x + 13, y + 3, x + 13, y + 9, TFT_CYAN);
+        display.fillTriangle(x + 5, y + 17, x + 13, y + 17, x + 13, y + 23, TFT_CYAN);
+        display.fillArc(x + 11, y + 13, 9, 7, 320, 40, TFT_CYAN);
+        display.fillArc(x + 11, y + 13, 15, 13, 320, 40, TFT_CYAN);
+    }
+}
+
+void drawVolumeLevel() {
+    if (currentScreen != SCREEN_MAIN || !volumePanelOpen) return;
+    const int level = radioAudio.getVolume();
+    const int limit = radioAudio.getVolumeSteps();
+    const int knobX = VOLUME_TRACK_LEFT + level * (VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT) / limit;
+    char label[24];
+    snprintf(label, sizeof(label), "%d / %d%s", level, limit, radioAudio.getMute() ? " (muted)" : "");
+    display.fillRect(VOLUME_TRACK_LEFT - 7, VOLUME_TRACK_Y - 30,
+                     VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 15, 40, 0x1929);
+    display.setTextColor(TFT_WHITE, 0x1929);
+    display.drawString(label, VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 30);
+    display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 2,
+                     VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 1, 5, TFT_DARKGREY);
+    display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 2, knobX - VOLUME_TRACK_LEFT + 1, 5, TFT_CYAN);
+    display.fillCircle(knobX, VOLUME_TRACK_Y, 7, TFT_WHITE);
+}
+
+void setPlayerVolume(uint8_t level) {
+    if (level == radioAudio.getVolume()) return;
+    radioAudio.setVolume(level);
+    drawVolumeLevel();
+}
+
 void drawMainScreen() {
 
     setScreenMode(SCREEN_MAIN);
@@ -942,7 +990,11 @@ void drawMainScreen() {
     display.drawRoundRect(
         MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8,
         TFT_DARKGREY);
-    if (radioStationCount && requestedStationIndex < radioStationCount) {
+    if (volumePanelOpen) {
+        display.setTextColor(TFT_WHITE, 0x1929);
+        display.drawString("Volume", VOLUME_TRACK_LEFT, MAIN_ICON_Y + 12);
+        drawVolumeLevel();
+    } else if (radioStationCount && requestedStationIndex < radioStationCount) {
         char initials[3];
         getStationInitials(
             radioStations[requestedStationIndex].name, initials);
@@ -955,6 +1007,7 @@ void drawMainScreen() {
             MAIN_ICON_X + 5, MAIN_ICON_Y + 5, MAIN_ICON_SIZE - 10);
     }
 
+    drawVolumeButton();
     drawAudioInfo();
 
 }
@@ -1278,6 +1331,8 @@ void sendPlayerState() {
     document["playing"] = radioIsPlaying();
     document["stopped"] = radioPlaybackStopped;
     document["muted"] = radioAudio.getMute();
+    document["volume"] = radioAudio.getVolume();
+    document["volumeMax"] = radioAudio.getVolumeSteps();
     document["wifiConnected"] = wifiConnected;
     String response;
     serializeJson(document, response);
@@ -1351,6 +1406,14 @@ void handlePlayerControl() {
             return;
         }
         radioAudio.setMute(document["muted"].as<bool>());
+        drawVolumeLevel();
+    } else if (strcmp(action, "volume") == 0) {
+        if (!document["volume"].is<uint8_t>() ||
+            document["volume"].as<uint8_t>() > radioAudio.getVolumeSteps()) {
+            sendJsonError(400, "Volume must be an integer within the player range");
+            return;
+        }
+        setPlayerVolume(document["volume"].as<uint8_t>());
     } else {
         sendJsonError(400, "Unknown player action");
         return;
@@ -2506,6 +2569,8 @@ void initMenuCarousel() {
 
 void setScreenMode(ScreenMode mode) {
     if (mode == currentScreen) return;
+    volumePanelOpen = false;
+    volumeDragging = false;
     if (currentScreen == SCREEN_MENU) {
         display.waitDMA();
         for (auto& tile : menuTileSprites) tile.deleteSprite();
@@ -2839,9 +2904,29 @@ void updateTouch() {
         return;
     }
 
-    if (currentScreen != SCREEN_MENU) {
+    if (currentScreen == SCREEN_MAIN) {
         menuTouchActive = false;
         menuMotionActive = false;
+        if (!points.hasPoints()) {
+            volumeDragging = false;
+            return;
+        }
+        uint16_t x, y;
+        getScreenTouchPosition(points, x, y);
+        if (!volumeDragging && x >= VOLUME_BUTTON_X && x < VOLUME_BUTTON_X + VOLUME_BUTTON_WIDTH &&
+            y >= VOLUME_BUTTON_Y && y < VOLUME_BUTTON_Y + VOLUME_BUTTON_HEIGHT) {
+            volumePanelOpen = !volumePanelOpen;
+            menuIgnoreTouchUntilRelease = true;
+            drawMainScreen();
+        } else if (volumeDragging || (volumePanelOpen && x >= MAIN_ICON_X &&
+                   abs(static_cast<int>(y) - VOLUME_TRACK_Y) <= 20)) {
+            volumeDragging = true;
+            const int width = VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT;
+            const int offset = constrain(static_cast<int>(x) - VOLUME_TRACK_LEFT, 0, width);
+            setPlayerVolume((offset * radioAudio.getVolumeSteps() + width / 2) / width);
+        } else {
+            menuIgnoreTouchUntilRelease = true;
+        }
         return;
     }
 
@@ -3247,7 +3332,7 @@ void updateRadio() {
             selectedStationIndex = requestedStationIndex;
             DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",
                           radioStations[requestedStationIndex].name));
-            setRadioStatus("Buffering radio stream");
+            setRadioStatus("Buffering stream");
         } else {
             selectedStationIndex = -1;
             DIAGNOSTICS_LOG(Serial.printf("[Radio] Connection failed: %s\n",
