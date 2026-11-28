@@ -103,14 +103,16 @@ button:disabled{opacity:.6}
   <div id="timeStatus" role="status" aria-live="polite"></div>
 </div>
 <h2>Radios</h2>
-<p>Manage up to 64 radios. Choose a JPEG or PNG file to upload its tile icon (max 256 KB).</p>
+<p>Manage up to 64 radios. Choose a JPEG or PNG icon (up to 256 KiB). Large images are resized to fit 192 × 192 pixels when that reduces the upload.</p>
 <p>Drag a row by its handle or use the Up and Down buttons. Select Save radios to apply the order on the radio.</p>
 <fieldset id="stationEditor" aria-label="Radio stations" disabled>
 <div id="stations"></div>
 <div class="actions">
   <button id="add" class="secondary" type="button">Add radio</button>
   <button id="save" type="button">Save radios and upload icons</button>
+  <button id="optimizeIcons" class="secondary" type="button" aria-describedby="optimizeHint">Optimize saved icons</button>
 </div>
+<p id="optimizeHint">Optimize replaces oversized icons already on the radio with smaller copies. Keep the originals on your computer if you need them.</p>
 </fieldset>
 <button id="retryStations" class="secondary" type="button" hidden>Reload station list</button>
 <div id="status" role="status">Loading stations…</div>
@@ -210,16 +212,20 @@ function addOrderControls(row){
   }
   row.append(controls);
 }
-function showStationIcon(container,id,refresh=false){
+function showStationIcon(container,id,version){
   let image=container.querySelector("img");
   if(!image){
     image=document.createElement("img");
     image.alt="Current icon";
-    image.loading="lazy";
+    image.loading=stationIconObserver?"eager":"lazy";
     image.decoding="async";
     container.prepend(image);
   }
-  image.dataset.src="/api/icon?id="+encodeURIComponent(id)+(refresh?"&v="+Date.now():"");
+  container.dataset.version=version;
+  image.dataset.src=stationIconUrl(id,version);
+}
+function stationIconUrl(id,version){
+  return "/api/icon?id="+id+"&v="+version;
 }
 function observeStationIcon(row){
   const image=row.querySelector(".station-icon img[data-src]");
@@ -245,7 +251,7 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   row.append(url);
   const icon=document.createElement("div");
   icon.className="station-icon";
-  if(station.hasIcon)showStationIcon(icon,station.id);
+  if(station.hasIcon)showStationIcon(icon,station.id,station.iconVersion);
   const file=document.createElement("input");
   file.type="file";
   file.accept="image/jpeg,image/png";
@@ -271,6 +277,7 @@ async function loadStations(){
     if(!response.ok)throw new Error("Could not load station list.");
     const data=await response.json();
     if(!Array.isArray(data.stations))throw new Error("Invalid station list.");
+    stationIconObserver?.disconnect();
     list.replaceChildren();
     data.stations.forEach(addRow);
     savedStationsJson=JSON.stringify(data.stations.map(({id,name,url})=>({id,name,url})));
@@ -370,6 +377,68 @@ document.querySelector("#saveHostname").onclick=async()=>{
   }
 };
 document.querySelector("#add").onclick=()=>addRow();
+async function prepareStationIcon(file){
+  if(file.size>256*1024)throw new Error("Icon exceeds the 256 KiB limit.");
+  if(file.type!=="image/jpeg"&&file.type!=="image/png")return file;
+  const url=URL.createObjectURL(file);
+  try{
+    const image=new Image();
+    image.src=url;
+    await image.decode();
+    const scale=192/Math.max(image.naturalWidth,image.naturalHeight);
+    if(scale>=1)return file;
+    const canvas=document.createElement("canvas");
+    canvas.width=Math.max(1,Math.round(image.naturalWidth*scale));
+    canvas.height=Math.max(1,Math.round(image.naturalHeight*scale));
+    const context=canvas.getContext("2d");
+    context.imageSmoothingQuality="high";
+    context.drawImage(image,0,0,canvas.width,canvas.height);
+    const resized=await new Promise(resolve=>canvas.toBlob(resolve,file.type,.85));
+    return resized&&resized.type===file.type&&resized.size<file.size?resized:file;
+  }catch{
+    return file;
+  }finally{
+    URL.revokeObjectURL(url);
+  }
+}
+async function uploadStationIcon(row,blob,filename,expectedVersion){
+  const form=new FormData();
+  form.append("icon",blob,filename);
+  let path="/api/icon?id="+row.dataset.id;
+  if(expectedVersion)path+="&ifVersion="+expectedVersion;
+  const response=await fetch(path,{method:"POST",body:form});
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Icon upload failed");
+  showStationIcon(row.querySelector(".station-icon"),row.dataset.id,result.iconVersion);
+  observeStationIcon(row);
+}
+document.querySelector("#optimizeIcons").onclick=async()=>{
+  if(stationEditor.disabled)return;
+  stationEditor.disabled=true;
+  let changed=0,savedBytes=0;
+  try{
+    for(const row of list.children){
+      const version=row.querySelector(".station-icon").dataset.version;
+      if(!version||row.querySelector('input[type="file"]').files.length)continue;
+      status.textContent="Checking icon for "+row.querySelector(".name").value+"…";
+      const response=await fetch(stationIconUrl(row.dataset.id,version));
+      if(!response.ok)throw new Error("Could not load the saved icon.");
+      const original=await response.blob();
+      const smaller=await prepareStationIcon(original);
+      if(smaller===original)continue;
+      await uploadStationIcon(row,smaller,"icon",version);
+      ++changed;
+      savedBytes+=original.size-smaller.size;
+    }
+    status.textContent=changed
+      ?`Optimized ${changed} icon(s), saving ${(savedBytes/1024).toFixed(1)} KiB.`
+      :"Saved icons are already compact.";
+  }catch(error){
+    status.textContent=`Optimized ${changed} icon(s). ${error.message}`;
+  }finally{
+    stationEditor.disabled=false;
+  }
+};
 document.querySelector("#save").onclick=async()=>{
   if(stationEditor.disabled)return;
   stationEditor.disabled=true;
@@ -400,12 +469,8 @@ document.querySelector("#save").onclick=async()=>{
       const input=row.querySelector('input[type="file"]');
       const file=input.files[0];
       if(!file)continue;
-      const form=new FormData();form.append("icon",file,file.name);
-      const upload=await fetch("/api/icon?id="+encodeURIComponent(row.dataset.id),{method:"POST",body:form});
-      const uploadResult=await upload.json();if(!upload.ok)throw new Error(uploadResult.error||"Icon upload failed");
+      await uploadStationIcon(row,await prepareStationIcon(file),file.name);
       input.value="";
-      showStationIcon(row.querySelector(".station-icon"),row.dataset.id,true);
-      observeStationIcon(row);
     }
     status.textContent="Saved.";
   }catch(error){

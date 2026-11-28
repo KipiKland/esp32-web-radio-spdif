@@ -52,7 +52,7 @@ button:disabled{opacity:.5;cursor:default}
 <body>
 <header>
   <h1>ESP32 Web Radio</h1>
-  <a href="/settings">Manage radios</a>
+  <a href="/settings">+Manage Radio/Settings</a>
 </header>
 <main>
   <section class="panel" aria-labelledby="nowHeading">
@@ -71,8 +71,8 @@ button:disabled{opacity:.5;cursor:default}
       </div>
     </div>
     <div class="controls">
-      <button id="play" type="button">Play</button>
-      <button id="stop" class="secondary" type="button">Stop</button>
+      <button id="play" type="button" disabled>Play</button>
+      <button id="stop" class="secondary" type="button" disabled>Stop</button>
       <button id="mute" class="secondary" type="button" aria-pressed="false">Mute</button>
     </div>
     <p id="message" role="status" aria-live="polite"></p>
@@ -93,6 +93,7 @@ const stationList=document.querySelector("#stations");
 const message=document.querySelector("#message");
 const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false};
 let stations=[];
+let stationListVersion=null;
 let initialSelectionApplied=false;
 const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
   entries.forEach(entry=>{
@@ -108,16 +109,17 @@ const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new Int
 function initials(name){
   return name.trim().split(/\s+/).slice(0,2).map(part=>part[0]||"").join("").toUpperCase()||"♪";
 }
-function artwork(id,name,className,deferIcon=false){
+function artwork(station,name,className,deferIcon=false){
   const box=document.createElement("div");
   box.className=className;
   box.textContent=initials(name);
-  if(id){
+  if(station?.hasIcon){
     const image=document.createElement("img");
     image.alt="";
-    image.loading="lazy";
+    image.loading=deferIcon&&!stationIconObserver?"lazy":"eager";
     image.decoding="async";
-    const iconUrl="/api/icon?id="+encodeURIComponent(id);
+    if(!deferIcon)image.fetchPriority="high";
+    const iconUrl="/api/icon?id="+station.id+"&v="+station.iconVersion;
     if(deferIcon&&stationIconObserver)image.dataset.src=iconUrl;
     else image.src=iconUrl;
     image.onerror=()=>image.remove();
@@ -126,6 +128,7 @@ function artwork(id,name,className,deferIcon=false){
   return box;
 }
 function renderStations(){
+  stationIconObserver?.disconnect();
   stationList.replaceChildren();
   stations.forEach(station=>{
     const button=document.createElement("button");
@@ -133,14 +136,14 @@ function renderStations(){
     button.className="station";
     button.dataset.id=station.id;
     button.setAttribute("aria-label","Play "+station.name);
-    button.append(artwork(station.hasIcon?station.id:0,station.name,"art",true));
+    button.append(artwork(station,station.name,"art",true));
     const label=document.createElement("span");
     label.className="label";
     label.textContent=station.name;
     button.append(label);
     button.onclick=()=>sendControl({action:"select",id:station.id});
     stationList.append(button);
-    if(stationIconObserver)stationIconObserver.observe(button);
+    if(station.hasIcon)stationIconObserver?.observe(button);
   });
   updateSelection();
 }
@@ -154,10 +157,9 @@ function updateSelection(){
   const name=playerState.stationName||station?.name||"No radio selected";
   document.querySelector("#stationName").textContent=name;
   const currentArt=document.querySelector("#currentArt");
-  const artId=station?.hasIcon?station.id:0;
-  const artKey=artId+":"+name;
+  const artKey=[station?.id,station?.iconVersion,name].join(":");
   if(currentArt.dataset.key!==artKey){
-    const updatedArt=artwork(artId,name,"art");
+    const updatedArt=artwork(station,name,"art");
     updatedArt.id="currentArt";
     updatedArt.dataset.key=artKey;
     currentArt.replaceWith(updatedArt);
@@ -183,7 +185,7 @@ function updateSelection(){
   mute.setAttribute("aria-pressed",String(playerState.muted));
   document.querySelector("#play").disabled=!stations.length||playerState.playing;
   document.querySelector("#stop").disabled=!playerState.playing;
-  if(!initialSelectionApplied&&playerState.stationId){
+  if(!initialSelectionApplied&&station){
     stationList.querySelector(`[data-id="${playerState.stationId}"]`)?.scrollIntoView({block:"nearest",inline:"nearest"});
     initialSelectionApplied=true;
   }
@@ -201,7 +203,15 @@ async function refreshPlayer(){
     if(!playerState.wifiConnected)message.textContent="Waiting for Wi-Fi connection.";
     else if(playerState.status==="Playback stopped")message.textContent="Playback is stopped.";
     else message.textContent="";
+    if(stationListVersion!==playerState.stationListVersion){
+      const result=await requestJson("/api/stations");
+      if(!Array.isArray(result.stations))throw new Error("Invalid station list");
+      stations=result.stations;
+      renderStations();
+      stationListVersion=result.version;
+    }
   }catch(error){message.textContent=error.message;}
+  finally{window.setTimeout(refreshPlayer,2000);}
 }
 async function sendControl(control){
   const controls=[...document.querySelectorAll(".controls button"),...stationList.querySelectorAll("button")];
@@ -222,17 +232,7 @@ document.querySelector("#stop").onclick=()=>sendControl({action:"stop"});
 document.querySelector("#mute").onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
 document.querySelector("#previous").onclick=()=>stationList.scrollBy({left:-stationList.clientWidth*.8,behavior:"smooth"});
 document.querySelector("#next").onclick=()=>stationList.scrollBy({left:stationList.clientWidth*.8,behavior:"smooth"});
-async function loadStations(){
-  try{
-    const result=await requestJson("/api/stations");
-    if(!Array.isArray(result.stations))throw new Error("Invalid station list");
-    stations=result.stations;
-    renderStations();
-    await refreshPlayer();
-  }catch(error){message.textContent=error.message;}
-}
-loadStations();
-window.setInterval(refreshPlayer,2000);
+refreshPlayer();
 </script>
 </body>
 </html>

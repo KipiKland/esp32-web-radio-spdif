@@ -88,6 +88,8 @@ struct RadioStation {
     uint32_t id;
     char name[48];
     char url[256];
+    const char* iconExtension = nullptr;
+    uint32_t iconVersion = 0;
 };
 
 constexpr size_t MAX_RADIO_STATIONS = 64;
@@ -108,6 +110,7 @@ using StationList = std::unique_ptr<RadioStation[]>;
 StationList radioStations;
 size_t radioStationCount = 0;
 uint32_t nextRadioStationId = 6;
+uint32_t stationListVersion = 0;
 bool radioIconCacheReady = false;
 WebServer radioWebServer(80);
 File radioIconUploadFile;
@@ -199,7 +202,6 @@ bool pendingStreamTitleUpdate = false;
 // SYSTEM STATE
 // ==========================================
 bool wifiConnected = false;
-bool ntpConfigured = false;
 bool touchInitialized = false;
 bool wifiAPActive = false;
 bool wifiCredentialsConfigured = false;
@@ -240,11 +242,9 @@ constexpr char DIAGNOSTICS_KEY[] = "serial";
 
 #define DIAGNOSTICS_LOG(call) do { if (serialDiagnosticsEnabled.load()) { call; } } while (false)
 uint32_t lastTouchCheck = 0;
-uint32_t lastNtpAttempt = 0;
 
 constexpr uint32_t WIFI_RETRY_MS = 15000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
-constexpr uint32_t NTP_RETRY_MS = 30000;
 constexpr size_t MENU_VISIBLE_STATIONS = 3;
 constexpr int MENU_CARD_X = 16;
 constexpr int MENU_CARD_STRIDE = 96;
@@ -481,6 +481,12 @@ void drawWifiStatus() {
 // ==========================================
 // DATE / TIME - HEADER
 // ==========================================
+bool readLocalClock(struct tm& timeInfo) {
+    // getLocalTime(..., 0) still sleeps when the clock is unset after power loss.
+    const time_t now = time(nullptr);
+    return localtime_r(&now, &timeInfo) && timeInfo.tm_year > 2016 - 1900;
+}
+
 void drawClock() {
 
     static char lastDisplayed[24] = "";
@@ -488,7 +494,7 @@ void drawClock() {
 
     struct tm timeInfo;
 
-    if (!getLocalTime(&timeInfo, 0)) {
+    if (!readLocalClock(timeInfo)) {
         snprintf(currentDisplay,
                  sizeof(currentDisplay),
                  "NTP...");
@@ -535,6 +541,7 @@ void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
                         int x, int y, int size);
 void resetCodecBadge();
 void invalidateMenuTileCache();
+void drawMenuCarousel();
 
 void setRadioStatus(const char* message) {
     snprintf(radioStatus, sizeof(radioStatus), "%s", message);
@@ -998,26 +1005,44 @@ void makeStationIconPath(uint32_t stationId, const char* extension,
              static_cast<unsigned long>(stationId), extension);
 }
 
-bool findStationIconPath(uint32_t stationId, char* path, size_t pathSize) {
-    char candidate[32];
-    makeStationIconPath(stationId, "jpg", candidate, sizeof(candidate));
-    if (LittleFS.exists(candidate)) {
-        snprintf(path, pathSize, "%s", candidate);
-        return true;
-    }
-    makeStationIconPath(stationId, "png", candidate, sizeof(candidate));
-    if (LittleFS.exists(candidate)) {
-        snprintf(path, pathSize, "%s", candidate);
-        return true;
-    }
-    return false;
-}
-
 int findStationIndex(uint32_t stationId) {
     for (size_t i = 0; i < radioStationCount; ++i) {
         if (radioStations[i].id == stationId) return static_cast<int>(i);
     }
     return -1;
+}
+
+bool findStationIconPath(uint32_t stationId, char* path, size_t pathSize) {
+    const int index = findStationIndex(stationId);
+    if (index < 0 || !radioStations[index].iconExtension) return false;
+    makeStationIconPath(stationId, radioStations[index].iconExtension, path, pathSize);
+    return true;
+}
+
+uint32_t nextRadioRevision() {
+    static uint32_t version = esp_random();
+    if (++version == 0) ++version;
+    return version;
+}
+
+void indexStationIcons() {
+    stationListVersion = nextRadioRevision();
+    if (!radioIconCacheReady) return;
+    File directory = LittleFS.open("/");
+    if (!directory) return;
+    for (String path = directory.getNextFileName(); path.length(); path = directory.getNextFileName()) {
+        if (!path.startsWith("/radio_")) continue;
+        char* suffix;
+        const char* digits = path.c_str() + 7;
+        const uint32_t id = strtoul(digits, &suffix, 10);
+        const int index = findStationIndex(id);
+        if (index < 0 || suffix == digits) continue;
+        auto& station = radioStations[index];
+        if (strcmp(suffix, ".jpg") == 0) station.iconExtension = "jpg";
+        else if (!station.iconExtension && strcmp(suffix, ".png") == 0) station.iconExtension = "png";
+        else continue;
+        station.iconVersion = nextRadioRevision();
+    }
 }
 
 bool isValidStreamUrl(const char* url) {
@@ -1204,12 +1229,13 @@ private:
 
 void sendRadioStationList() {
     JsonDocument station;
-    // Allocate the four fields before sending headers. The strings below
+    // Allocate the fields before sending headers. The strings below
     // reference the active list for the duration of this synchronous response.
     station["id"] = 0U;
     station["name"] = "";
     station["url"] = "";
     station["hasIcon"] = false;
+    station["iconVersion"] = 0U;
     if (station.overflowed()) {
         sendJsonError(503, "Not enough memory to send the station list");
         return;
@@ -1222,19 +1248,19 @@ void sendRadioStationList() {
         station["id"] = radioStations[i].id;
         station["name"] = JsonString(radioStations[i].name, true);
         station["url"] = JsonString(radioStations[i].url, true);
-        char iconPath[32];
-        station["hasIcon"] =
-            findStationIconPath(radioStations[i].id, iconPath, sizeof(iconPath));
+        station["hasIcon"] = radioStations[i].iconExtension != nullptr;
+        station["iconVersion"] = radioStations[i].iconVersion;
         if (i) writer.write(',');
         serializeJson(station, writer);
     }
     writer.flush();
-    radioWebServer.sendContent("]}");
+    radioWebServer.sendContent("],\"version\":" + String(stationListVersion) + "}");
     radioWebServer.sendContent("", 0);
 }
 
 void sendPlayerState() {
     JsonDocument document;
+    document["stationListVersion"] = stationListVersion;
     document["stationId"] =
         requestedStationIndex < radioStationCount
             ? radioStations[requestedStationIndex].id
@@ -1340,6 +1366,12 @@ void deleteStationIcon(uint32_t stationId) {
     LittleFS.remove(path);
     makeStationIconPath(stationId, "png", path, sizeof(path));
     LittleFS.remove(path);
+    const int index = findStationIndex(stationId);
+    if (index >= 0) {
+        radioStations[index].iconExtension = nullptr;
+        radioStations[index].iconVersion = 0;
+        stationListVersion = nextRadioRevision();
+    }
 }
 
 void handleSaveRadioStations() {
@@ -1377,7 +1409,8 @@ void handleSaveRadioStations() {
             return;
         }
 
-        if (id != 0 && findStationIndex(id) < 0) {
+        const int existingIndex = findStationIndex(id);
+        if (id != 0 && existingIndex < 0) {
             sendJsonError(400, "Unknown station ID; reload the page and retry");
             return;
         }
@@ -1395,6 +1428,10 @@ void handleSaveRadioStations() {
         }
 
         copyStation(stagedRadioStations[stagedCount], id, name, url);
+        if (existingIndex >= 0) {
+            stagedRadioStations[stagedCount].iconExtension = radioStations[existingIndex].iconExtension;
+            stagedRadioStations[stagedCount].iconVersion = radioStations[existingIndex].iconVersion;
+        }
         ++stagedCount;
     }
     document.clear();
@@ -1427,6 +1464,7 @@ void handleSaveRadioStations() {
     }
     radioStations = std::move(stagedRadioStations);
     radioStationCount = stagedCount;
+    stationListVersion = nextRadioRevision();
     nextRadioStationId = candidateNextId;
 
     int requestedIndex = requestedId ? findStationIndex(requestedId) : -1;
@@ -1473,17 +1511,20 @@ void handleSaveRadioStations() {
 void handleGetStationIcon() {
     const uint32_t stationId =
         static_cast<uint32_t>(radioWebServer.arg("id").toInt());
-    if (!stationId || findStationIndex(stationId) < 0) {
+    const int index = findStationIndex(stationId);
+    if (index < 0) {
         sendJsonError(404, "Station or icon not found");
         return;
     }
 
-    char path[32];
-    if (!findStationIconPath(stationId, path, sizeof(path))) {
+    const auto& station = radioStations[index];
+    if (!station.iconExtension) {
         sendJsonError(404, "Station has no uploaded icon");
         return;
     }
 
+    char path[32];
+    makeStationIconPath(station.id, station.iconExtension, path, sizeof(path));
     File file = LittleFS.open(path, "r");
     if (!file) {
         sendJsonError(404, "Icon file is missing");
@@ -1492,9 +1533,30 @@ void handleGetStationIcon() {
     const char* contentType = strstr(path, ".jpg")
         ? "image/jpeg"
         : "image/png";
-    radioWebServer.sendHeader("Cache-Control", "private, max-age=300");
-    radioWebServer.streamFile(file, contentType);
-    file.close();
+    const bool currentVersion = radioWebServer.arg("v") == String(station.iconVersion);
+    radioWebServer.sendHeader("Cache-Control", currentVersion
+        ? "private, max-age=31536000, immutable" : "no-store");
+
+    // The framework streams files in 1360-byte writes. Batch flash reads and
+    // socket writes for large existing uploads without buffering an entire file.
+    constexpr size_t blockSize = 16 * 1024;
+    std::unique_ptr<uint8_t, decltype(&free)> block(static_cast<uint8_t*>(ps_malloc(blockSize)), &free);
+    if (!block) {
+        radioWebServer.streamFile(file, contentType);
+        return;
+    }
+    size_t remaining = file.size();
+    radioWebServer.setContentLength(remaining);
+    radioWebServer.send(200, contentType, "");
+    while (remaining) {
+        const size_t requested = std::min(remaining, blockSize);
+        const size_t n = file.read(block.get(), requested);
+        if (!n || n > requested || radioWebServer.client().write(block.get(), n) != n) {
+            radioWebServer.client().stop();
+            return;
+        }
+        remaining -= n;
+    }
 }
 
 void setIconUploadError(const char* message) {
@@ -1516,9 +1578,14 @@ void handleRadioIconUpload() {
         const long idValue = radioWebServer.arg("id").toInt();
         radioIconUploadStationId =
             idValue > 0 ? static_cast<uint32_t>(idValue) : 0;
-        if (!radioIconUploadStationId ||
-            findStationIndex(radioIconUploadStationId) < 0) {
+        const int index = findStationIndex(radioIconUploadStationId);
+        if (index < 0) {
             setIconUploadError("Save the station before uploading its icon");
+            return;
+        }
+        if (radioWebServer.hasArg("ifVersion") &&
+            radioWebServer.arg("ifVersion") != String(radioStations[index].iconVersion)) {
+            setIconUploadError("The icon changed. Reload settings to optimize the current icon.");
             return;
         }
         radioIconUploadFile = LittleFS.open("/radio_upload.tmp", "w");
@@ -1560,17 +1627,22 @@ void handleRadioIconUpload() {
                                 oldPath, sizeof(oldPath));
         snprintf(backupPath, sizeof(backupPath), "/radio_%lu.bak",
                  static_cast<unsigned long>(radioIconUploadStationId));
-        LittleFS.remove(backupPath);
-        if (hadOldIcon && !LittleFS.rename(oldPath, backupPath)) {
+        // Same-format replacements (including the optimizer) use one atomic rename.
+        const bool changingFormat = hadOldIcon && strcmp(oldPath, newPath) != 0;
+        if (changingFormat && !LittleFS.rename(oldPath, backupPath)) {
             setIconUploadError("Could not replace the previous icon");
             return;
         }
         if (!LittleFS.rename("/radio_upload.tmp", newPath)) {
-            if (hadOldIcon) LittleFS.rename(backupPath, oldPath);
+            if (changingFormat) LittleFS.rename(backupPath, oldPath);
             setIconUploadError("Could not save uploaded icon");
             return;
         }
-        if (hadOldIcon) LittleFS.remove(backupPath);
+        if (changingFormat) LittleFS.remove(backupPath);
+        auto& station = radioStations[findStationIndex(radioIconUploadStationId)];
+        station.iconExtension = isJpeg ? "jpg" : "png";
+        station.iconVersion = nextRadioRevision();
+        stationListVersion = station.iconVersion;
         DIAGNOSTICS_LOG(Serial.printf("[Web] Saved icon for station ID %lu\n",
                       static_cast<unsigned long>(radioIconUploadStationId)));
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
@@ -1587,9 +1659,16 @@ void handleRadioIconUploadComplete() {
     } else if (!radioIconUploadBytes) {
         sendJsonError(400, "No icon file was uploaded");
     } else {
-        radioWebServer.send(200, "application/json", "{\"ok\":true}");
-        invalidateMenuTileCache();
-        if (currentScreen == SCREEN_MENU) drawMenuScreen();
+        const int index = findStationIndex(radioIconUploadStationId);
+        const auto& station = radioStations[index];
+        String response = "{\"ok\":true,\"iconVersion\":" + String(station.iconVersion) + "}";
+        radioWebServer.send(200, "application/json", response);
+        const size_t slot = index % MENU_TILE_CACHE_SIZE;
+        if (currentScreen == SCREEN_MENU &&
+            (!menuTileCacheReady || menuTileStationIndices[slot] == index)) {
+            menuTileStationIndices[slot] = -1;
+            drawMenuCarousel();
+        }
     }
     radioIconUploadStarted = false;
     radioIconUploadBytes = 0;
@@ -1672,6 +1751,17 @@ const TimeZoneOption* findTimeZoneOption(const char* posixRule) {
 
 const char* getConfiguredTimeZone() {
     return configuredTimeZone[0] ? configuredTimeZone : TZ_INFO;
+}
+
+void startNetworkClock() {
+    // lwIP sends the requests, retries and applies replies in the background.
+    const char* servers[NTP_SERVER_COUNT] = {};
+    size_t count = 0;
+    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+        if (ntpServers[i][0]) servers[count++] = ntpServers[i];
+    }
+    configTzTime(getConfiguredTimeZone(), servers[0], servers[1], servers[2]);
+    activeNtpServers = ntpServers;
 }
 
 void loadTimeSettings() {
@@ -1873,8 +1963,6 @@ bool startWiFiProvisioning() {
     wifiProvisioningConnectInProgress = false;
     wifiProvisioningRestartAt = 0;
     wifiConnected = false;
-    ntpConfigured = false;
-    lastNtpAttempt = 0;
     requestedStationIndex = NO_STATION;
     selectedStationIndex = -1;
     radioPlaybackScreenPending = false;
@@ -2134,10 +2222,9 @@ void handleSaveTimeSettings() {
     memcpy(ntpServers, requestedServers, sizeof(requestedServers));
     snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s",
              timeZoneOption->posixRule);
-    ntpConfigured = false;
-    lastNtpAttempt = 0;
     DIAGNOSTICS_LOG(Serial.println("[NTP] Time settings saved; synchronization requested"));
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
+    if (wifiConnected) startNetworkClock();
 }
 
 void sendSerialDiagnosticsSetting() {
@@ -2905,7 +2992,6 @@ void initWiFi() {
 
     DIAGNOSTICS_LOG(Serial.println("[WiFi] Initializing..."));
 
-    loadTimeSettings();
     loadDeviceHostname();
     WiFi.persistent(false);
     WiFi.onEvent(onWifiEvent);
@@ -2922,13 +3008,6 @@ void initWiFi() {
         DIAGNOSTICS_LOG(Serial.printf("[WiFi] Connecting to saved network: %s\n",
                       configuredWiFiSSID));
         WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
-        drawMenuScreen();
-    } else {
-        wifiCredentialsConfigured = false;
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] No saved network; scanning before setup"));
-        scanNearbyWiFiNetworks();
-        startWiFiProvisioning();
-        drawWiFiSetupScreen();
     }
 }
 
@@ -2974,7 +3053,6 @@ void onNtpSync(struct timeval* tv) {
     sync.count = lastNtpSync.count + 1;
     lastNtpSync = sync;
     portEXIT_CRITICAL(&ntpSyncMux);
-    DIAGNOSTICS_LOG(printNtpSync("Synchronized", sync));
 }
 
 void printNtpDiagnostics() {
@@ -2986,46 +3064,6 @@ void printNtpDiagnostics() {
     } else {
         DIAGNOSTICS_LOG(Serial.println(wifiConnected ? "[NTP] Waiting for first sync"
                                      : "[NTP] Waiting for Wi-Fi"));
-    }
-}
-
-void updateNtp(uint32_t now) {
-
-    if (!wifiConnected) return;
-
-    if (!ntpConfigured) {
-
-        if (now - lastNtpAttempt >= NTP_RETRY_MS ||
-            lastNtpAttempt == 0) {
-
-            DIAGNOSTICS_LOG(Serial.println(lastNtpAttempt ? "[NTP] Retrying synchronization"
-                                          : "[NTP] Starting synchronization"));
-            lastNtpAttempt = now;
-
-            const char* configuredServers[NTP_SERVER_COUNT] = {
-                nullptr, nullptr, nullptr
-            };
-            size_t configuredServerCount = 0;
-            for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
-                if (ntpServers[i][0]) {
-                    configuredServers[configuredServerCount++] = ntpServers[i];
-                    DIAGNOSTICS_LOG(Serial.printf("[NTP] Configured server %u: %s\n",
-                                  static_cast<unsigned>(configuredServerCount), ntpServers[i]));
-                }
-            }
-            configTzTime(
-                getConfiguredTimeZone(),
-                configuredServers[0],
-                configuredServers[1],
-                configuredServers[2]);
-            activeNtpServers = ntpServers;
-        }
-
-        struct tm timeInfo;
-
-        if (getLocalTime(&timeInfo, 0)) {
-            ntpConfigured = true;
-        }
     }
 }
 
@@ -3107,6 +3145,7 @@ void updateWiFi() {
             ));
 
             if (!wifiAPActive) {
+                startNetworkClock();
                 lastRadioAttempt = 0;
                 if (requestedStationIndex == NO_STATION && audioInitialized) {
                     setRadioStatus(radioStationCount ? "Select a station" : "No radios configured");
@@ -3116,8 +3155,6 @@ void updateWiFi() {
         } else {
             DIAGNOSTICS_LOG(Serial.println("[WiFi] Connection lost"));
             DIAGNOSTICS_LOG(Serial.println("[NTP] Waiting for Wi-Fi to reconnect"));
-            ntpConfigured = false;
-            lastNtpAttempt = 0;
             lastRadioAttempt = 0;
             if (audioInitialized) {
                 radioAudio.stopSong();
@@ -3287,16 +3324,24 @@ void setup() {
         serialDiagnosticsEnabled.store(preferences.getBool(DIAGNOSTICS_KEY, false));
         preferences.end();
     }
-    delay(500);
-
     DIAGNOSTICS_LOG(Serial.println("=== ESP32 WEB RADIO ==="));
 
+    initWiFi();
     initRadioIconCache();
     loadRadioStations();
+    indexStationIcons();
     initDisplay();
     initTouch();
+    loadTimeSettings();
     esp_sntp_set_time_sync_notification_cb(onNtpSync);
-    initWiFi();
+    if (wifiCredentialsConfigured) {
+        drawMenuScreen();
+    } else {
+        DIAGNOSTICS_LOG(Serial.println("[WiFi] No saved network; scanning before setup"));
+        scanNearbyWiFiNetworks();
+        startWiFiProvisioning();
+        drawWiFiSetupScreen();
+    }
     startRadioWebServer();
     initAudio();
 }
@@ -3351,7 +3396,6 @@ void loop() {
 
     // WiFi management
     updateWiFi();
-    updateNtp(now);
     updateRadio();
     updateAudioBufferBar(millis());
     updateMainTextMarquees(now);
@@ -3366,7 +3410,7 @@ void loop() {
         ESP.restart();
     }
 
-    // Clock display
+    // Display the local clock; synchronization runs independently.
     if (now - lastClockDraw >= 1000) {
         lastClockDraw = now;
         drawClock();

@@ -6,6 +6,7 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ### Changed
 
+- Speed up station artwork on the player and settings pages with a shared browser cache and fewer flash reads. The settings page can also resize new uploads and optimize icons already saved on the radio.
 - Present firmware and radio filesystem usage in KiB and separate serial diagnostic sections with blank lines.
 - Show internal RAM and PSRAM in KiB with free percentage, lowest free memory since boot, and largest free block.
 
