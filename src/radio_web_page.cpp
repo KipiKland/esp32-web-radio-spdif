@@ -104,8 +104,10 @@ void sendPlainHtml(WebServer& server, const WebPage& page) {
 }
 } // namespace
 
-void sendRadioWebPage(WebServer& server, bool wifiSetup) {
-    const auto& page = wifiSetup ? WIFI_SETUP_PAGE : RADIO_PAGE;
+void sendRadioWebPage(WebServer& server, RadioWebPage pageType) {
+    const auto& page = pageType == RadioWebPage::WiFiSetup ? WIFI_SETUP_PAGE :
+                       pageType == RadioWebPage::Settings ? RADIO_PAGE :
+                       PLAYER_PAGE;
     server.sendHeader("Cache-Control", "no-store");
     server.sendHeader("Vary", "Accept-Encoding");
     switch (selectEncoding(server.header("Accept-Encoding").c_str())) {

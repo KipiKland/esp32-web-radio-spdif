@@ -2,4 +2,10 @@
 
 class WebServer;
 
-void sendRadioWebPage(WebServer& server, bool wifiSetup);
+enum class RadioWebPage {
+    Player,
+    Settings,
+    WiFiSetup
+};
+
+void sendRadioWebPage(WebServer& server, RadioWebPage page);

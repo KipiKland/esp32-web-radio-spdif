@@ -160,6 +160,7 @@ bool audioInitialized = false;
 constexpr size_t NO_STATION = SIZE_MAX;
 size_t requestedStationIndex = NO_STATION;
 int selectedStationIndex = -1;
+bool radioPlaybackStopped = false;
 bool radioPlaybackScreenPending = false;
 uint32_t lastRadioAttempt = 0;
 uint32_t lastAudioInfoDraw = 0;
@@ -527,6 +528,7 @@ void showStatus(const char* message,
 void drawMainScreen();
 void drawWiFiSetupScreen();
 bool radioIsPlaying();
+void selectRadio(size_t stationIndex);
 void getStationInitials(const char* name, char initials[3]);
 void drawStationArtwork(uint32_t stationId, int x, int y, int size);
 void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
@@ -1229,6 +1231,107 @@ void sendRadioStationList() {
     writer.flush();
     radioWebServer.sendContent("]}");
     radioWebServer.sendContent("", 0);
+}
+
+void sendPlayerState() {
+    JsonDocument document;
+    document["stationId"] =
+        requestedStationIndex < radioStationCount
+            ? radioStations[requestedStationIndex].id
+            : 0U;
+    document["stationName"] = mainStationName();
+    document["artist"] = trackArtist;
+    document["title"] = trackTitle;
+    document["status"] = radioStatus;
+    document["codec"] = codecBadgeText;
+    switch (codecBadgeIcon) {
+    case CodecBadgeIcon::AAC: document["codecIcon"] = "aac"; break;
+    case CodecBadgeIcon::OGG: document["codecIcon"] = "ogg"; break;
+    case CodecBadgeIcon::MP3: document["codecIcon"] = "mp3"; break;
+    case CodecBadgeIcon::NONE: document["codecIcon"] = ""; break;
+    }
+    document["playing"] = radioIsPlaying();
+    document["stopped"] = radioPlaybackStopped;
+    document["muted"] = radioAudio.getMute();
+    document["wifiConnected"] = wifiConnected;
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleGetCodecIcon() {
+    const String codec = radioWebServer.arg("codec");
+    const uint8_t* icon = nullptr;
+    size_t iconSize = 0;
+    if (codec == "aac") {
+        icon = CODEC_ICON_AAC;
+        iconSize = sizeof(CODEC_ICON_AAC);
+    } else if (codec == "ogg") {
+        icon = CODEC_ICON_OGG;
+        iconSize = sizeof(CODEC_ICON_OGG);
+    } else if (codec == "mp3") {
+        icon = CODEC_ICON_MP3;
+        iconSize = sizeof(CODEC_ICON_MP3);
+    } else {
+        sendJsonError(404, "Codec icon not found");
+        return;
+    }
+    radioWebServer.sendHeader("Cache-Control", "public, max-age=86400");
+    radioWebServer.send_P(200, "image/png",
+                          reinterpret_cast<const char*>(icon), iconSize);
+}
+
+void handlePlayerControl() {
+    if (wifiAPActive || !wifiCredentialsConfigured) {
+        sendJsonError(409, "Player controls are unavailable during Wi-Fi setup");
+        return;
+    }
+
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    if (error || !document["action"].is<const char*>()) {
+        sendJsonError(400, "Expected a player action");
+        return;
+    }
+
+    const char* action = document["action"];
+    if (strcmp(action, "select") == 0) {
+        const uint32_t stationId = document["id"] | 0U;
+        const int stationIndex = stationId ? findStationIndex(stationId) : -1;
+        if (stationIndex < 0) {
+            sendJsonError(404, "Radio station not found");
+            return;
+        }
+        selectRadio(static_cast<size_t>(stationIndex));
+    } else if (strcmp(action, "play") == 0) {
+        const size_t stationIndex = requestedStationIndex < radioStationCount
+            ? requestedStationIndex
+            : 0;
+        if (!radioStationCount) {
+            sendJsonError(409, "No radio stations are configured");
+            return;
+        }
+        radioPlaybackStopped = false;
+        selectRadio(stationIndex);
+    } else if (strcmp(action, "stop") == 0) {
+        radioPlaybackStopped = true;
+        selectedStationIndex = -1;
+        lastRadioAttempt = millis();
+        if (audioInitialized) radioAudio.stopSong();
+        setRadioStatus("Playback stopped");
+    } else if (strcmp(action, "mute") == 0) {
+        if (!document["muted"].is<bool>()) {
+            sendJsonError(400, "Expected a muted boolean");
+            return;
+        }
+        radioAudio.setMute(document["muted"].as<bool>());
+    } else {
+        sendJsonError(400, "Unknown player action");
+        return;
+    }
+
+    sendPlayerState();
 }
 
 void deleteStationIcon(uint32_t stationId) {
@@ -2065,7 +2168,16 @@ void startRadioWebServer() {
     const char* headers[] = {"Accept-Encoding"};
     radioWebServer.collectHeaders(headers, 1);
     radioWebServer.on("/", HTTP_GET, []() {
-        sendRadioWebPage(radioWebServer, wifiAPActive || !wifiCredentialsConfigured);
+        const bool wifiSetup = wifiAPActive || !wifiCredentialsConfigured;
+        sendRadioWebPage(radioWebServer,
+                         wifiSetup ? RadioWebPage::WiFiSetup : RadioWebPage::Player);
+    });
+    radioWebServer.on("/settings", HTTP_GET, []() {
+        if (wifiAPActive || !wifiCredentialsConfigured) {
+            sendRadioWebPage(radioWebServer, RadioWebPage::WiFiSetup);
+            return;
+        }
+        sendRadioWebPage(radioWebServer, RadioWebPage::Settings);
     });
     radioWebServer.on("/api/wifi/status", HTTP_GET,
                       handleWiFiProvisioningStatus);
@@ -2079,6 +2191,9 @@ void startRadioWebServer() {
     radioWebServer.on("/api/time", HTTP_POST, handleSaveTimeSettings);
     radioWebServer.on("/api/stations", HTTP_GET, sendRadioStationList);
     radioWebServer.on("/api/stations", HTTP_POST, handleSaveRadioStations);
+    radioWebServer.on("/api/player", HTTP_GET, sendPlayerState);
+    radioWebServer.on("/api/player", HTTP_POST, handlePlayerControl);
+    radioWebServer.on("/api/codec-icon", HTTP_GET, handleGetCodecIcon);
     radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
     radioWebServer.on("/api/icon", HTTP_POST,
                       handleRadioIconUploadComplete, handleRadioIconUpload);
@@ -2492,6 +2607,7 @@ void initTouch() {
 void selectRadio(size_t stationIndex) {
     if (stationIndex >= radioStationCount) return;
 
+    radioPlaybackStopped = false;
     const bool sameStation =
         selectedStationIndex >= 0 &&
         static_cast<size_t>(selectedStationIndex) < radioStationCount &&
@@ -3083,7 +3199,7 @@ void updateRadio() {
         if (currentScreen == SCREEN_MAIN) drawMenuScreen();
     }
 
-    if (wifiConnected &&
+    if (!radioPlaybackStopped && wifiConnected &&
         requestedStationIndex < radioStationCount && selectedStationIndex < 0 &&
         (lastRadioAttempt == 0 ||
          now - lastRadioAttempt >= RADIO_RETRY_MS)) {

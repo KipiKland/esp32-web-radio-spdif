@@ -12,7 +12,11 @@ env.Append(CPPPATH=[str(generated_dir)])
 
 window_bits = 12
 lines = ["#pragma once", f"constexpr size_t PAGE_WINDOW_SIZE = {1 << window_bits};"]
-for filename, symbol in (("wifi_setup.html", "WIFI_SETUP_PAGE"), ("radio.html", "RADIO_PAGE")):
+for filename, symbol in (
+    ("wifi_setup.html", "WIFI_SETUP_PAGE"),
+    ("radio.html", "RADIO_PAGE"),
+    ("player.html", "PLAYER_PAGE"),
+):
     html = (web_dir / filename).read_text(encoding="utf-8").encode("utf-8")
     compressor = zlib.compressobj(level=9, wbits=16 + window_bits)
     gzip = compressor.compress(html) + compressor.flush()
