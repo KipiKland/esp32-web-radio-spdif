@@ -38,7 +38,9 @@ Dependencies and the custom dual-OTA/LittleFS partition layout are defined in `p
 
 ## First-time Wi-Fi setup
 
-On first boot without saved credentials, connect a phone or computer to the radio's `ESP32-Radio-Setup` access point and open `http://192.168.4.1/`. After Wi-Fi is configured, use the device's IP address to open the radio settings page.
+On first boot without saved credentials, connect a phone or computer to the radio's `ESP32-Radio-Setup` access point and open `http://192.168.4.1/`. After Wi-Fi is configured, open the radio's IP address in your browser.
+
+The radio's home page opens the web player. Select **+Manage Radio/Settings** to edit stations, optimize artwork, or change device settings. [Player screenshot](docs/WEb_interface_main.png) · [Settings screenshot 1](docs/WEb_interface_settings_1.png) · [Settings screenshot 2](docs/WEb_interface_settings_2.png)
 
 ## Versioning and releases
 

@@ -18,8 +18,7 @@
 #include "codec_icons.h"
 
 // Affichage et tactile avant Audio.h
-#define LILYGO_LGFX_USE_T_DISPLAY_S3
-#include <LilyGo_LovyanGFX.h>
+#include "radio_display.h"
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 

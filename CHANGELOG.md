@@ -4,14 +4,18 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-28
+
 ### Changed
 
+- Start Wi-Fi earlier after power-on and synchronize the display clock in the background so playback and web controls can run while the clock is unset.
 - Speed up station artwork on the player and settings pages with a shared browser cache and fewer flash reads. The settings page can also resize new uploads and optimize icons already saved on the radio.
 - Present firmware and radio filesystem usage in KiB and separate serial diagnostic sections with blank lines.
 - Show internal RAM and PSRAM in KiB with free percentage, lowest free memory since boot, and largest free block.
 
 ### Added
 
+- Select stations from the web player at `/`, view track and codec information, and control playback with Play, Stop, and Mute. Open **+Manage Radio/Settings** to edit stations and device settings.
 - Reorder stations in the web editor by dragging their handles or using the Up and Down buttons.
 - Save the serial diagnostics preference from the web settings page. Diagnostics default to off and the toggle takes effect immediately.
 
