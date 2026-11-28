@@ -94,17 +94,32 @@ const message=document.querySelector("#message");
 const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false};
 let stations=[];
 let initialSelectionApplied=false;
+const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
+  entries.forEach(entry=>{
+    if(!entry.isIntersecting)return;
+    stationIconObserver.unobserve(entry.target);
+    const image=entry.target.querySelector("img[data-src]");
+    if(image){
+      image.src=image.dataset.src;
+      image.removeAttribute("data-src");
+    }
+  });
+},{root:stationList,rootMargin:"0px 80px"});
 function initials(name){
   return name.trim().split(/\s+/).slice(0,2).map(part=>part[0]||"").join("").toUpperCase()||"♪";
 }
-function artwork(id,name,className){
+function artwork(id,name,className,deferIcon=false){
   const box=document.createElement("div");
   box.className=className;
   box.textContent=initials(name);
   if(id){
     const image=document.createElement("img");
     image.alt="";
-    image.src="/api/icon?id="+encodeURIComponent(id);
+    image.loading="lazy";
+    image.decoding="async";
+    const iconUrl="/api/icon?id="+encodeURIComponent(id);
+    if(deferIcon&&stationIconObserver)image.dataset.src=iconUrl;
+    else image.src=iconUrl;
     image.onerror=()=>image.remove();
     box.append(image);
   }
@@ -118,13 +133,14 @@ function renderStations(){
     button.className="station";
     button.dataset.id=station.id;
     button.setAttribute("aria-label","Play "+station.name);
-    button.append(artwork(station.hasIcon?station.id:0,station.name,"art"));
+    button.append(artwork(station.hasIcon?station.id:0,station.name,"art",true));
     const label=document.createElement("span");
     label.className="label";
     label.textContent=station.name;
     button.append(label);
     button.onclick=()=>sendControl({action:"select",id:station.id});
     stationList.append(button);
+    if(stationIconObserver)stationIconObserver.observe(button);
   });
   updateSelection();
 }
@@ -165,8 +181,8 @@ function updateSelection(){
   const mute=document.querySelector("#mute");
   mute.textContent=playerState.muted?"Unmute":"Mute";
   mute.setAttribute("aria-pressed",String(playerState.muted));
-  document.querySelector("#play").disabled=!stations.length;
-  document.querySelector("#stop").disabled=!playerState.stationId;
+  document.querySelector("#play").disabled=!stations.length||playerState.playing;
+  document.querySelector("#stop").disabled=!playerState.playing;
   if(!initialSelectionApplied&&playerState.stationId){
     stationList.querySelector(`[data-id="${playerState.stationId}"]`)?.scrollIntoView({block:"nearest",inline:"nearest"});
     initialSelectionApplied=true;

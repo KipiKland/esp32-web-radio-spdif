@@ -1492,6 +1492,7 @@ void handleGetStationIcon() {
     const char* contentType = strstr(path, ".jpg")
         ? "image/jpeg"
         : "image/png";
+    radioWebServer.sendHeader("Cache-Control", "private, max-age=300");
     radioWebServer.streamFile(file, contentType);
     file.close();
 }

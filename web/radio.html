@@ -118,6 +118,15 @@ button:disabled{opacity:.6}
 const list=document.querySelector("#stations"),status=document.querySelector("#status");
 const stationEditor=document.querySelector("#stationEditor");
 const retryStations=document.querySelector("#retryStations");
+const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
+  entries.forEach(entry=>{
+    if(!entry.isIntersecting)return;
+    stationIconObserver.unobserve(entry.target);
+    const image=entry.target;
+    image.src=image.dataset.src;
+    image.removeAttribute("data-src");
+  });
+},{rootMargin:"120px 0px"});
 let savedStationsJson;
 const hostnameInput=document.querySelector("#deviceHostname");
 const hostnameStatus=document.querySelector("#hostnameStatus");
@@ -201,14 +210,25 @@ function addOrderControls(row){
   }
   row.append(controls);
 }
-function showStationIcon(container,id){
+function showStationIcon(container,id,refresh=false){
   let image=container.querySelector("img");
   if(!image){
     image=document.createElement("img");
     image.alt="Current icon";
+    image.loading="lazy";
+    image.decoding="async";
     container.prepend(image);
   }
-  image.src="/api/icon?id="+encodeURIComponent(id)+"&v="+Date.now();
+  image.dataset.src="/api/icon?id="+encodeURIComponent(id)+(refresh?"&v="+Date.now():"");
+}
+function observeStationIcon(row){
+  const image=row.querySelector(".station-icon img[data-src]");
+  if(!image)return;
+  if(stationIconObserver)stationIconObserver.observe(image);
+  else{
+    image.src=image.dataset.src;
+    image.removeAttribute("data-src");
+  }
 }
 function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   const row=document.createElement("section");
@@ -240,6 +260,7 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   row.append(remove);
   addOrderControls(row);
   list.append(row);
+  if(station.hasIcon)observeStationIcon(row);
 }
 async function loadStations(){
   stationEditor.disabled=true;
@@ -383,7 +404,8 @@ document.querySelector("#save").onclick=async()=>{
       const upload=await fetch("/api/icon?id="+encodeURIComponent(row.dataset.id),{method:"POST",body:form});
       const uploadResult=await upload.json();if(!upload.ok)throw new Error(uploadResult.error||"Icon upload failed");
       input.value="";
-      showStationIcon(row.querySelector(".station-icon"),row.dataset.id);
+      showStationIcon(row.querySelector(".station-icon"),row.dataset.id,true);
+      observeStationIcon(row);
     }
     status.textContent="Saved.";
   }catch(error){
