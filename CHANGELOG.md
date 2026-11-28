@@ -4,6 +4,16 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-28
+
+### Added
+
+- Adjust the radio's volume from the web player or tap the cyan speaker beside the playback status on the ESP32 touchscreen. Both sliders share a level from 0 to 21 and can be adjusted while muted. The radio starts at level 15.
+
+### Changed
+
+- Browse web player stations in three rows of five. Scroll vertically to reach stations beyond the first 15.
+
 ## [1.1.0] - 2026-11-28
 
 ### Changed
