@@ -23,7 +23,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 Open the radio's IP address in a browser to use the player. Select **+Manage Radio/Settings** for configuration.
 
 - **Player:** select a station, view stream metadata and artwork, and use Play, Stop, Mute and Volume controls. The web and touchscreen volume controls use the same 0-21 range; each station's volume is remembered separately, with a default level of 15.
-- **SD card browser:** navigate card folders, view card and filesystem capacity/usage, and play supported local audio files. JPEG/PNG cover art in MP3 ID3 APIC/PIC tags is loaded before playback and shown on the radio screen and player page.
+- **SD card browser:** navigate card folders, view card and filesystem capacity/usage, and play supported local audio files. Available cover art appears on the radio screen and web player.
 - **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Reorder by dragging a row or using its Up/Down controls.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
@@ -131,7 +131,9 @@ Connect the SPI micro-SD module with a common ground and 3.3 V power:
 
 Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
 
-MP3 artwork is read from ID3 APIC/PIC frames when the embedded image is JPEG or PNG and no larger than 256 KiB. For Apple Lossless, select the file in the web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.
+The player reads embedded JPEG or PNG covers up to 256 KiB from ID3 tags (including WAV ID3 chunks), FLAC picture blocks, MP4/M4A cover atoms, and Ogg Vorbis or Opus cover tags. For any SD track, a JPEG or PNG with the same base name in the same folder can supply a cover when embedded art is unavailable. For example, place `track.jpg` beside `track.caf`.
+
+For Apple Lossless, select the file in the web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.
 
 ## First-time setup
 

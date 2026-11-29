@@ -206,6 +206,7 @@ function updateSelection(){
   if(codecIcon.dataset.type!==iconType){
     codecIcon.dataset.type=iconType;
     codecIcon.hidden=!iconType;
+    codecIcon.alt=iconType.toUpperCase();
     if(iconType){
       codecIcon.src="/api/codec-icon?codec="+encodeURIComponent(iconType);
       codecIcon.onerror=()=>{codecIcon.hidden=true;};

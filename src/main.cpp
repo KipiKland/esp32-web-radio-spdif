@@ -27,6 +27,7 @@
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
+#include <mbedtls/base64.h>
 
 // ==========================================
 // WIFI CONFIGURATION
@@ -244,7 +245,9 @@ enum class CodecBadgeIcon : uint8_t {
     NONE,
     AAC,
     OGG,
-    MP3
+    MP3,
+    FLAC,
+    ALAC
 };
 CodecBadgeIcon codecBadgeIcon = CodecBadgeIcon::NONE;
 uint32_t audioBufferSmoothedBitrate = 0;
@@ -777,8 +780,10 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
 
 void drawAudioInfo() {
     constexpr uint16_t BITRATES[] = {32, 64, 128, 160, 192, 224, 320};
-    if (!codecBadgeLocked && selectedStationIndex >= 0) {
-        const char* codec = radioAudio.getCodecname();
+    if ((!codecBadgeLocked || sdPlaybackActive) &&
+        (selectedStationIndex >= 0 || sdPlaybackActive)) {
+        const char* codec = sdPlaybackActive && sdAlacPlayback
+            ? "ALAC" : radioAudio.getCodecname();
         if (codec && codec[0] && strcmp(codec, "unknown") != 0) {
             uint16_t color = 0x4208;
             CodecBadgeIcon icon = CodecBadgeIcon::NONE;
@@ -791,6 +796,9 @@ void drawAudioInfo() {
                 icon = CodecBadgeIcon::AAC;
             } else if (strcmp(codec, "FLAC") == 0) {
                 color = TFT_DARKGREEN;
+                icon = CodecBadgeIcon::FLAC;
+            } else if (strcmp(codec, "ALAC") == 0) {
+                icon = CodecBadgeIcon::ALAC;
             } else if (strcmp(codec, "OPUS") == 0) {
                 color = TFT_CYAN;
             } else if (strcmp(codec, "VORBIS") == 0 ||
@@ -803,7 +811,7 @@ void drawAudioInfo() {
             const uint32_t bitrate =
                 static_cast<uint32_t>(radioAudio.getBitRate() / 1000);
             uint16_t shownBitrate = 0;
-            if (bitrate > 0) {
+            if (!sdPlaybackActive && bitrate > 0) {
                 uint32_t nearestDistance = UINT32_MAX;
                 for (uint16_t option : BITRATES) {
                     const uint32_t distance = bitrate > option
@@ -816,7 +824,23 @@ void drawAudioInfo() {
                 }
             }
 
-            if (shownBitrate) {
+            if (sdPlaybackActive) {
+                if (sdAlacPlayback) {
+                    const uint32_t rate = radioAudio.getSampleRate();
+                    if (rate) {
+                        snprintf(updatedText, sizeof(updatedText), "%g kHz", rate / 1000.0);
+                    } else {
+                        snprintf(updatedText, sizeof(updatedText), "-- kHz");
+                    }
+                } else if (icon == CodecBadgeIcon::NONE) {
+                    snprintf(updatedText, sizeof(updatedText), "%s", codec);
+                } else if (bitrate) {
+                    snprintf(updatedText, sizeof(updatedText), "%lu kbps",
+                             static_cast<unsigned long>(bitrate));
+                } else {
+                    snprintf(updatedText, sizeof(updatedText), "-- kbps");
+                }
+            } else if (shownBitrate) {
                 if (icon == CodecBadgeIcon::NONE) {
                     snprintf(updatedText, sizeof(updatedText), "%s%u",
                              codec, shownBitrate);
@@ -859,6 +883,14 @@ void drawAudioInfo() {
         case CodecBadgeIcon::MP3:
             iconData = CODEC_ICON_MP3;
             iconSize = sizeof(CODEC_ICON_MP3);
+            break;
+        case CodecBadgeIcon::FLAC:
+            iconData = CODEC_ICON_FLAC;
+            iconSize = sizeof(CODEC_ICON_FLAC);
+            break;
+        case CodecBadgeIcon::ALAC:
+            iconData = CODEC_ICON_ALAC;
+            iconSize = sizeof(CODEC_ICON_ALAC);
             break;
         case CodecBadgeIcon::NONE:
             break;
@@ -1385,9 +1417,11 @@ bool findId3PictureData(File& file, uint32_t bodyOffset, uint32_t bodySize,
     return true;
 }
 
-bool findMp3Artwork(File& file, uint32_t& imageOffset, uint32_t& imageSize) {
+bool findId3Artwork(File& file, uint32_t start, uint32_t end,
+                   uint32_t& imageOffset, uint32_t& imageSize) {
     uint8_t header[10];
-    if (!readSdBytes(file, 0, header, sizeof(header)) ||
+    if (end - start < sizeof(header) ||
+        !readSdBytes(file, start, header, sizeof(header)) ||
         memcmp(header, "ID3", 3) != 0 ||
         header[3] < 2 || header[3] > 4 ||
         (header[5] & 0x80) != 0) {
@@ -1396,10 +1430,10 @@ bool findMp3Artwork(File& file, uint32_t& imageOffset, uint32_t& imageSize) {
 
     uint32_t tagSize = 0;
     if (!readSynchsafe32(header + 6, tagSize)) return false;
-    const uint64_t tagEnd = 10ULL + tagSize;
-    if (tagEnd > file.size()) return false;
+    const uint64_t tagEnd = uint64_t(start) + sizeof(header) + tagSize;
+    if (tagEnd > end) return false;
     const bool id3v22 = header[3] == 2;
-    uint32_t position = 10;
+    uint32_t position = start + sizeof(header);
 
     if ((header[5] & 0x40) != 0) {
         uint8_t extendedSize[4];
@@ -1460,10 +1494,89 @@ bool findMp3Artwork(File& file, uint32_t& imageOffset, uint32_t& imageSize) {
     return false;
 }
 
-bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize) {
+uint32_t readLittleEndian32(const uint8_t* data) {
+    return uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
+           (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
+}
+
+bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size) {
+    uint32_t pos = 4;
+    while (end - pos >= 4) {
+        uint8_t block[4];
+        if (!readSdBytes(file, pos, block, sizeof(block))) break;
+        pos += 4;
+        const uint32_t length = readBigEndian32(block) & 0xffffff;
+        if (length > end - pos) break;
+        const uint32_t limit = pos + length;
+        if ((block[0] & 0x7f) == 6 && length >= 32) {
+            uint8_t field[4];
+            uint32_t cursor = pos + 4;
+            // Skip the length-prefixed MIME type and description.
+            for (int i = 0; i < 2 && limit - cursor >= 4; ++i) {
+                if (!readSdBytes(file, cursor, field, sizeof(field))) break;
+                const uint32_t bytes = readBigEndian32(field);
+                cursor += 4;
+                if (bytes > limit - cursor) break;
+                cursor += bytes;
+                if (i == 1 && limit - cursor >= 20 &&
+                    readSdBytes(file, cursor + 16, field, sizeof(field))) {
+                    const uint32_t bytesOfImage = readBigEndian32(field);
+                    if (bytesOfImage >= 8 && bytesOfImage <= MAX_RADIO_ICON_BYTES &&
+                        bytesOfImage == limit - cursor - 20) {
+                        offset = cursor + 20;
+                        size = bytesOfImage;
+                        return true;
+                    }
+                }
+            }
+        }
+        if (block[0] & 0x80) break;
+        pos = limit;
+    }
+    return false;
+}
+
+bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
+                    uint32_t& offset, uint32_t& size) {
+    if (depth > 5) return false;
+    while (end - start >= 8) {
+        uint8_t header[16];
+        if (!readSdBytes(file, start, header, 8)) return false;
+        uint32_t length = readBigEndian32(header);
+        uint32_t headerSize = 8;
+        if (length == 1) {
+            if (end - start < 16 || !readSdBytes(file, start + 8, header + 8, 8) ||
+                readBigEndian32(header + 8) != 0) return false;
+            length = readBigEndian32(header + 12);
+            headerSize = 16;
+        } else if (length == 0) {
+            length = end - start;
+        }
+        if (length < headerSize || length > end - start) return false;
+        const uint32_t limit = start + length;
+        uint32_t body = start + headerSize;
+        const uint8_t* type = header + 4;
+        if (depth == 5 && memcmp(type, "data", 4) == 0 && limit - body >= 16 &&
+            limit - body - 8 <= MAX_RADIO_ICON_BYTES) {
+            offset = body + 8;
+            size = limit - offset;
+            return true;
+        }
+        const char* containers[] = {"moov", "udta", "meta", "ilst", "covr"};
+        if (depth < 5 && memcmp(type, containers[depth], 4) == 0) {
+            if (depth == 2 && limit - body >= 4) body += 4; // FullBox header
+            if (findMp4Artwork(file, body, limit, depth + 1, offset, size)) return true;
+        }
+        start = limit;
+    }
+    return false;
+}
+
+bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
+                   const uint8_t* image = nullptr) {
     constexpr char temporaryPath[] = "/sd_artwork.tmp";
     if (!radioIconCacheReady || imageSize == 0 ||
-        imageSize > MAX_RADIO_ICON_BYTES || !source.seek(imageOffset)) {
+        imageSize > MAX_RADIO_ICON_BYTES || (!image && !source.seek(imageOffset))) {
         return false;
     }
 
@@ -1476,8 +1589,9 @@ bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize) {
     while (remaining) {
         const size_t chunk = remaining < sizeof(buffer)
             ? remaining : sizeof(buffer);
-        if (source.read(buffer, chunk) != chunk ||
-            output.write(buffer, chunk) != chunk) {
+        const uint8_t* data = image ? image + imageSize - remaining : buffer;
+        if ((!image && source.read(buffer, chunk) != chunk) ||
+            output.write(data, chunk) != chunk) {
             copied = false;
             break;
         }
@@ -1511,6 +1625,121 @@ bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize) {
     return true;
 }
 
+bool saveOggCommentArtwork(File& file, const uint8_t* packet, uint32_t size) {
+    uint32_t pos;
+    if (size >= 8 && memcmp(packet, "OpusTags", 8) == 0) {
+        pos = 8;
+    } else if (size >= 7 && memcmp(packet, "\x03vorbis", 7) == 0) {
+        pos = 7;
+    } else {
+        return false;
+    }
+    if (size - pos < 4) return false;
+    const uint32_t vendorSize = readLittleEndian32(packet + pos);
+    pos += 4;
+    if (vendorSize > size - pos || size - pos - vendorSize < 4) return false;
+    pos += vendorSize;
+    const uint32_t comments = readLittleEndian32(packet + pos);
+    pos += 4;
+    for (uint32_t i = 0; i < comments && size - pos >= 4; ++i) {
+        const uint32_t length = readLittleEndian32(packet + pos);
+        pos += 4;
+        if (length > size - pos) return false;
+        const uint8_t* comment = packet + pos;
+        pos += length;
+        constexpr char pictureKey[] = "METADATA_BLOCK_PICTURE=";
+        constexpr char coverKey[] = "COVERART=";
+        const bool picture = length > sizeof(pictureKey) - 1 &&
+            strncasecmp(reinterpret_cast<const char*>(comment), pictureKey, sizeof(pictureKey) - 1) == 0;
+        const bool cover = length > sizeof(coverKey) - 1 &&
+            strncasecmp(reinterpret_cast<const char*>(comment), coverKey, sizeof(coverKey) - 1) == 0;
+        if (!picture && !cover) continue;
+        const size_t keyLength = picture ? sizeof(pictureKey) - 1 : sizeof(coverKey) - 1;
+        const size_t encodedLength = length - keyLength;
+        if (encodedLength > 4 * ((MAX_RADIO_ICON_BYTES + 4096 + 2) / 3)) continue;
+        const size_t capacity = (encodedLength / 4 + 1) * 3;
+        std::unique_ptr<uint8_t, decltype(&free)> decoded(
+            static_cast<uint8_t*>(ps_malloc(capacity)), &free);
+        size_t decodedSize = 0;
+        if (!decoded || mbedtls_base64_decode(decoded.get(), capacity, &decodedSize,
+                                             comment + keyLength, encodedLength) != 0) continue;
+        size_t imageStart = 0;
+        if (picture) {
+            imageStart = 4; // Picture type
+            if (decodedSize < 32) continue;
+            for (int field = 0; field < 2; ++field) {
+                if (decodedSize - imageStart < 4) break;
+                const uint32_t fieldSize = readBigEndian32(decoded.get() + imageStart);
+                imageStart += 4;
+                if (fieldSize > decodedSize - imageStart) break;
+                imageStart += fieldSize;
+                if (field == 1 && decodedSize - imageStart >= 20) {
+                    imageStart += 20; // Dimensions, color information, and image length
+                    if (readBigEndian32(decoded.get() + imageStart - 4) == decodedSize - imageStart &&
+                        saveSdArtwork(file, 0, decodedSize - imageStart, decoded.get() + imageStart)) {
+                        return true;
+                    }
+                }
+            }
+        } else if (saveSdArtwork(file, 0, decodedSize, decoded.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool findOggArtwork(File& file, uint32_t end) {
+    // Vorbis and Opus put the comment packet immediately after identification.
+    constexpr uint32_t maxPacket = 4 * ((MAX_RADIO_ICON_BYTES + 4096 + 2) / 3) + 32768;
+    std::unique_ptr<uint8_t, decltype(&free)> packet(nullptr, &free);
+    uint32_t pos = 0, packetSize = 0, serial = 0;
+    bool firstPacket = true;
+    while (end - pos >= 27) {
+        uint8_t header[27], segments[255];
+        if (!readSdBytes(file, pos, header, sizeof(header)) || memcmp(header, "OggS", 4) != 0) return false;
+        const uint32_t pageSerial = readLittleEndian32(header + 14);
+        if (pos == 0) serial = pageSerial;
+        pos += sizeof(header);
+        const unsigned count = header[26];
+        if (count > end - pos || !readSdBytes(file, pos, segments, count)) return false;
+        pos += count;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint32_t length = segments[i];
+            if (length > end - pos) return false;
+            if (pageSerial == serial) {
+                if (!firstPacket && length) {
+                    if (!packet) packet.reset(static_cast<uint8_t*>(ps_malloc(maxPacket)));
+                    if (!packet || length > maxPacket - packetSize ||
+                        !readSdBytes(file, pos, packet.get() + packetSize, length)) return false;
+                    packetSize += length;
+                }
+                if (length < 255) {
+                    if (!firstPacket) return packet && saveOggCommentArtwork(file, packet.get(), packetSize);
+                    firstPacket = false;
+                }
+            }
+            pos += length;
+        }
+    }
+    return false;
+}
+
+bool findWaveArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size) {
+    uint32_t pos = 12;
+    while (end - pos >= 8) {
+        uint8_t chunk[8];
+        if (!readSdBytes(file, pos, chunk, sizeof(chunk))) return false;
+        pos += sizeof(chunk);
+        const uint32_t length = readLittleEndian32(chunk + 4);
+        if (length > end - pos) return false;
+        if ((memcmp(chunk, "ID3 ", 4) == 0 || memcmp(chunk, "id3 ", 4) == 0) &&
+            findId3Artwork(file, pos, pos + length, offset, size)) return true;
+        pos += length;
+        if ((length & 1) && pos < end) ++pos;
+    }
+    return false;
+}
+
 bool prepareSdArtwork(const char* path) {
     sdArtworkAvailable = false;
     sdArtworkPath[0] = '\0';
@@ -1522,19 +1751,39 @@ bool prepareSdArtwork(const char* path) {
     if (!radioIconCacheReady) return false;
 
     File audioFile = SD.open(path, FILE_READ);
-    if (!audioFile) return false;
+    if (!audioFile || audioFile.size() > UINT32_MAX) return false;
+    const uint32_t end = audioFile.size();
+    uint8_t header[12];
+    if (!readSdBytes(audioFile, 0, header, sizeof(header))) return false;
+
     uint32_t imageOffset = 0;
     uint32_t imageSize = 0;
-    const bool found = findMp3Artwork(audioFile, imageOffset, imageSize);
-    const bool saved = found && saveSdArtwork(audioFile, imageOffset, imageSize);
-    audioFile.close();
-    if (saved) {
-        Serial.printf("[SD] Loaded MP3 cover art (%lu bytes)\n",
-                      static_cast<unsigned long>(imageSize));
-    } else if (found) {
-        Serial.println("[SD] Could not cache embedded MP3 cover art");
+    bool found = false;
+    if (memcmp(header, "OggS", 4) == 0) {
+        if (findOggArtwork(audioFile, end)) return true;
+    } else if (memcmp(header, "ID3", 3) == 0) {
+        found = findId3Artwork(audioFile, 0, end, imageOffset, imageSize);
+    } else if (memcmp(header, "fLaC", 4) == 0) {
+        found = findFlacArtwork(audioFile, end, imageOffset, imageSize);
+    } else if (memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
+        found = findWaveArtwork(audioFile, end, imageOffset, imageSize);
+    } else if (memcmp(header + 4, "ftyp", 4) == 0) {
+        found = findMp4Artwork(audioFile, 0, end, 0, imageOffset, imageSize);
     }
-    return saved;
+    if (found && saveSdArtwork(audioFile, imageOffset, imageSize)) return true;
+    audioFile.close();
+
+    // A same-name cover also works for containers without an embedded cover tag.
+    String base(path);
+    const int extension = base.lastIndexOf('.');
+    if (extension <= base.lastIndexOf('/')) return false;
+    base.remove(extension);
+    for (const char* suffix : {".jpg", ".jpeg", ".png"}) {
+        File cover = SD.open(base + suffix, FILE_READ);
+        if (cover && cover.size() <= MAX_RADIO_ICON_BYTES &&
+            saveSdArtwork(cover, 0, cover.size())) return true;
+    }
+    return false;
 }
 
 void drawMenuScreen();
@@ -2251,6 +2500,8 @@ void sendPlayerState() {
     case CodecBadgeIcon::AAC: document["codecIcon"] = "aac"; break;
     case CodecBadgeIcon::OGG: document["codecIcon"] = "ogg"; break;
     case CodecBadgeIcon::MP3: document["codecIcon"] = "mp3"; break;
+    case CodecBadgeIcon::FLAC: document["codecIcon"] = "flac"; break;
+    case CodecBadgeIcon::ALAC: document["codecIcon"] = "alac"; break;
     case CodecBadgeIcon::NONE: document["codecIcon"] = ""; break;
     }
     document["playing"] = radioIsPlaying();
@@ -2285,6 +2536,12 @@ void handleGetCodecIcon() {
     } else if (codec == "mp3") {
         icon = CODEC_ICON_MP3;
         iconSize = sizeof(CODEC_ICON_MP3);
+    } else if (codec == "flac") {
+        icon = CODEC_ICON_FLAC;
+        iconSize = sizeof(CODEC_ICON_FLAC);
+    } else if (codec == "alac") {
+        icon = CODEC_ICON_ALAC;
+        iconSize = sizeof(CODEC_ICON_ALAC);
     } else {
         sendJsonError(404, "Codec icon not found");
         return;
@@ -2333,6 +2590,7 @@ void handlePlayerControl() {
         selectedStationIndex = -1;
         lastRadioAttempt = millis();
         if (audioInitialized) radioAudio.stopSong();
+        resetCodecBadge();
         setRadioStatus("Playback stopped");
     } else if (strcmp(action, "mute") == 0) {
         if (!document["muted"].is<bool>()) {
@@ -4439,11 +4697,6 @@ bool playSdFile(const char* path) {
         drawMainScreen();
         return false;
     }
-    if (sdAlacPlayback) {
-        strlcpy(codecBadgeText, "ALAC", sizeof(codecBadgeText));
-        codecBadgeLocked = true;
-        codecBadgeDirty = true;
-    }
     strlcpy(sdPlaybackPath, path, sizeof(sdPlaybackPath));
     const char* fileName = strrchr(path, '/');
     strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
@@ -4467,6 +4720,7 @@ void updateRadio() {
         radioAudio.stopSong();
         sdPlaybackActive = false;
         radioPlaybackStopped = true;
+        resetCodecBadge();
         setRadioStatus("ALAC packet read or decode failed");
     }
     updateAudioMetadata();
@@ -4475,6 +4729,7 @@ void updateRadio() {
         now - sdPlaybackStartedAt >= 2000) {
         sdPlaybackActive = false;
         radioPlaybackStopped = true;
+        resetCodecBadge();
         setRadioStatus("SD playback finished");
     }
     if (wifiConnected && selectedStationIndex >= 0 && !radioAudio.isRunning()) {
