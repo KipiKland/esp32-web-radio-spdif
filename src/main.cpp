@@ -440,8 +440,8 @@ int getWifiLevel(int rssi) {
     if (rssi >= -50) return 5;
     if (rssi >= -60) return 4;
     if (rssi >= -67) return 3;
-    if (rssi >= -75) return 2;
-    if (rssi >= -85) return 1;
+    if (rssi >= -70) return 2;
+    if (rssi >= -80) return 1;
 
     return 0;
 }
