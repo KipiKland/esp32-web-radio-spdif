@@ -1,33 +1,111 @@
-# ESP32 Web Radio with SPDIF Optical Out
+# ESP32 Web Radio with S/PDIF Optical Output
 
-Firmware for a LILYGO T-Display-S3 Touch internet radio with audio output through a WM8805 SPDIF/TOSLINK interface.
+A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S3 streams compatible internet-radio audio, shows playback information on its touchscreen, and sends digital I2S audio to a **WM8805 S/PDIF interface** for optical output.
+
+<p align="center">
+  <img src="docs/IMG_1808.jpg" alt="The completed ESP32 web radio connected to its WM8805 optical audio board" width="420">
+</p>
+<p align="center"><em>The assembled radio and optical audio interface.</em></p>
 
 ## Features
 
-- Touchscreen radio playback UI with station artwork and stream metadata.
-- Wi-Fi provisioning through the `ESP32-Radio-Setup` access point and a local web page.
-- Web-based station management for up to 64 stations, including JPEG/PNG artwork uploads up to 256 KiB per image.
-- Configurable device hostname, NTP servers, and time zone.
-- Hourly GitHub release checks with optional over-the-air firmware installation.
-- Station settings and artwork stored in LittleFS; Wi-Fi and time settings stored in Preferences.
-- Embedded web pages are gzip-compressed at build time and served in gzip or uncompressed form, depending on browser support.
+### Radio and touchscreen
+
+- Plays compatible internet-radio streams over Wi-Fi using the ESP32-audioI2S library.
+- Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
+- Browse and select stations on the touchscreen. Playback status and volume are also available there.
+- Digital I2S audio is output at a configured 48 kHz sample rate for conversion to S/PDIF by the WM8805 board.
+- A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
+
+### Browser interface
+
+Open the radio's IP address in a browser to use the player. Select **+Manage Radio/Settings** for configuration.
+
+- **Player:** select a station, view stream metadata and artwork, and use Play, Stop, Mute and Volume controls. The web and touchscreen volume controls use the same 0-21 range; the startup level is 15.
+- **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Reorder by dragging a row or using its Up/Down controls.
+- **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
+- **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
+- **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
+- **Diagnostics:** enable optional serial diagnostics, including system, memory, flash and filesystem information.
+- **Firmware updates:** check the latest stable GitHub release automatically about once an hour and on demand. An available update is only installed after an explicit confirmation; installation restarts the radio.
+
+The browser pages are embedded in firmware and gzip-compressed at build time. They are served compressed when supported by the browser and uncompressed otherwise.
+
+### Screenshots
+
+<p>
+  <img src="docs/WEb_interface_main.png" alt="Web radio player" width="420">
+  <img src="docs/WEb_interface_settings_1.png" alt="Web settings page" width="420">
+</p>
+<p><em>Player and device settings pages.</em></p>
 
 ## Hardware
 
-The configured I2S pins are:
+### Required parts
 
-| Signal | ESP32-S3 GPIO |
-| --- | ---: |
-| MCLK | 1 |
-| LRCK | 2 |
-| BCLK | 10 |
-| SDATA | 11 |
+| Part | Purpose |
+| --- | --- |
+| **LILYGO T-Display-S3 Touch** | ESP32-S3 controller, 1.9-inch 170 x 320 touchscreen, Wi-Fi and USB-C programming/power. The configured board uses 16 MB flash and 8 MB OPI PSRAM. |
+| **WM8805 I2S-to-S/PDIF board** | Converts the ESP32's I2S audio output to optical TOSLINK S/PDIF. Use a board variant with the six-pin I2S input described below. |
+| **USB-C cable and 5 V USB supply** | Powers and programs the T-Display-S3. |
+| **Six insulated hookup wires or a matching cable** | Connects the T-Display-S3 P2 pins to the WM8805 board's CN3 input. |
+| **Soldering iron, solder, flux and insulation** | Fits the required wires or headers to the boards. |
 
-Connect these signals to the WM8805 interface according to your board wiring.
+To listen, also connect the optical output to a DAC, amplifier or receiver with a TOSLINK input. The WM8805 board is a digital interface; it is not an analog audio amplifier or DAC.
+
+### Board references
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Xinyuan-LilyGO/T-Display-S3/1cc41eb1c76b2f3215130a3dd64e7138ce00b482/image/T-DISPLAY-S3-TOUCH.png" alt="Official LILYGO T-Display-S3 Touch board and pinout reference" width="560">
+</p>
+<p align="center"><em>Official LILYGO T-Display-S3 board/pinout reference. Image from the <a href="https://github.com/Xinyuan-LilyGO/T-Display-S3">LILYGO T-Display-S3 repository</a> (MIT License; <a href="https://github.com/Xinyuan-LilyGO/T-Display-S3/blob/1cc41eb1c76b2f3215130a3dd64e7138ce00b482/LICENSE">license</a>).</em></p>
+
+<p align="center">
+  <a href="https://www.aliexpress.com/item/1005005745718323.html">
+    <img src="docs/Aliexpress_Board_WM8805_to_SPDIF_TOSLINK.png" alt="WM8805 I2S-to-S/PDIF board shown in the AliExpress product listing" width="420">
+  </a>
+</p>
+<p align="center"><em>WM8805 board photo from the <a href="https://www.aliexpress.com/item/1005005745718323.html">AliExpress product listing</a>. Confirm the connector labels and pin order on your exact board revision before wiring.</em></p>
+
+## Wiring
+
+The firmware uses these I2S pins. The table maps the project schematic's T-Display-S3 **P2** connector designators to the WM8805 board's **CN3** I2S input.
+
+| Signal | T-Display-S3 P2 | ESP32-S3 GPIO | WM8805 CN3 |
+| --- | --- | ---: | --- |
+| Ground | P2-2 | GND | CN3-1 GND |
+| Module power | P2-1 | 5 V | CN3-2 VDD (5 V) |
+| Master clock | P2-11 | GPIO 1 | CN3-3 MCLK |
+| Word select / left-right clock | P2-10 | GPIO 2 | CN3-4 LRCK / WS |
+| Bit clock | P2-8 | GPIO 10 | CN3-5 BCLK |
+| Audio data | P2-7 | GPIO 11 | CN3-6 SDATA |
+
+<p align="center">
+  <img src="docs/Schéma ESP32-S3 vers WM8805 et DAC.png" alt="Project wiring diagram for the T-Display-S3, WM8805 board and optical DAC" width="900">
+</p>
+<p align="center"><em>Project wiring diagram. The table above lists the signal names in English.</em></p>
+
+### Soldering and connection steps
+
+1. **Disconnect power.** Unplug USB-C and any other supply before soldering or changing wires.
+2. **Identify the connectors.** Verify the P2 pads/pins on your T-Display-S3 and the CN3 labels on your WM8805 board. Board revisions and connector orientation can differ; follow the silkscreen and verify the pin-1 end rather than relying only on a photo.
+3. **Prepare six short wires.** Keep the I2S wires short and insulated. Fit a header or solder each wire to the corresponding P2/CN3 connection in the table.
+4. **Inspect the joints.** Check for solder bridges, loose strands and reversed connector orientation. With a multimeter, verify ground continuity and check that 5 V is not shorted to ground or an I2S signal.
+5. **Check power and logic levels.** This reference wiring uses 5 V on CN3-2 and a common ground. ESP32-S3 GPIO signals are 3.3 V; never connect 5 V to GPIO 1, 2, 10 or 11. Confirm that your WM8805 board accepts 3.3 V logic on its I2S inputs. If powering the module from a separate 5 V supply, connect grounds together and do not connect the two supplies' positive outputs together.
+6. **Power up and test.** Connect USB-C, configure Wi-Fi, start a station, then connect a TOSLINK cable from the WM8805 output to an optical DAC or receiver.
+
+The project wiring uses GPIO 10 and GPIO 11 for I2S. Do not attach another peripheral that also uses those pins. If your WM8805 module has a different connector pinout or power requirement, do not assume the table applies; verify its documentation first.
+
+## First-time setup
+
+1. Power the radio over USB-C. If no Wi-Fi credentials are saved, it starts the open **ESP32-Radio-Setup** access point.
+2. Connect a phone or computer to that access point and open [http://192.168.4.1/](http://192.168.4.1/).
+3. Select a scanned network or enter a hidden network name, then save the password. After connecting, open the radio's IP address in a browser.
+4. Use the player at `/`. Open **+Manage Radio/Settings** (at `/settings`) to edit stations, time settings, device name, diagnostics and firmware updates.
 
 ## Build and upload
 
-Install PlatformIO Core or the PlatformIO IDE extension, and ensure Python 3 is available. The project uses Python's standard-library `zlib` module to generate the compressed web-page header during the build.
+Install PlatformIO Core or the PlatformIO IDE extension and Python 3. The web-page build script uses Python's standard-library `zlib` module.
 
 ```sh
 pio run -e lilygo-t-display-s3-touch
@@ -35,16 +113,22 @@ pio run -e lilygo-t-display-s3-touch -t upload
 pio device monitor
 ```
 
-Dependencies and the custom dual-OTA/LittleFS partition layout are defined in `platformio.ini` and `partitions.csv`.
+The project uses the custom dual-OTA/LittleFS layout in [`partitions.csv`](partitions.csv). Firmware dependencies and build settings are in [`platformio.ini`](platformio.ini).
 
-## First-time Wi-Fi setup
+For an already-running radio, the latest stable public GitHub release is checked automatically. Releases must include an application image named `firmware.bin` for OTA. For a fresh installation, use `firmware.factory.bin` from the [latest release](https://github.com/KipiKland/esp32-web-radio-spdif/releases/latest) and follow that release's flashing instructions. Keep `FIRMWARE_VERSION` in [`src/main.cpp`](src/main.cpp) synchronized with the release tag.
 
-On first boot without saved credentials, connect a phone or computer to the radio's `ESP32-Radio-Setup` access point and open `http://192.168.4.1/`. After Wi-Fi is configured, open the radio's IP address in your browser.
+## Storage and notes
 
-The radio's home page opens the web player. Select **+Manage Radio/Settings** to edit stations, optimize artwork, or change device settings. [Player screenshot](docs/WEb_interface_main.png) · [Settings screenshot 1](docs/WEb_interface_settings_1.png) · [Settings screenshot 2](docs/WEb_interface_settings_2.png)
+- Station settings and artwork are stored in LittleFS; Wi-Fi credentials and time settings use ESP32 Preferences.
+- The custom partition table reserves two application slots for OTA and a separate filesystem partition for radio data.
+- The radio needs an internet connection and a synchronized clock for verified HTTPS access to GitHub releases.
+- The repository and releases are public so the device can check/download firmware without storing GitHub credentials.
+- Stream format support depends on the bundled ESP32-audioI2S decoder. The touchscreen and player display codec information when it is available from the stream.
 
-## Versioning and releases
+## References
 
-Versions use Semantic Versioning (`MAJOR.MINOR.PATCH`) and Git tags use the `v` prefix (for example, `v1.2.3`). Record user-visible changes in [CHANGELOG.md](CHANGELOG.md) and include the corresponding notes when publishing a GitHub Release.
-
-For OTA updates, the repository and its releases must be public because the radio does not store GitHub credentials. Publish the application image as a release asset named `firmware.bin` (the output of `pio run -e lilygo-t-display-s3-touch`). The radio checks the latest stable GitHub Release hourly and only flashes the image after the user confirms the update in the web settings page or on the touchscreen. Keep `FIRMWARE_VERSION` in `src/main.cpp` in sync with the firmware release tag.
+- [LILYGO T-Display-S3 documentation and schematics](https://github.com/Xinyuan-LilyGO/T-Display-S3)
+- [WM8805 board product listing](https://www.aliexpress.com/item/1005005745718323.html)
+- [Project wiring diagram](docs/Schéma%20ESP32-S3%20vers%20WM8805%20et%20DAC.png)
+- [Firmware releases](https://github.com/KipiKland/esp32-web-radio-spdif/releases)
+- [Changelog](CHANGELOG.md)
