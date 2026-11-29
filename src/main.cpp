@@ -31,7 +31,7 @@
 constexpr char DEFAULT_DEVICE_HOSTNAME[] = "esp32s3-webradio";
 char deviceHostname[32] = "esp32s3-webradio";
 constexpr char WIFI_SETUP_SSID[] = "ESP32-Radio-Setup";
-constexpr char FIRMWARE_VERSION[] = "1.2.0";
+constexpr char FIRMWARE_VERSION[] = "1.3.0";
 constexpr char LATEST_RELEASE_API[] =
     "https://api.github.com/repos/KipiKland/esp32-web-radio-spdif/releases/latest";
 constexpr char RELEASE_ASSET_PREFIX[] =

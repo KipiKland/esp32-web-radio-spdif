@@ -4,6 +4,8 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-29
+
 ### Added
 
 - Check GitHub for firmware releases automatically every hour or on demand. The browser settings page and touchscreen show available updates and require an explicit install action before flashing.
