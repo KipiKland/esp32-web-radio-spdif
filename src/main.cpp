@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <strings.h>
 #include <memory>
 #include <new>
 #include <LittleFS.h>
@@ -281,6 +282,8 @@ bool audioBufferBarVisible = false;
 portMUX_TYPE audioInfoMux = portMUX_INITIALIZER_UNLOCKED;
 char pendingStationName[64] = "";
 char pendingStreamTitle[128] = "";
+char pendingSdTitle[sizeof(trackTitle)] = "";
+char pendingSdArtist[sizeof(trackArtist)] = "";
 bool pendingStationNameUpdate = false;
 bool pendingStreamTitleUpdate = false;
 
@@ -641,6 +644,7 @@ void drawSdArtwork(LovyanGFX& target, int x, int y, int size);
 void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
                         int x, int y, int size);
 void resetCodecBadge();
+void drawMenuScreen();
 void invalidateMenuTileCache();
 void drawMenuCarousel();
 
@@ -652,8 +656,35 @@ void setRadioStatus(const char* message) {
     }
 }
 
+void finishSdPlayback(const char* status) {
+    sdPlaybackActive = false;
+    sdAlacPlayback = false;
+    radioPlaybackStopped = true;
+    trackTitle[0] = '\0';
+    trackArtist[0] = '\0';
+    resetCodecBadge();
+    setRadioStatus(status);
+    if (currentScreen == SCREEN_MAIN) drawMenuScreen();
+}
+
 void onAudioInfo(Audio::msg_t message) {
-    if (message.e == Audio::evt_name && message.msg) {
+    if (message.e == Audio::evt_id3data && message.msg) {
+        const char* tag = message.msg;
+        const bool title = strncasecmp(tag, "title=", 6) == 0 ||
+                           strncasecmp(tag, "title:", 6) == 0;
+        const bool artist = strncasecmp(tag, "artist=", 7) == 0 ||
+                            strncasecmp(tag, "artist:", 7) == 0 ||
+                            strncasecmp(tag, "author=", 7) == 0 ||
+                            strncasecmp(tag, "author:", 7) == 0;
+        if (!title && !artist) return;
+        const char* value = tag + (title ? 6 : 7);
+        while (*value == ' ' || *value == '\t') ++value;
+        if (!*value) return;
+        portENTER_CRITICAL(&audioInfoMux);
+        if (title) strlcpy(pendingSdTitle, value, sizeof(pendingSdTitle));
+        else strlcpy(pendingSdArtist, value, sizeof(pendingSdArtist));
+        portEXIT_CRITICAL(&audioInfoMux);
+    } else if (message.e == Audio::evt_name && message.msg) {
         char stationName[sizeof(pendingStationName)] = {};
         snprintf(stationName, sizeof(stationName),
                  "%s", message.msg);
@@ -694,7 +725,15 @@ void updateAudioMetadata() {
                  pendingStreamTitle);
         pendingStreamTitleUpdate = false;
     }
+    if (sdPlaybackActive) {
+        if (pendingSdTitle[0]) strlcpy(trackTitle, pendingSdTitle, sizeof(trackTitle));
+        if (pendingSdArtist[0]) strlcpy(trackArtist, pendingSdArtist, sizeof(trackArtist));
+    }
+    pendingSdTitle[0] = '\0';
+    pendingSdArtist[0] = '\0';
     portEXIT_CRITICAL(&audioInfoMux);
+
+    if (sdPlaybackActive) return;
 
     if (stationNameUpdated) {
         snprintf(streamStationName, sizeof(streamStationName), "%s",
@@ -989,7 +1028,7 @@ bool radioIsPlaying() {
 }
 
 const char* mainStationName() {
-    if (sdPlaybackActive) return sdPlaybackName;
+    if (sdPlaybackActive) return trackTitle[0] ? trackTitle : sdPlaybackName;
     if (streamStationName[0]) return streamStationName;
     if (requestedStationIndex < radioStationCount) {
         return radioStations[requestedStationIndex].name;
@@ -1001,8 +1040,8 @@ void updateMainTextMarquees(uint32_t now) {
     if (currentScreen != SCREEN_MAIN) return;
 
     const char* stationName = mainStationName();
-    const char* artist = trackArtist[0] ? trackArtist : "Unknown";
-    const char* title =
+    const char* artist = trackArtist[0] ? trackArtist : (sdPlaybackActive ? "" : "Unknown");
+    const char* title = sdPlaybackActive ? "" :
         trackTitle[0] ? trackTitle : "Waiting for track info";
 
     drawMarqueeLine(radioMarquee, stationName, 40, now, false);
@@ -1076,8 +1115,8 @@ void drawMainScreen() {
     display.setTextColor(TFT_WHITE, TFT_BLACK);
 
     const char* stationName = mainStationName();
-    const char* artist = trackArtist[0] ? trackArtist : "Unknown";
-    const char* title =
+    const char* artist = trackArtist[0] ? trackArtist : (sdPlaybackActive ? "" : "Unknown");
+    const char* title = sdPlaybackActive ? "" :
         trackTitle[0] ? trackTitle : "Waiting for track info";
     const uint32_t now = millis();
     drawMarqueeLine(radioMarquee, stationName, 40, now, true);
@@ -1531,8 +1570,8 @@ bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
     return false;
 }
 
-bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
-                    uint32_t& offset, uint32_t& size) {
+bool findMp4Metadata(File& file, uint32_t start, uint32_t end, unsigned depth,
+                     const char* item, uint32_t& offset, uint32_t& size) {
     if (depth > 5) return false;
     while (end - start >= 8) {
         uint8_t header[16];
@@ -1551,20 +1590,31 @@ bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
         const uint32_t limit = start + length;
         uint32_t body = start + headerSize;
         const uint8_t* type = header + 4;
-        if (depth == 5 && memcmp(type, "data", 4) == 0 && limit - body >= 16 &&
+        if (depth == 5 && memcmp(type, "data", 4) == 0 && limit - body > 8 &&
             limit - body - 8 <= MAX_RADIO_ICON_BYTES) {
             offset = body + 8;
             size = limit - offset;
             return true;
         }
-        const char* containers[] = {"moov", "udta", "meta", "ilst", "covr"};
+        const char* containers[] = {"moov", "udta", "meta", "ilst", item};
         if (depth < 5 && memcmp(type, containers[depth], 4) == 0) {
             if (depth == 2 && limit - body >= 4) body += 4; // FullBox header
-            if (findMp4Artwork(file, body, limit, depth + 1, offset, size)) return true;
+            if (findMp4Metadata(file, body, limit, depth + 1, item, offset, size)) return true;
         }
         start = limit;
     }
     return false;
+}
+
+void readMp4TrackText(File& file, uint32_t end, const char* item, char* text, size_t capacity) {
+    uint32_t offset;
+    uint32_t size;
+    if (!findMp4Metadata(file, 0, end, 0, item, offset, size)) return;
+    uint8_t type[4];
+    if (!readSdBytes(file, offset - 8, type, sizeof(type)) || readBigEndian32(type) != 1) return;
+    const size_t length = min(static_cast<size_t>(size), capacity - 1);
+    if (readSdBytes(file, offset, reinterpret_cast<uint8_t*>(text), length)) text[length] = '\0';
+    else text[0] = '\0';
 }
 
 bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
@@ -1743,13 +1793,20 @@ bool prepareSdArtwork(const char* path) {
         LittleFS.remove("/sd_artwork.png");
         LittleFS.remove("/sd_artwork.tmp");
     }
-    if (!radioIconCacheReady) return false;
-
     File audioFile = SD.open(path, FILE_READ);
     if (!audioFile || audioFile.size() > UINT32_MAX) return false;
     const uint32_t end = audioFile.size();
     uint8_t header[12];
     if (!readSdBytes(audioFile, 0, header, sizeof(header))) return false;
+    const bool mp4 = memcmp(header + 4, "ftyp", 4) == 0;
+    if (mp4 && sdAlacPlayback) {
+        // The ALAC adapter supplies PCM to Audio, so it cannot emit the MP4 tags.
+        readMp4TrackText(audioFile, end, "\xA9nam", trackTitle, sizeof(trackTitle));
+        readMp4TrackText(audioFile, end, "\xA9" "ART", trackArtist, sizeof(trackArtist));
+        if (!trackArtist[0])
+            readMp4TrackText(audioFile, end, "\xA9" "art", trackArtist, sizeof(trackArtist));
+    }
+    if (!radioIconCacheReady) return false;
 
     uint32_t imageOffset = 0;
     uint32_t imageSize = 0;
@@ -1762,8 +1819,8 @@ bool prepareSdArtwork(const char* path) {
         found = findFlacArtwork(audioFile, end, imageOffset, imageSize);
     } else if (memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
         found = findWaveArtwork(audioFile, end, imageOffset, imageSize);
-    } else if (memcmp(header + 4, "ftyp", 4) == 0) {
-        found = findMp4Artwork(audioFile, 0, end, 0, imageOffset, imageSize);
+    } else if (mp4) {
+        found = findMp4Metadata(audioFile, 0, end, 0, "covr", imageOffset, imageSize);
     }
     if (found && saveSdArtwork(audioFile, imageOffset, imageSize)) return true;
     audioFile.close();
@@ -1780,8 +1837,6 @@ bool prepareSdArtwork(const char* path) {
     }
     return false;
 }
-
-void drawMenuScreen();
 
 bool loadStationFile(const char* path) {
     if (!LittleFS.exists(path)) return false;
@@ -2571,13 +2626,17 @@ void handlePlayerControl() {
         radioPlaybackStopped = false;
         selectRadio(stationIndex);
     } else if (strcmp(action, "stop") == 0) {
+        const bool wasPlayingFromSd = sdPlaybackActive;
         radioPlaybackStopped = true;
-        sdPlaybackActive = false;
         selectedStationIndex = -1;
         lastRadioAttempt = millis();
         if (audioInitialized) radioAudio.stopSong();
-        resetCodecBadge();
-        setRadioStatus("Playback stopped");
+        if (wasPlayingFromSd) {
+            finishSdPlayback("Playback stopped");
+        } else {
+            resetCodecBadge();
+            setRadioStatus("Playback stopped");
+        }
     } else if (strcmp(action, "seek") == 0) {
         if (!document["seconds"].is<uint32_t>() ||
             !document["sdPlaybackId"].is<uint32_t>()) {
@@ -4711,6 +4770,10 @@ bool playSdFile(const char* path) {
     setRadioStatus("Opening SD audio file");
 
     radioAudio.stopSong();
+    portENTER_CRITICAL(&audioInfoMux);
+    pendingSdTitle[0] = '\0';
+    pendingSdArtist[0] = '\0';
+    portEXIT_CRITICAL(&audioInfoMux);
     String suffix(path);
     suffix.toLowerCase();
     const bool m4a = suffix.endsWith(".m4a");
@@ -4750,19 +4813,13 @@ void updateRadio() {
     radioAudio.loop();
     if (sdPlaybackActive && sdAlacPlayback && alacSdReadFailed()) {
         radioAudio.stopSong();
-        sdPlaybackActive = false;
-        radioPlaybackStopped = true;
-        resetCodecBadge();
-        setRadioStatus("ALAC packet read or decode failed");
+        finishSdPlayback("ALAC packet read or decode failed");
     }
     updateAudioMetadata();
     const uint32_t now = millis();
     if (sdPlaybackActive && !radioAudio.isRunning() &&
         now - sdPlaybackStartedAt >= 2000) {
-        sdPlaybackActive = false;
-        radioPlaybackStopped = true;
-        resetCodecBadge();
-        setRadioStatus("SD playback finished");
+        finishSdPlayback("SD playback finished");
     }
     if (wifiConnected && selectedStationIndex >= 0 && !radioAudio.isRunning()) {
         selectedStationIndex = -1;

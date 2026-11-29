@@ -79,7 +79,7 @@ button:disabled{opacity:.5;cursor:default}
       <div>
         <p class="eyebrow">Radio</p>
         <h3 id="stationName" class="station-name">Loading…</h3>
-        <p id="trackTitle" class="track">Waiting for track information</p>
+        <p id="trackTitle" class="track"></p>
         <p id="artist" class="artist"></p>
         <div class="badges">
           <span id="playStatus" class="badge">Connecting…</span>
@@ -236,8 +236,9 @@ function updateSelection(){
     updatedArt.dataset.key=artKey;
     currentArt.replaceWith(updatedArt);
   }
-  document.querySelector("#trackTitle").textContent=playerState.title||"Waiting for track information";
-  document.querySelector("#artist").textContent=playerState.artist||"";
+  document.querySelector("#trackTitle").textContent=playerState.sdPlayback
+    ?(playerState.artist||""):(playerState.title||"Waiting for track information");
+  document.querySelector("#artist").textContent=playerState.sdPlayback?"":(playerState.artist||"");
   document.querySelector("#playStatus").textContent=playerState.status||"";
   updateTrackProgress();
   document.querySelector("#codecText").textContent=playerState.codec||"WAIT";
