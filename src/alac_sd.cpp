@@ -10,6 +10,8 @@
 namespace {
 constexpr char pcmPath[] = "/decoded-alac.wav";
 bool readFailed;
+uint32_t trackDuration;
+bool trackCanSeek;
 
 uint32_t be32(const uint8_t *p) {
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
@@ -112,6 +114,9 @@ class AlacFile final : public fs::FileImpl {
     void *decoder = nullptr;
     uint8_t *pcm = nullptr;
     uint32_t capacity = 0, pending = 0, offset = 0, cursor = 0, length = 0;
+    uint32_t frameTimeMs = 0;
+    bool seekable = false;
+    uint32_t duration = 0;
     WaveHeader header{};
     esp_audio_dec_info_t format{};
 
@@ -130,6 +135,7 @@ class AlacFile final : public fs::FileImpl {
         out.len = capacity;
         // The frame decoder fills the stream format on its first packet.
         esp_audio_dec_info_t info = format;
+        frameTimeMs = frame.pts;
         auto ret = esp_alac_dec_decode(decoder, &raw, &out, &info);
         esp_extractor_release_frame(extractor, &frame);
         if (ret != ESP_AUDIO_ERR_OK || !out.decoded_size || out.decoded_size > capacity ||
@@ -163,11 +169,12 @@ class AlacFile final : public fs::FileImpl {
 public:
     ~AlacFile() override { close(); }
 
-    const char *prepare(const char *path, bool &identifiedAlac) {
+    const char *prepare(const char *path, bool &identifiedAlac, uint32_t startSeconds) {
         input = SD.open(path);
         uint8_t signature[8];
         if (!input || input.read(signature, 8) != 8) return "Cannot read audio container";
         bool caf = !memcmp(signature, "caff", 4);
+        seekable = !caf;
         esp_extractor_config_t config{};
         config.type = caf ? ESP_EXTRACTOR_TYPE_CAF : ESP_EXTRACTOR_TYPE_MP4;
         config.extract_mask = ESP_EXTRACT_MASK_AUDIO;
@@ -207,6 +214,31 @@ public:
         unsigned stride = format.channel * sizeof(int32_t);
         if (!input.seek(saved) || !samples || samples > (INT32_MAX - sizeof(header)) / stride)
             return "Unsupported ALAC track length";
+        duration = (samples + format.sample_rate - 1) / format.sample_rate;
+        if (startSeconds) {
+            if (!seekable || startSeconds >= duration ||
+                esp_extractor_seek(extractor, startSeconds * 1000) != ESP_EXTRACTOR_ERR_OK ||
+                esp_alac_dec_reset(decoder) != ESP_AUDIO_ERR_OK || !nextFrame())
+                return "Could not seek in this ALAC track";
+
+            const uint64_t target = uint64_t(startSeconds) * format.sample_rate;
+            const uint64_t frameStart = uint64_t(frameTimeMs) * format.sample_rate / 1000;
+            // Recover the sample position from the timestamp of a fixed-size packet.
+            uint64_t boundary = ((frameStart + frames / 2) / frames) * frames;
+            const uint32_t tolerance = (format.sample_rate + 999) / 1000;
+            if (boundary > frameStart + tolerance || frameStart > boundary + tolerance ||
+                target > boundary + 2ULL * frames || boundary > target + frames)
+                return "Could not locate the requested ALAC packet";
+            while (boundary + pending / stride <= target) {
+                boundary += pending / stride;
+                if (!nextFrame()) return "Could not decode audio at the requested position";
+            }
+            if (boundary >= samples) return "Requested position is past the audio data";
+            const uint64_t start = std::max(boundary, target);
+            offset = (start - boundary) * stride;
+            pending -= offset;
+            samples -= start;
+        }
         uint32_t bytes = samples * stride;
         length = sizeof(header) + bytes;
         header.riffBytes = length - 8;
@@ -220,6 +252,9 @@ public:
                       (unsigned long)bytes);
         return nullptr;
     }
+
+    uint32_t fullDuration() const { return duration; }
+    bool canSeek() const { return seekable; }
 
     size_t read(uint8_t *dst, size_t n) override {
         size_t written = 0;
@@ -281,26 +316,33 @@ private:
 };
 }
 
-bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback, const char *&error) {
+bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
+                   const char *&error, uint32_t startSeconds) {
     static const bool registered = esp_mp4_extractor_register() == ESP_EXTRACTOR_ERR_OK &&
                                    esp_caf_extractor_register() == ESP_EXTRACTOR_ERR_OK;
-    readFailed = false;
     if (!registered) {
         error = allowM4aFallback ? nullptr : "ALAC container reader unavailable";
         return false;
     }
     auto file = std::make_shared<AlacFile>();
     bool identifiedAlac = false;
-    error = file->prepare(path, identifiedAlac);
+    error = file->prepare(path, identifiedAlac, startSeconds);
     if (error) {
         if (allowM4aFallback && !identifiedAlac) error = nullptr;
         return false;
     }
     fs::FS source(std::make_shared<TrackFs>(file));
     player.setOutputSampleRate(Audio::SR_ORIGIN);
-    if (player.connecttoFS(source, pcmPath)) return true;
+    if (player.connecttoFS(source, pcmPath)) {
+        readFailed = false;
+        trackDuration = file->fullDuration();
+        trackCanSeek = file->canSeek();
+        return true;
+    }
     error = "Could not start ALAC output";
     return false;
 }
 
 bool alacSdReadFailed() { return readFailed; }
+uint32_t alacSdDuration() { return trackDuration; }
+bool alacSdCanSeek() { return trackCanSeek; }

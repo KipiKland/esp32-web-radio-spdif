@@ -29,6 +29,10 @@ button:disabled{opacity:.5;cursor:default}
 .badge{padding:.3rem .55rem;border-radius:999px;background:#34495b;color:#d9e3eb;font-size:.82rem}
 .codec-badge{display:inline-flex;align-items:center;gap:.4rem}
 .codec-icon{width:40px;height:18px;object-fit:contain}
+.track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:#b9c5d0;font-size:.85rem;font-variant-numeric:tabular-nums}
+.track-progress[hidden]{display:none}
+#trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:#28d49b}
+#trackDuration{text-align:right}
 .controls{display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem}
 .controls button{flex:1}
 .volume-control{flex:1.5;min-width:0;display:grid;grid-template-columns:1fr auto;align-content:center;column-gap:.5rem}
@@ -83,6 +87,10 @@ button:disabled{opacity:.5;cursor:default}
         </div>
       </div>
     </div>
+    <div id="trackProgress" class="track-progress" hidden>
+      <input id="trackPosition" type="range" min="0" max="1" step="1" value="0" aria-label="SD track position" disabled>
+      <span id="trackElapsed">0:00</span><span id="trackDuration">--:--</span>
+    </div>
     <div class="controls">
       <button id="play" type="button" disabled>Play</button>
       <button id="stop" class="secondary" type="button" disabled>Stop</button>
@@ -104,6 +112,12 @@ const stationList=document.querySelector("#stations");
 const message=document.querySelector("#message");
 const volume=document.querySelector("#volume");
 const volumeLevel=document.querySelector("#volumeLevel");
+const trackProgress=document.querySelector("#trackProgress");
+const trackPosition=document.querySelector("#trackPosition");
+const trackElapsed=document.querySelector("#trackElapsed");
+const trackDuration=document.querySelector("#trackDuration");
+let trackPointerId=null;
+let seekingTrackId=null;
 let draggingVolume=false;
 let controlPending=false;
 let controlVersion=0;
@@ -111,6 +125,31 @@ const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading
 let stations=[];
 let stationListVersion=null;
 let initialSelectionApplied=false;
+function formatTrackTime(seconds){
+  const minutes=Math.floor(seconds/60);
+  const remainder=String(seconds%60).padStart(2,"0");
+  return minutes+":"+remainder;
+}
+function showTrackPosition(seconds){
+  trackElapsed.textContent=formatTrackTime(seconds);
+  trackPosition.setAttribute("aria-valuetext",trackElapsed.textContent);
+}
+function updateTrackProgress(){
+  trackProgress.hidden=!playerState.sdPlayback;
+  if(!playerState.sdPlayback){
+    seekingTrackId=null;
+    return;
+  }
+  const duration=playerState.durationSeconds||0;
+  const elapsed=playerState.elapsedSeconds||0;
+  trackDuration.textContent=duration?formatTrackTime(duration):"--:--";
+  trackPosition.disabled=controlPending||!playerState.seekable;
+  if(seekingTrackId===playerState.sdPlaybackId&&!trackPosition.disabled)return;
+  const max=playerState.seekable?duration-1:duration;
+  trackPosition.max=Math.max(1,max);
+  trackPosition.value=Math.min(max,elapsed);
+  showTrackPosition(elapsed);
+}
 const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
   entries.forEach(entry=>{
     if(!entry.isIntersecting)return;
@@ -200,6 +239,7 @@ function updateSelection(){
   document.querySelector("#trackTitle").textContent=playerState.title||"Waiting for track information";
   document.querySelector("#artist").textContent=playerState.artist||"";
   document.querySelector("#playStatus").textContent=playerState.status||"";
+  updateTrackProgress();
   document.querySelector("#codecText").textContent=playerState.codec||"WAIT";
   const codecIcon=document.querySelector("#codecIcon");
   const iconType=playerState.codecIcon||"";
@@ -263,11 +303,16 @@ async function sendControl(control){
   controlPending=true;
   controlVersion++;
   volume.disabled=true;
+  trackPosition.disabled=true;
   const controls=[...document.querySelectorAll(".controls button"),...stationList.querySelectorAll("button")];
   controls.forEach(button=>button.disabled=true);
   message.textContent="Updating radio…";
   try{
-    Object.assign(playerState,await requestJson("/api/player",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(control)}));
+    const state=await requestJson("/api/player",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(control)});
+    if(control.action==="seek"&&state.sdPlaybackId===control.sdPlaybackId){
+      state.elapsedSeconds=control.seconds;
+    }
+    Object.assign(playerState,state);
     updateSelection();
     message.textContent=playerState.status||"";
   }catch(error){message.textContent=error.message;}
@@ -287,6 +332,35 @@ window.addEventListener("pointercancel",()=>{
 });
 volume.oninput=()=>{volumeLevel.value=volume.value+" / "+volume.max;};
 volume.onchange=()=>sendControl({action:"volume",volume:Number(volume.value)});
+trackPosition.onpointerdown=event=>{
+  trackPointerId=event.pointerId;
+  seekingTrackId=playerState.sdPlaybackId;
+};
+window.addEventListener("pointerup",event=>{
+  if(event.pointerId!==trackPointerId)return;
+  trackPointerId=null;
+  window.setTimeout(()=>{
+    if(trackPointerId!==null)return;
+    seekingTrackId=null;
+    if(!controlPending)updateTrackProgress();
+  },0);
+});
+window.addEventListener("pointercancel",event=>{
+  if(event.pointerId!==trackPointerId)return;
+  trackPointerId=null;
+  seekingTrackId=null;
+  updateTrackProgress();
+});
+trackPosition.oninput=()=>showTrackPosition(Number(trackPosition.value));
+trackPosition.onchange=()=>{
+  const sdPlaybackId=seekingTrackId??playerState.sdPlaybackId;
+  seekingTrackId=null;
+  if(playerState.sdPlayback&&sdPlaybackId===playerState.sdPlaybackId){
+    sendControl({action:"seek",seconds:Number(trackPosition.value),sdPlaybackId});
+  }else{
+    updateTrackProgress();
+  }
+};
 refreshPlayer();
 </script>
 </body>

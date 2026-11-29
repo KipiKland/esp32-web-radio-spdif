@@ -20,10 +20,10 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include "radio_web_page.h"
-#include "codec_icons.h"
 
 // Affichage et tactile avant Audio.h
 #include "radio_display.h"
+#include "codec_icons.h"
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
@@ -214,6 +214,8 @@ bool sdCardReady = false;
 bool sdPlaybackActive = false;
 bool sdAlacPlayback = false;
 uint32_t sdPlaybackStartedAt = 0;
+uint32_t sdPlaybackId = 0;
+uint32_t sdPlaybackOffset = 0;
 char sdPlaybackPath[SD_PATH_MAX] = "";
 char sdPlaybackName[128] = "";
 bool sdArtworkAvailable = false;
@@ -250,6 +252,27 @@ enum class CodecBadgeIcon : uint8_t {
     ALAC
 };
 CodecBadgeIcon codecBadgeIcon = CodecBadgeIcon::NONE;
+struct CodecIconAsset {
+    const char* name;
+    const uint8_t* png;
+    size_t pngSize;
+    const lgfx::rgb565_t* lcd;
+    int width;
+    int height;
+};
+constexpr CodecIconAsset codecIcons[] = {
+    {"", nullptr, 0, nullptr, 0, 0},
+    {"aac", CODEC_ICON_AAC, sizeof(CODEC_ICON_AAC), CODEC_ICON_AAC_LCD,
+     CODEC_ICON_AAC_WIDTH, CODEC_ICON_AAC_HEIGHT},
+    {"ogg", CODEC_ICON_OGG, sizeof(CODEC_ICON_OGG), CODEC_ICON_OGG_LCD,
+     CODEC_ICON_OGG_WIDTH, CODEC_ICON_OGG_HEIGHT},
+    {"mp3", CODEC_ICON_MP3, sizeof(CODEC_ICON_MP3), CODEC_ICON_MP3_LCD,
+     CODEC_ICON_MP3_WIDTH, CODEC_ICON_MP3_HEIGHT},
+    {"flac", CODEC_ICON_FLAC, sizeof(CODEC_ICON_FLAC), CODEC_ICON_FLAC_LCD,
+     CODEC_ICON_FLAC_WIDTH, CODEC_ICON_FLAC_HEIGHT},
+    {"alac", CODEC_ICON_ALAC, sizeof(CODEC_ICON_ALAC), CODEC_ICON_ALAC_LCD,
+     CODEC_ICON_ALAC_WIDTH, CODEC_ICON_ALAC_HEIGHT},
+};
 uint32_t audioBufferSmoothedBitrate = 0;
 int audioBufferBarFillWidth = -1;
 uint16_t audioBufferBarFillColor = TFT_BLACK;
@@ -869,37 +892,9 @@ void drawAudioInfo() {
 
     if (codecBadgeIcon != CodecBadgeIcon::NONE) {
         display.fillRect(10, 103, 162, 36, TFT_BLACK);
-        const uint8_t* iconData = nullptr;
-        size_t iconSize = 0;
-        switch (codecBadgeIcon) {
-        case CodecBadgeIcon::AAC:
-            iconData = CODEC_ICON_AAC;
-            iconSize = sizeof(CODEC_ICON_AAC);
-            break;
-        case CodecBadgeIcon::OGG:
-            iconData = CODEC_ICON_OGG;
-            iconSize = sizeof(CODEC_ICON_OGG);
-            break;
-        case CodecBadgeIcon::MP3:
-            iconData = CODEC_ICON_MP3;
-            iconSize = sizeof(CODEC_ICON_MP3);
-            break;
-        case CodecBadgeIcon::FLAC:
-            iconData = CODEC_ICON_FLAC;
-            iconSize = sizeof(CODEC_ICON_FLAC);
-            break;
-        case CodecBadgeIcon::ALAC:
-            iconData = CODEC_ICON_ALAC;
-            iconSize = sizeof(CODEC_ICON_ALAC);
-            break;
-        case CodecBadgeIcon::NONE:
-            break;
-        }
-
-        if (iconData &&
-            !display.drawPng(iconData, iconSize, 10, 104)) {
-            DIAGNOSTICS_LOG(Serial.println("[Display] Could not draw codec icon"));
-        }
+        const auto& icon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
+        display.pushImage(10, 104 + (34 - icon.height) / 2,
+                          icon.width, icon.height, icon.lcd);
         display.setTextColor(TFT_WHITE, TFT_BLACK);
         display.drawString(codecBadgeText, 100, 113);
     } else {
@@ -2484,6 +2479,16 @@ void handleGetSdArtwork() {
     file.close();
 }
 
+uint32_t sdTrackDuration() {
+    return sdAlacPlayback ? alacSdDuration() : radioAudio.getAudioFileDuration();
+}
+
+bool sdTrackCanSeek() {
+    return sdPlaybackActive && radioAudio.isRunning() && sdTrackDuration() > 1 &&
+           (sdAlacPlayback ? alacSdCanSeek() :
+            radioAudio.getBitRate() > 0 && radioAudio.getAudioFilePosition() > 0);
+}
+
 void sendPlayerState() {
     JsonDocument document;
     document["stationListVersion"] = stationListVersion;
@@ -2496,19 +2501,15 @@ void sendPlayerState() {
     document["title"] = trackTitle;
     document["status"] = radioStatus;
     document["codec"] = codecBadgeText;
-    switch (codecBadgeIcon) {
-    case CodecBadgeIcon::AAC: document["codecIcon"] = "aac"; break;
-    case CodecBadgeIcon::OGG: document["codecIcon"] = "ogg"; break;
-    case CodecBadgeIcon::MP3: document["codecIcon"] = "mp3"; break;
-    case CodecBadgeIcon::FLAC: document["codecIcon"] = "flac"; break;
-    case CodecBadgeIcon::ALAC: document["codecIcon"] = "alac"; break;
-    case CodecBadgeIcon::NONE: document["codecIcon"] = ""; break;
-    }
+    document["codecIcon"] = codecIcons[static_cast<size_t>(codecBadgeIcon)].name;
     document["playing"] = radioIsPlaying();
     document["sdPlayback"] = sdPlaybackActive;
-    if (sdPlaybackActive && sdAlacPlayback) {
+    if (sdPlaybackActive) {
+        document["sdPlaybackId"] = sdPlaybackId;
+        document["durationSeconds"] = sdTrackDuration();
+        document["elapsedSeconds"] = sdPlaybackOffset + radioAudio.getAudioCurrentTime();
+        document["seekable"] = sdTrackCanSeek();
         document["sampleRate"] = radioAudio.getSampleRate();
-        document["elapsedSeconds"] = radioAudio.getAudioCurrentTime();
     }
     document["sdArtworkAvailable"] =
         sdPlaybackActive && sdArtworkAvailable;
@@ -2525,30 +2526,15 @@ void sendPlayerState() {
 
 void handleGetCodecIcon() {
     const String codec = radioWebServer.arg("codec");
-    const uint8_t* icon = nullptr;
-    size_t iconSize = 0;
-    if (codec == "aac") {
-        icon = CODEC_ICON_AAC;
-        iconSize = sizeof(CODEC_ICON_AAC);
-    } else if (codec == "ogg") {
-        icon = CODEC_ICON_OGG;
-        iconSize = sizeof(CODEC_ICON_OGG);
-    } else if (codec == "mp3") {
-        icon = CODEC_ICON_MP3;
-        iconSize = sizeof(CODEC_ICON_MP3);
-    } else if (codec == "flac") {
-        icon = CODEC_ICON_FLAC;
-        iconSize = sizeof(CODEC_ICON_FLAC);
-    } else if (codec == "alac") {
-        icon = CODEC_ICON_ALAC;
-        iconSize = sizeof(CODEC_ICON_ALAC);
-    } else {
-        sendJsonError(404, "Codec icon not found");
-        return;
+    for (const auto& icon : codecIcons) {
+        if (icon.png && codec == icon.name) {
+            radioWebServer.sendHeader("Cache-Control", "public, max-age=86400");
+            radioWebServer.send_P(200, "image/png",
+                                  reinterpret_cast<const char*>(icon.png), icon.pngSize);
+            return;
+        }
     }
-    radioWebServer.sendHeader("Cache-Control", "public, max-age=86400");
-    radioWebServer.send_P(200, "image/png",
-                          reinterpret_cast<const char*>(icon), iconSize);
+    sendJsonError(404, "Codec icon not found");
 }
 
 void handlePlayerControl() {
@@ -2592,6 +2578,41 @@ void handlePlayerControl() {
         if (audioInitialized) radioAudio.stopSong();
         resetCodecBadge();
         setRadioStatus("Playback stopped");
+    } else if (strcmp(action, "seek") == 0) {
+        if (!document["seconds"].is<uint32_t>() ||
+            !document["sdPlaybackId"].is<uint32_t>()) {
+            sendJsonError(400, "Expected a track ID and a position in seconds");
+            return;
+        }
+        if (!sdTrackCanSeek() || document["sdPlaybackId"].as<uint32_t>() != sdPlaybackId) {
+            sendJsonError(409, "The current SD track is not ready for seeking");
+            return;
+        }
+        const uint32_t duration = sdTrackDuration();
+        const uint32_t seconds = document["seconds"].as<uint32_t>();
+        if (seconds >= duration) {
+            sendJsonError(400, "Position is outside the track");
+            return;
+        }
+        if (sdAlacPlayback) {
+            const char* error = nullptr;
+            if (!connectAlacSd(radioAudio, sdPlaybackPath, false, error, seconds)) {
+                sendJsonError(409, error ? error : "Could not seek in the ALAC track");
+                return;
+            }
+            sdPlaybackOffset = seconds;
+            sdPlaybackStartedAt = millis();
+        } else {
+            // The library multiplies its bitrate and seconds as 32-bit values.
+            const uint32_t bitrate = radioAudio.getBitRate();
+            const bool accepted = seconds <= UINT16_MAX && uint64_t(bitrate) * seconds <= UINT32_MAX
+                ? radioAudio.setAudioPlayTime(seconds)
+                : radioAudio.setAudioFilePosition(uint64_t(radioAudio.getFileSize()) * seconds / duration);
+            if (!accepted) {
+                sendJsonError(409, "Could not seek in this SD track");
+                return;
+            }
+        }
     } else if (strcmp(action, "mute") == 0) {
         if (!document["muted"].is<bool>()) {
             sendJsonError(400, "Expected a muted boolean");
@@ -4625,6 +4646,8 @@ void updateWiFi() {
 // ==========================================
 bool initAudio() {
     Audio::audio_info_callback = onAudioInfo;
+    // No tone controls are configured. Skip the flat EQ on the PCM output path.
+    radioAudio.settings.IIR_FILTER = false;
     audioInitialized = radioAudio.setPinout(
         PIN_BCLK,
         PIN_LRCK,
@@ -4650,14 +4673,16 @@ void initSdCard() {
     pinMode(PIN_SD_CS, OUTPUT);
     digitalWrite(PIN_SD_CS, HIGH);
     SPI.begin(PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-    if (!SD.begin(PIN_SD_CS, SPI, 4000000)) {
-        Serial.println("[SD] Mount failed; check the card and SPI wiring");
+    // High-resolution tracks can exhaust the throughput of a 4 MHz SPI bus.
+    for (const uint32_t frequency : {20000000u, 10000000u, 4000000u}) {
+        if (!SD.begin(PIN_SD_CS, SPI, frequency)) continue;
+        sdCardReady = true;
+        Serial.printf("[SD] Mounted at %lu MHz; card capacity is %llu MiB\n",
+                      static_cast<unsigned long>(frequency / 1000000),
+                      static_cast<unsigned long long>(SD.cardSize() / (1024 * 1024)));
         return;
     }
-
-    sdCardReady = true;
-    Serial.printf("[SD] Mounted; card capacity is %llu MiB\n",
-                  static_cast<unsigned long long>(SD.cardSize() / (1024 * 1024)));
+    Serial.println("[SD] Mount failed; check the card and SPI wiring");
 }
 
 bool playSdFile(const char* path) {
@@ -4702,6 +4727,8 @@ bool playSdFile(const char* path) {
     strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
             sizeof(sdPlaybackName));
     prepareSdArtwork(path);
+    ++sdPlaybackId;
+    sdPlaybackOffset = 0;
     sdPlaybackActive = true;
     radioPlaybackScreenPending = false;
     setRadioStatus("Playing from SD card");
