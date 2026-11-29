@@ -1,6 +1,6 @@
 # ESP32 Web Radio with SPDIF Optical Out
 
-Firmware for a LILYGO T-Display-S3 Touch internet radio with audio output through a WM8805 SPDIF interface.
+Firmware for a LILYGO T-Display-S3 Touch internet radio with audio output through a WM8805 SPDIF/TOSLINK interface.
 
 ## Features
 
