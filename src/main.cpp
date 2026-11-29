@@ -2,6 +2,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
 #include <time.h>
 #include <esp_sntp.h>
 #include <atomic>
@@ -119,16 +121,21 @@ char configuredTimeZone[64] = "";
 
 // The decoder handles AAC/MP3 streams; this library does not support ALAC.
 // Replace these URLs with preferred public radio streams.
+constexpr uint8_t DEFAULT_STATION_VOLUME = 15;
+constexpr uint8_t MAX_STATION_VOLUME = 21;
+
 struct RadioStation {
     uint32_t id;
     char name[48];
     char url[256];
+    uint8_t volume = DEFAULT_STATION_VOLUME;
     const char* iconExtension = nullptr;
     uint32_t iconVersion = 0;
 };
 
 constexpr size_t MAX_RADIO_STATIONS = 64;
 constexpr size_t MAX_RADIO_ICON_BYTES = 256 * 1024;
+constexpr uint32_t STATION_VOLUME_SAVE_DELAY_MS = 750;
 constexpr struct {
     uint32_t id;
     const char* name;
@@ -191,10 +198,27 @@ constexpr int PIN_LRCK  = 2;
 constexpr int PIN_BCLK  = 10;
 constexpr int PIN_SDATA = 11;
 
+// SPI micro-SD module
+constexpr int PIN_SD_CS = 43;
+constexpr int PIN_SD_CLK = 44;
+constexpr int PIN_SD_MOSI = 12;
+constexpr int PIN_SD_MISO = 13;
+constexpr size_t SD_PATH_MAX = 256;
+
 // ==========================================
 // RADIO / AUDIO STATE
 // ==========================================
 bool audioInitialized = false;
+bool sdCardReady = false;
+bool sdPlaybackActive = false;
+uint32_t sdPlaybackStartedAt = 0;
+char sdPlaybackPath[SD_PATH_MAX] = "";
+char sdPlaybackName[128] = "";
+bool sdArtworkAvailable = false;
+uint32_t sdArtworkVersion = 0;
+char sdArtworkPath[32] = "";
+bool stationVolumesDirty = false;
+uint32_t lastStationVolumeChange = 0;
 constexpr size_t NO_STATION = SIZE_MAX;
 size_t requestedStationIndex = NO_STATION;
 int selectedStationIndex = -1;
@@ -581,8 +605,12 @@ void drawMainScreen();
 void drawWiFiSetupScreen();
 bool radioIsPlaying();
 void selectRadio(size_t stationIndex);
+bool playSdFile(const char* path);
+bool prepareSdArtwork(const char* path);
+void initSdCard();
 void getStationInitials(const char* name, char initials[3]);
 void drawStationArtwork(uint32_t stationId, int x, int y, int size);
+void drawSdArtwork(LovyanGFX& target, int x, int y, int size);
 void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
                         int x, int y, int size);
 void resetCodecBadge();
@@ -925,14 +953,15 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
 }
 
 bool radioIsPlaying() {
+    if (!audioInitialized || !radioAudio.isRunning()) return false;
+    if (sdPlaybackActive) return true;
     return wifiConnected &&
-           audioInitialized &&
            selectedStationIndex >= 0 &&
-           static_cast<size_t>(selectedStationIndex) < radioStationCount &&
-           radioAudio.isRunning();
+           static_cast<size_t>(selectedStationIndex) < radioStationCount;
 }
 
 const char* mainStationName() {
+    if (sdPlaybackActive) return sdPlaybackName;
     if (streamStationName[0]) return streamStationName;
     if (requestedStationIndex < radioStationCount) {
         return radioStations[requestedStationIndex].name;
@@ -990,9 +1019,16 @@ void drawVolumeLevel() {
     display.fillCircle(knobX, VOLUME_TRACK_Y, 7, TFT_WHITE);
 }
 
+void saveStationVolumesIfDue(uint32_t now);
+
 void setPlayerVolume(uint8_t level) {
     if (level == radioAudio.getVolume()) return;
     radioAudio.setVolume(level);
+    if (!sdPlaybackActive && requestedStationIndex < radioStationCount) {
+        radioStations[requestedStationIndex].volume = level;
+        stationVolumesDirty = true;
+        lastStationVolumeChange = millis();
+    }
     drawVolumeLevel();
 }
 
@@ -1031,6 +1067,15 @@ void drawMainScreen() {
         display.setTextColor(TFT_WHITE, 0x1929);
         display.drawString("Volume", VOLUME_TRACK_LEFT, MAIN_ICON_Y + 12);
         drawVolumeLevel();
+    } else if (sdPlaybackActive) {
+        char initials[3];
+        getStationInitials(sdPlaybackName, initials);
+        display.setTextColor(TFT_CYAN, 0x1929);
+        display.drawString(
+            initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
+            MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
+        drawSdArtwork(
+            display, MAIN_ICON_X + 5, MAIN_ICON_Y + 5, MAIN_ICON_SIZE - 10);
     } else if (radioStationCount && requestedStationIndex < radioStationCount) {
         char initials[3];
         getStationInitials(
@@ -1158,6 +1203,7 @@ void copyStation(RadioStation& station, uint32_t id, const char* name,
     station.id = id;
     strlcpy(station.name, name, sizeof(station.name));
     strlcpy(station.url, url, sizeof(station.url));
+    station.volume = DEFAULT_STATION_VOLUME;
 }
 
 void loadDefaultRadioStations() {
@@ -1184,6 +1230,7 @@ bool persistRadioStations(const RadioStation* stations, size_t count) {
         station["id"] = stations[i].id;
         station["name"] = stations[i].name;
         station["url"] = stations[i].url;
+        station["volume"] = stations[i].volume;
     }
 
     if (document.overflowed()) return false;
@@ -1203,7 +1250,9 @@ bool persistRadioStations(const RadioStation* stations, size_t count) {
         const JsonObjectConst station = saved[i].as<JsonObjectConst>();
         verified = (station["id"] | 0U) == stations[i].id &&
                    strcmp(station["name"] | "", stations[i].name) == 0 &&
-                   strcmp(station["url"] | "", stations[i].url) == 0;
+                   strcmp(station["url"] | "", stations[i].url) == 0 &&
+                   (station["volume"] | DEFAULT_STATION_VOLUME) ==
+                       stations[i].volume;
     }
     // LittleFS atomically replaces the destination on the same filesystem.
     if (!verified || !LittleFS.rename("/stations.tmp", "/stations.json")) {
@@ -1212,6 +1261,19 @@ bool persistRadioStations(const RadioStation* stations, size_t count) {
     }
     if (LittleFS.exists("/stations.bak")) LittleFS.remove("/stations.bak");
     return true;
+}
+
+void saveStationVolumesIfDue(uint32_t now) {
+    if (!stationVolumesDirty ||
+        now - lastStationVolumeChange < STATION_VOLUME_SAVE_DELAY_MS) {
+        return;
+    }
+    if (persistRadioStations(radioStations.get(), radioStationCount)) {
+        stationVolumesDirty = false;
+    } else {
+        Serial.println("[Radio] Failed to save station volume settings");
+        lastStationVolumeChange = now;
+    }
 }
 
 bool readImageSignature(const char* path, bool& isJpeg, bool& isPng) {
@@ -1228,6 +1290,250 @@ bool readImageSignature(const char* path, bool& isJpeg, bool& isPng) {
         signature[5] == 0x0A && signature[6] == 0x1A &&
         signature[7] == 0x0A;
     return isJpeg || isPng;
+}
+
+bool readSdBytes(File& file, uint32_t offset, uint8_t* data, size_t length) {
+    return file.seek(offset) && file.read(data, length) == length;
+}
+
+uint32_t readBigEndian32(const uint8_t* data) {
+    return (static_cast<uint32_t>(data[0]) << 24) |
+           (static_cast<uint32_t>(data[1]) << 16) |
+           (static_cast<uint32_t>(data[2]) << 8) |
+           static_cast<uint32_t>(data[3]);
+}
+
+bool readSynchsafe32(const uint8_t* data, uint32_t& value) {
+    if ((data[0] | data[1] | data[2] | data[3]) & 0x80) return false;
+    value = (static_cast<uint32_t>(data[0]) << 21) |
+            (static_cast<uint32_t>(data[1]) << 14) |
+            (static_cast<uint32_t>(data[2]) << 7) |
+            static_cast<uint32_t>(data[3]);
+    return true;
+}
+
+bool findId3PictureData(File& file, uint32_t bodyOffset, uint32_t bodySize,
+                        bool id3v22, uint32_t& imageOffset,
+                        uint32_t& imageSize) {
+    const uint64_t frameEnd = static_cast<uint64_t>(bodyOffset) + bodySize;
+    if (frameEnd > file.size() || !file.seek(bodyOffset)) return false;
+
+    uint8_t encoding = 0;
+    if (file.read(&encoding, 1) != 1 || encoding > 3) return false;
+    if (id3v22) {
+        uint8_t imageFormat[3];
+        if (file.read(imageFormat, sizeof(imageFormat)) != sizeof(imageFormat)) {
+            return false;
+        }
+    } else {
+        bool mimeTerminated = false;
+        for (size_t i = 0; i < 128 && file.position() < frameEnd; ++i) {
+            uint8_t character = 0;
+            if (file.read(&character, 1) != 1) return false;
+            if (character == 0) {
+                mimeTerminated = true;
+                break;
+            }
+        }
+        if (!mimeTerminated) return false;
+    }
+
+    uint8_t pictureType = 0;
+    if (file.read(&pictureType, 1) != 1) return false;
+    (void)pictureType;
+
+    bool descriptionTerminated = false;
+    if (encoding == 1 || encoding == 2) {
+        while (file.position() + 1 < frameEnd) {
+            uint8_t terminator[2];
+            if (file.read(terminator, sizeof(terminator)) != sizeof(terminator)) {
+                return false;
+            }
+            if (terminator[0] == 0 && terminator[1] == 0) {
+                descriptionTerminated = true;
+                break;
+            }
+        }
+    } else {
+        while (file.position() < frameEnd) {
+            uint8_t terminator = 0;
+            if (file.read(&terminator, 1) != 1) return false;
+            if (terminator == 0) {
+                descriptionTerminated = true;
+                break;
+            }
+        }
+    }
+    if (!descriptionTerminated || file.position() >= frameEnd) return false;
+
+    const uint32_t start = static_cast<uint32_t>(file.position());
+    const uint32_t length = static_cast<uint32_t>(frameEnd - start);
+    if (length < 8 || length > MAX_RADIO_ICON_BYTES) return false;
+    uint8_t signature[8];
+    if (!readSdBytes(file, start, signature, sizeof(signature))) return false;
+    const bool isJpeg = signature[0] == 0xff && signature[1] == 0xd8 &&
+                        signature[2] == 0xff;
+    const bool isPng = signature[0] == 0x89 && signature[1] == 'P' &&
+                       signature[2] == 'N' && signature[3] == 'G' &&
+                       signature[4] == 0x0d && signature[5] == 0x0a &&
+                       signature[6] == 0x1a && signature[7] == 0x0a;
+    if (!isJpeg && !isPng) return false;
+
+    imageOffset = start;
+    imageSize = length;
+    return true;
+}
+
+bool findMp3Artwork(File& file, uint32_t& imageOffset, uint32_t& imageSize) {
+    uint8_t header[10];
+    if (!readSdBytes(file, 0, header, sizeof(header)) ||
+        memcmp(header, "ID3", 3) != 0 ||
+        header[3] < 2 || header[3] > 4 ||
+        (header[5] & 0x80) != 0) {
+        return false;
+    }
+
+    uint32_t tagSize = 0;
+    if (!readSynchsafe32(header + 6, tagSize)) return false;
+    const uint64_t tagEnd = 10ULL + tagSize;
+    if (tagEnd > file.size()) return false;
+    const bool id3v22 = header[3] == 2;
+    uint32_t position = 10;
+
+    if ((header[5] & 0x40) != 0) {
+        uint8_t extendedSize[4];
+        if (id3v22 ||
+            !readSdBytes(file, position, extendedSize, sizeof(extendedSize))) {
+            return false;
+        }
+        uint32_t size = 0;
+        if (header[3] == 3) {
+            size = readBigEndian32(extendedSize) + sizeof(extendedSize);
+        } else if (!readSynchsafe32(extendedSize, size)) {
+            return false;
+        }
+        if (size < sizeof(extendedSize) || size > tagEnd - position) return false;
+        position += size;
+    }
+
+    while (position < tagEnd) {
+        uint8_t frameHeader[10] = {};
+        const uint32_t frameHeaderSize = id3v22 ? 6 : sizeof(frameHeader);
+        if (tagEnd - position < frameHeaderSize ||
+            !readSdBytes(file, position, frameHeader, frameHeaderSize)) {
+            return false;
+        }
+
+        const bool emptyFrame = id3v22
+            ? frameHeader[0] == 0 && frameHeader[1] == 0 && frameHeader[2] == 0
+            : frameHeader[0] == 0 && frameHeader[1] == 0 &&
+              frameHeader[2] == 0 && frameHeader[3] == 0;
+        if (emptyFrame) return false;
+
+        uint32_t frameSize = 0;
+        bool pictureFrame = false;
+        if (id3v22) {
+            frameSize = (static_cast<uint32_t>(frameHeader[3]) << 16) |
+                        (static_cast<uint32_t>(frameHeader[4]) << 8) |
+                        static_cast<uint32_t>(frameHeader[5]);
+            pictureFrame = memcmp(frameHeader, "PIC", 3) == 0;
+        } else {
+            if (header[3] == 4) {
+                if (!readSynchsafe32(frameHeader + 4, frameSize)) return false;
+            } else {
+                frameSize = readBigEndian32(frameHeader + 4);
+            }
+            pictureFrame = memcmp(frameHeader, "APIC", 4) == 0;
+            if (pictureFrame && frameHeader[9] != 0) pictureFrame = false;
+        }
+        const uint64_t bodyOffset = static_cast<uint64_t>(position) +
+                                    frameHeaderSize;
+        if (frameSize == 0 || bodyOffset + frameSize > tagEnd) return false;
+        if (pictureFrame &&
+            findId3PictureData(file, static_cast<uint32_t>(bodyOffset), frameSize,
+                               id3v22, imageOffset, imageSize)) {
+            return true;
+        }
+        position = static_cast<uint32_t>(bodyOffset + frameSize);
+    }
+    return false;
+}
+
+bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize) {
+    constexpr char temporaryPath[] = "/sd_artwork.tmp";
+    if (!radioIconCacheReady || imageSize == 0 ||
+        imageSize > MAX_RADIO_ICON_BYTES || !source.seek(imageOffset)) {
+        return false;
+    }
+
+    LittleFS.remove(temporaryPath);
+    File output = LittleFS.open(temporaryPath, "w");
+    if (!output) return false;
+    uint8_t buffer[512];
+    uint32_t remaining = imageSize;
+    bool copied = true;
+    while (remaining) {
+        const size_t chunk = remaining < sizeof(buffer)
+            ? remaining : sizeof(buffer);
+        if (source.read(buffer, chunk) != chunk ||
+            output.write(buffer, chunk) != chunk) {
+            copied = false;
+            break;
+        }
+        remaining -= chunk;
+    }
+    output.flush();
+    output.close();
+    if (!copied) {
+        LittleFS.remove(temporaryPath);
+        return false;
+    }
+
+    bool isJpeg = false;
+    bool isPng = false;
+    if (!readImageSignature(temporaryPath, isJpeg, isPng)) {
+        LittleFS.remove(temporaryPath);
+        return false;
+    }
+    const char* destination = isJpeg ? "/sd_artwork.jpg" : "/sd_artwork.png";
+    LittleFS.remove("/sd_artwork.jpg");
+    LittleFS.remove("/sd_artwork.png");
+    if (!LittleFS.rename(temporaryPath, destination)) {
+        LittleFS.remove(temporaryPath);
+        return false;
+    }
+
+    strlcpy(sdArtworkPath, destination, sizeof(sdArtworkPath));
+    sdArtworkAvailable = true;
+    ++sdArtworkVersion;
+    if (sdArtworkVersion == 0) ++sdArtworkVersion;
+    return true;
+}
+
+bool prepareSdArtwork(const char* path) {
+    sdArtworkAvailable = false;
+    sdArtworkPath[0] = '\0';
+    if (radioIconCacheReady) {
+        LittleFS.remove("/sd_artwork.jpg");
+        LittleFS.remove("/sd_artwork.png");
+        LittleFS.remove("/sd_artwork.tmp");
+    }
+    if (!radioIconCacheReady) return false;
+
+    File audioFile = SD.open(path, FILE_READ);
+    if (!audioFile) return false;
+    uint32_t imageOffset = 0;
+    uint32_t imageSize = 0;
+    const bool found = findMp3Artwork(audioFile, imageOffset, imageSize);
+    const bool saved = found && saveSdArtwork(audioFile, imageOffset, imageSize);
+    audioFile.close();
+    if (saved) {
+        Serial.printf("[SD] Loaded MP3 cover art (%lu bytes)\n",
+                      static_cast<unsigned long>(imageSize));
+    } else if (found) {
+        Serial.println("[SD] Could not cache embedded MP3 cover art");
+    }
+    return saved;
 }
 
 void drawMenuScreen();
@@ -1259,6 +1565,9 @@ bool loadStationFile(const char* path) {
             return false;
         }
         copyStation(loaded[count], id, name, url);
+        const uint8_t volume = item["volume"] | DEFAULT_STATION_VOLUME;
+        if (volume > MAX_STATION_VOLUME) return false;
+        loaded[count].volume = volume;
         greatestId = max(greatestId, id);
         ++count;
     }
@@ -1732,11 +2041,203 @@ void sendRadioStationList() {
     radioWebServer.sendContent("", 0);
 }
 
+bool normalizeSdPath(const String& requested, char* normalized,
+                     size_t normalizedSize) {
+    if (normalizedSize < 2 || requested.length() >= normalizedSize ||
+        requested.indexOf('\\') >= 0 || requested.indexOf(':') >= 0) {
+        return false;
+    }
+
+    size_t written = 0;
+    normalized[written++] = '/';
+    int position = 0;
+    while (position < requested.length()) {
+        while (position < requested.length() && requested[position] == '/') {
+            ++position;
+        }
+        const int segmentStart = position;
+        while (position < requested.length() && requested[position] != '/') {
+            const char character = requested[position++];
+            if (static_cast<uint8_t>(character) < 0x20 || character == 0x7f) {
+                return false;
+            }
+        }
+        if (position == segmentStart) continue;
+
+        const String segment = requested.substring(segmentStart, position);
+        if (segment == "." || segment == "..") {
+            if (segment == "..") return false;
+            continue;
+        }
+        if (written > 1) {
+            if (written + 1 >= normalizedSize) return false;
+            normalized[written++] = '/';
+        }
+        if (segment.length() >= normalizedSize - written) return false;
+        memcpy(normalized + written, segment.c_str(), segment.length());
+        written += segment.length();
+    }
+    normalized[written] = '\0';
+    return true;
+}
+
+void sendPlayerState();
+
+bool isSupportedSdAudioFile(const String& path) {
+    String lowerPath = path;
+    lowerPath.toLowerCase();
+    return lowerPath.endsWith(".aac") || lowerPath.endsWith(".mp3") ||
+           lowerPath.endsWith(".ogg") || lowerPath.endsWith(".wav") ||
+           lowerPath.endsWith(".flac") || lowerPath.endsWith(".opus") ||
+           lowerPath.endsWith(".m4a");
+}
+
+void handleGetSdListing() {
+    if (wifiAPActive || !wifiCredentialsConfigured) {
+        sendJsonError(409, "SD browsing is unavailable during Wi-Fi setup");
+        return;
+    }
+
+    char path[SD_PATH_MAX];
+    if (!normalizeSdPath(radioWebServer.arg("path"), path, sizeof(path))) {
+        sendJsonError(400, "Invalid SD card path");
+        return;
+    }
+
+    JsonDocument document;
+    document["mounted"] = sdCardReady;
+    document["path"] = path;
+    document["cardBytes"] = sdCardReady ? SD.cardSize() : 0;
+    const uint64_t totalBytes = sdCardReady ? SD.totalBytes() : 0;
+    const uint64_t usedBytes = sdCardReady ? SD.usedBytes() : 0;
+    document["filesystemBytes"] = totalBytes;
+    document["usedBytes"] = usedBytes;
+    document["freeBytes"] = totalBytes > usedBytes ? totalBytes - usedBytes : 0;
+    document["playingPath"] = sdPlaybackActive ? sdPlaybackPath : "";
+    document["truncated"] = false;
+    JsonArray entries = document["entries"].to<JsonArray>();
+
+    if (sdCardReady) {
+        File directory = SD.open(path, FILE_READ);
+        if (!directory || !directory.isDirectory()) {
+            directory.close();
+            sendJsonError(404, "SD card directory not found");
+            return;
+        }
+
+        constexpr size_t MAX_SD_DIRECTORY_ENTRIES = 128;
+        size_t count = 0;
+        while (File entry = directory.openNextFile()) {
+            if (count >= MAX_SD_DIRECTORY_ENTRIES) {
+                entry.close();
+                document["truncated"] = true;
+                break;
+            }
+            const bool isDirectory = entry.isDirectory();
+            const size_t fileSize = isDirectory ? 0 : entry.size();
+            String name = entry.name();
+            entry.close();
+            const int slash = name.lastIndexOf('/');
+            if (slash >= 0) name = name.substring(slash + 1);
+            if (name.isEmpty()) continue;
+
+            char childPath[SD_PATH_MAX];
+            const int pathLength = snprintf(
+                childPath, sizeof(childPath), "%s%s%s", path,
+                strcmp(path, "/") == 0 ? "" : "/", name.c_str());
+            if (pathLength < 0 ||
+                static_cast<size_t>(pathLength) >= sizeof(childPath)) {
+                document["truncated"] = true;
+                continue;
+            }
+
+            JsonObject item = entries.add<JsonObject>();
+            item["name"] = name;
+            item["path"] = childPath;
+            item["directory"] = isDirectory;
+            item["size"] = fileSize;
+            item["playable"] = !isDirectory && isSupportedSdAudioFile(name);
+            item["playing"] = sdPlaybackActive &&
+                              strcmp(childPath, sdPlaybackPath) == 0;
+            ++count;
+        }
+        directory.close();
+    }
+
+    if (document.overflowed()) {
+        sendJsonError(503, "Not enough memory to list the SD card directory");
+        return;
+    }
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handlePlaySdFile() {
+    if (wifiAPActive || !wifiCredentialsConfigured) {
+        sendJsonError(409, "SD playback is unavailable during Wi-Fi setup");
+        return;
+    }
+    if (!sdCardReady) {
+        sendJsonError(409, "The SD card is not mounted");
+        return;
+    }
+
+    JsonDocument document;
+    if (deserializeJson(document, radioWebServer.arg("plain")) ||
+        !document["path"].is<const char*>()) {
+        sendJsonError(400, "Expected an SD card file path");
+        return;
+    }
+    char path[SD_PATH_MAX];
+    const char* requestedPath = document["path"];
+    if (!normalizeSdPath(String(requestedPath), path, sizeof(path))) {
+        sendJsonError(400, "Invalid SD card file path");
+        return;
+    }
+    File file = SD.open(path, FILE_READ);
+    if (!file || file.isDirectory()) {
+        file.close();
+        sendJsonError(404, "SD card file not found");
+        return;
+    }
+    const bool playable = file.size() > 0 && isSupportedSdAudioFile(path);
+    file.close();
+    if (!playable) {
+        sendJsonError(415, "This file format is not supported or the file is empty");
+        return;
+    }
+    if (!playSdFile(path)) {
+        sendJsonError(500, "Could not start SD card playback");
+        return;
+    }
+    sendPlayerState();
+}
+
+void handleGetSdArtwork() {
+    if (!sdPlaybackActive || !sdArtworkAvailable || !sdArtworkPath[0]) {
+        sendJsonError(404, "No SD track artwork is available");
+        return;
+    }
+    File file = LittleFS.open(sdArtworkPath, "r");
+    if (!file) {
+        sdArtworkAvailable = false;
+        sdArtworkPath[0] = '\0';
+        sendJsonError(500, "Could not open cached SD artwork");
+        return;
+    }
+    const char* contentType = strstr(sdArtworkPath, ".jpg")
+        ? "image/jpeg" : "image/png";
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    radioWebServer.streamFile(file, contentType);
+    file.close();
+}
+
 void sendPlayerState() {
     JsonDocument document;
     document["stationListVersion"] = stationListVersion;
     document["stationId"] =
-        requestedStationIndex < radioStationCount
+        !sdPlaybackActive && requestedStationIndex < radioStationCount
             ? radioStations[requestedStationIndex].id
             : 0U;
     document["stationName"] = mainStationName();
@@ -1751,6 +2252,10 @@ void sendPlayerState() {
     case CodecBadgeIcon::NONE: document["codecIcon"] = ""; break;
     }
     document["playing"] = radioIsPlaying();
+    document["sdPlayback"] = sdPlaybackActive;
+    document["sdArtworkAvailable"] =
+        sdPlaybackActive && sdArtworkAvailable;
+    document["sdArtworkVersion"] = sdArtworkVersion;
     document["stopped"] = radioPlaybackStopped;
     document["muted"] = radioAudio.getMute();
     document["volume"] = radioAudio.getVolume();
@@ -1818,6 +2323,7 @@ void handlePlayerControl() {
         selectRadio(stationIndex);
     } else if (strcmp(action, "stop") == 0) {
         radioPlaybackStopped = true;
+        sdPlaybackActive = false;
         selectedStationIndex = -1;
         lastRadioAttempt = millis();
         if (audioInitialized) radioAudio.stopSong();
@@ -1913,6 +2419,8 @@ void handleSaveRadioStations() {
 
         copyStation(stagedRadioStations[stagedCount], id, name, url);
         if (existingIndex >= 0) {
+            stagedRadioStations[stagedCount].volume =
+                radioStations[existingIndex].volume;
             stagedRadioStations[stagedCount].iconExtension = radioStations[existingIndex].iconExtension;
             stagedRadioStations[stagedCount].iconVersion = radioStations[existingIndex].iconVersion;
         }
@@ -1939,6 +2447,7 @@ void handleSaveRadioStations() {
         sendJsonError(500, "Could not save station list to flash");
         return;
     }
+    stationVolumesDirty = false;
 
     for (size_t i = 0; i < radioStationCount; ++i) {
         if (!stationExistsIn(stagedRadioStations.get(), stagedCount,
@@ -2751,6 +3260,13 @@ void startRadioWebServer() {
         }
         sendRadioWebPage(radioWebServer, RadioWebPage::Settings);
     });
+    radioWebServer.on("/sd", HTTP_GET, []() {
+        if (wifiAPActive || !wifiCredentialsConfigured) {
+            sendRadioWebPage(radioWebServer, RadioWebPage::WiFiSetup);
+            return;
+        }
+        sendRadioWebPage(radioWebServer, RadioWebPage::SdBrowser);
+    });
     radioWebServer.on("/api/wifi/status", HTTP_GET,
                       handleWiFiProvisioningStatus);
     radioWebServer.on("/api/wifi/scan", HTTP_GET, handleWiFiScan);
@@ -2768,6 +3284,9 @@ void startRadioWebServer() {
     radioWebServer.on("/api/stations", HTTP_POST, handleSaveRadioStations);
     radioWebServer.on("/api/player", HTTP_GET, sendPlayerState);
     radioWebServer.on("/api/player", HTTP_POST, handlePlayerControl);
+    radioWebServer.on("/api/sd/list", HTTP_GET, handleGetSdListing);
+    radioWebServer.on("/api/sd/play", HTTP_POST, handlePlaySdFile);
+    radioWebServer.on("/api/sd/artwork", HTTP_GET, handleGetSdArtwork);
     radioWebServer.on("/api/codec-icon", HTTP_GET, handleGetCodecIcon);
     radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
     radioWebServer.on("/api/icon", HTTP_POST,
@@ -2812,6 +3331,26 @@ void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
 
 void drawStationArtwork(uint32_t stationId, int x, int y, int size) {
     drawStationArtwork(display, stationId, x, y, size);
+}
+
+void drawSdArtwork(LovyanGFX& target, int x, int y, int size) {
+    if (!radioIconCacheReady || !sdArtworkAvailable || !sdArtworkPath[0]) {
+        return;
+    }
+
+    const bool drawn = strstr(sdArtworkPath, ".jpg")
+        ? target.drawJpgFile(
+              LittleFS, sdArtworkPath, x, y, size, size, 0, 0,
+              0.0f, 0.0f, datum_t::middle_center)
+        : target.drawPngFile(
+              LittleFS, sdArtworkPath, x, y, size, size, 0, 0,
+              0.0f, 0.0f, datum_t::middle_center);
+    if (!drawn) {
+        Serial.println("[SD] Embedded artwork could not be decoded");
+        LittleFS.remove(sdArtworkPath);
+        sdArtworkAvailable = false;
+        sdArtworkPath[0] = '\0';
+    }
 }
 
 void invalidateMenuTileCache() {
@@ -3265,6 +3804,7 @@ void selectRadio(size_t stationIndex) {
     if (stationIndex >= radioStationCount) return;
 
     radioPlaybackStopped = false;
+    sdPlaybackActive = false;
     const bool sameStation =
         selectedStationIndex >= 0 &&
         static_cast<size_t>(selectedStationIndex) < radioStationCount &&
@@ -3274,6 +3814,10 @@ void selectRadio(size_t stationIndex) {
     if (sameStation && radioIsPlaying()) {
         drawMainScreen();
         return;
+    }
+    if (audioInitialized) {
+        radioAudio.setVolume(radioStations[stationIndex].volume);
+        drawVolumeLevel();
     }
 
     menuMotionActive = false;
@@ -3838,12 +4382,71 @@ bool initAudio() {
     return audioInitialized;
 }
 
+void initSdCard() {
+    pinMode(PIN_SD_CS, OUTPUT);
+    digitalWrite(PIN_SD_CS, HIGH);
+    SPI.begin(PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
+    if (!SD.begin(PIN_SD_CS, SPI, 4000000)) {
+        Serial.println("[SD] Mount failed; check the card and SPI wiring");
+        return;
+    }
+
+    sdCardReady = true;
+    Serial.printf("[SD] Mounted; card capacity is %llu MiB\n",
+                  static_cast<unsigned long long>(SD.cardSize() / (1024 * 1024)));
+}
+
+bool playSdFile(const char* path) {
+    if (!audioInitialized || !sdCardReady || !path || !path[0]) return false;
+
+    radioPlaybackStopped = false;
+    sdPlaybackActive = false;
+    selectedStationIndex = -1;
+    lastRadioAttempt = millis();
+    resetCodecBadge();
+    streamStationName[0] = '\0';
+    trackArtist[0] = '\0';
+    trackTitle[0] = '\0';
+    portENTER_CRITICAL(&audioInfoMux);
+    pendingStationNameUpdate = false;
+    pendingStreamTitleUpdate = false;
+    portEXIT_CRITICAL(&audioInfoMux);
+    setRadioStatus("Opening SD audio file");
+
+    radioAudio.stopSong();
+    strlcpy(sdPlaybackPath, path, sizeof(sdPlaybackPath));
+    const char* fileName = strrchr(path, '/');
+    strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
+            sizeof(sdPlaybackName));
+    prepareSdArtwork(path);
+    sdPlaybackActive = true;
+    radioPlaybackScreenPending = false;
+    setRadioStatus("Playing from SD card");
+    drawMainScreen();
+
+    if (!radioAudio.connecttoFS(SD, path)) {
+        sdPlaybackActive = false;
+        setRadioStatus("Could not open SD audio file");
+        drawMainScreen();
+        return false;
+    }
+    sdPlaybackStartedAt = millis();
+    return true;
+}
+
 void updateRadio() {
+    saveStationVolumesIfDue(millis());
     if (!audioInitialized) return;
 
     radioAudio.loop();
     updateAudioMetadata();
     const uint32_t now = millis();
+    if (sdPlaybackActive && !radioAudio.isRunning() &&
+        now - sdPlaybackStartedAt >= 2000) {
+        sdPlaybackActive = false;
+        radioPlaybackStopped = true;
+        setRadioStatus("SD playback finished");
+    }
     if (wifiConnected && selectedStationIndex >= 0 && !radioAudio.isRunning()) {
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
@@ -3857,7 +4460,8 @@ void updateRadio() {
     }
 
     if (!radioPlaybackStopped && wifiConnected &&
-        requestedStationIndex < radioStationCount && selectedStationIndex < 0 &&
+        !sdPlaybackActive && requestedStationIndex < radioStationCount &&
+        selectedStationIndex < 0 &&
         (lastRadioAttempt == 0 ||
          now - lastRadioAttempt >= RADIO_RETRY_MS)) {
         lastRadioAttempt = now;
@@ -3963,6 +4567,7 @@ void setup() {
     }
     startRadioWebServer();
     initAudio();
+    initSdCard();
     startFirmwareUpdateWorker();
 }
 

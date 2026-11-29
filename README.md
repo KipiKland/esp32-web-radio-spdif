@@ -22,7 +22,8 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 
 Open the radio's IP address in a browser to use the player. Select **+Manage Radio/Settings** for configuration.
 
-- **Player:** select a station, view stream metadata and artwork, and use Play, Stop, Mute and Volume controls. The web and touchscreen volume controls use the same 0-21 range; the startup level is 15.
+- **Player:** select a station, view stream metadata and artwork, and use Play, Stop, Mute and Volume controls. The web and touchscreen volume controls use the same 0-21 range; each station's volume is remembered separately, with a default level of 15.
+- **SD card browser:** navigate card folders, view card and filesystem capacity/usage, and play supported local audio files. JPEG/PNG cover art in MP3 ID3 APIC/PIC tags is loaded before playback and shown on the radio screen and player page.
 - **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Reorder by dragging a row or using its Up/Down controls.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
@@ -65,6 +66,7 @@ Enable **Serial diagnostics** under **Settings > Diagnostics** to print periodic
 | --- | --- |
 | **LILYGO T-Display-S3 Touch** | ESP32-S3 controller, 1.9-inch 170 x 320 touchscreen, Wi-Fi and USB-C programming/power. The configured board uses 16 MB flash and 8 MB OPI PSRAM. |
 | **WM8805 I2S-to-S/PDIF board** | Converts the ESP32's I2S audio output to optical TOSLINK S/PDIF. Use a board variant with the six-pin I2S input described below. |
+| **SPI micro-SD module and FAT32 card** | Optional local audio playback for supported files on the card. |
 | **5V USB-C power supply or powered USB-C Cable connected to PC for Visual studio code serial Diagnostics** | Powers the T-Display-S3 and the I2S Board. |
 | **Six insulated hookup wires or a matching cable** | Connects the T-Display-S3 P2 pins to the WM8805 board's CN3 input. |
 | **Soldering iron, solder, flux and insulation** | Fits the required wires or headers to the boards. |
@@ -114,6 +116,23 @@ The firmware uses these I2S pins. The table maps the project schematic's T-Displ
 
 The project wiring uses GPIO 10 and GPIO 11 for I2S. Do not attach another peripheral that also uses those pins. If your WM8805 module has a different connector pinout or power requirement, do not assume the table applies; verify its documentation first.
 
+### Optional micro-SD wiring
+
+Connect the SPI micro-SD module with a common ground and 3.3 V power:
+
+| SD module signal | ESP32-S3 GPIO |
+| --- | ---: |
+| CS | GPIO 43 |
+| CLK / SCK | GPIO 44 |
+| MOSI | GPIO 12 |
+| MISO | GPIO 13 |
+| VCC | 3.3 V |
+| GND | Common ground |
+
+Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`.
+
+MP3 artwork is read from ID3 APIC/PIC frames when the embedded image is JPEG or PNG and no larger than 256 KiB. M4A is more restrictive: the bundled decoder expects AAC audio in an `mp4a` track, an `M4A `, `isom` or `mp42` `ftyp` brand, and a common non-fragmented MP4 layout. ALAC, Dolby, Opus and MP3 tracks inside M4A are unsupported. AAC object types above 4 and some decoder-specific descriptor layouts are also rejected; AAC Main and SSR are not enabled in the bundled AAC decoder. Renaming an unsupported M4A does not fix its contents; convert it to AAC-LC `.m4a` or ADTS `.aac`. Actual card and audio behavior must be verified on the connected hardware.
+
 ## First-time setup
 
 1. Power the radio over USB-C. If no Wi-Fi credentials are saved, it starts the open **ESP32-Radio-Setup** access point.
@@ -137,7 +156,7 @@ For an already-running radio, the latest stable public GitHub release is checked
 
 ## Storage and notes
 
-- Station settings and artwork are stored in LittleFS; Wi-Fi credentials and time settings use ESP32 Preferences.
+- Station settings (including each station's volume) and artwork are stored in LittleFS; Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
 - The custom partition table reserves two application slots for OTA and a separate filesystem partition for radio data.
 - The radio needs an internet connection and a synchronized clock for verified HTTPS access to GitHub releases.
 - The repository and releases are public so the device can check/download firmware without storing GitHub credentials.

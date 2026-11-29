@@ -10,6 +10,7 @@
 *{box-sizing:border-box}
 body{width:100%;max-width:900px;min-height:100vh;margin:0 auto;padding:20px 16px calc(28px + env(safe-area-inset-bottom))}
 header{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1.2rem}
+nav{display:flex;align-items:center;gap:1rem}
 h1{margin:0;font-size:clamp(1.45rem,5vw,2rem)}
 h2{margin:0 0 .8rem;font-size:1.2rem}
 a{color:#8ce0be}
@@ -54,13 +55,17 @@ button:disabled{opacity:.5;cursor:default}
  .controls{display:grid;grid-template-columns:1fr 1fr}
  .station{padding:.25rem;font-size:.8rem}
  header a{font-size:.9rem}
+ nav{gap:.65rem}
 }
 </style>
 </head>
 <body>
 <header>
   <h1>ESP32 Web Radio</h1>
-  <a href="/settings">+Manage Radio/Settings</a>
+  <nav>
+    <a href="/sd">Browse SD card</a>
+    <a href="/settings">+Manage Radio/Settings</a>
+  </nav>
 </header>
 <main>
   <section class="panel" aria-labelledby="nowHeading">
@@ -102,7 +107,7 @@ const volumeLevel=document.querySelector("#volumeLevel");
 let draggingVolume=false;
 let controlPending=false;
 let controlVersion=0;
-const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false};
+const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false,sdPlayback:false,sdArtworkAvailable:false,sdArtworkVersion:0};
 let stations=[];
 let stationListVersion=null;
 let initialSelectionApplied=false;
@@ -167,11 +172,27 @@ function updateSelection(){
   });
   const station=stations.find(item=>item.id===playerState.stationId);
   const name=playerState.stationName||station?.name||"No radio selected";
+  document.querySelector(".eyebrow").textContent=playerState.sdPlayback?"SD card":"Radio";
   document.querySelector("#stationName").textContent=name;
   const currentArt=document.querySelector("#currentArt");
-  const artKey=[station?.id,station?.iconVersion,name].join(":");
+  const useSdArtwork=playerState.sdPlayback&&playerState.sdArtworkAvailable;
+  const artKey=useSdArtwork
+    ?"sd:"+playerState.sdArtworkVersion
+    :[station?.id,station?.iconVersion,name].join(":");
   if(currentArt.dataset.key!==artKey){
-    const updatedArt=artwork(station,name,"art");
+    let updatedArt;
+    if(useSdArtwork){
+      updatedArt=document.createElement("div");
+      updatedArt.className="art";
+      updatedArt.textContent=initials(name);
+      const image=document.createElement("img");
+      image.alt="";
+      image.src="/api/sd/artwork?v="+playerState.sdArtworkVersion;
+      image.onerror=()=>image.remove();
+      updatedArt.append(image);
+    }else{
+      updatedArt=artwork(station,name,"art");
+    }
     updatedArt.id="currentArt";
     updatedArt.dataset.key=artKey;
     currentArt.replaceWith(updatedArt);
@@ -223,7 +244,7 @@ async function refreshPlayer(){
     if(version!==controlVersion)return;
     Object.assign(playerState,state);
     updateSelection();
-    if(!playerState.wifiConnected)message.textContent="Waiting for Wi-Fi connection.";
+    if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
     else if(playerState.status==="Playback stopped")message.textContent="Playback is stopped.";
     else message.textContent="";
     if(stationListVersion!==playerState.stationListVersion){

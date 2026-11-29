@@ -5,6 +5,7 @@ class WebServer;
 enum class RadioWebPage {
     Player,
     Settings,
+    SdBrowser,
     WiFiSetup
 };
 
