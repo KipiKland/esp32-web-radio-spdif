@@ -3794,6 +3794,7 @@ void drawMenuPageIndicator() {
 
 void drawMenuCarousel() {
     clampMenuScrollPosition();
+    const int scrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuCarouselFrameReady) {
         display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, TFT_BLACK);
         display.setClipRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT);
@@ -3805,9 +3806,7 @@ void drawMenuCarousel() {
         for (size_t stationIndex = firstTile;
              stationIndex < lastTile;
              ++stationIndex) {
-            const int x = static_cast<int>(
-                MENU_CARD_X + stationIndex * MENU_CARD_STRIDE -
-                menuScrollPositionPx);
+            const int x = MENU_CARD_X + static_cast<int>(stationIndex) * MENU_CARD_STRIDE - scrollPx;
             drawMenuTileContents(
                 display, stationIndex, x, MENU_CARD_Y);
         }
@@ -3836,9 +3835,7 @@ void drawMenuCarousel() {
             renderMenuTile(stationIndex, slot);
         }
 
-        const int x = static_cast<int>(
-            MENU_CARD_X + stationIndex * MENU_CARD_STRIDE -
-            menuScrollPositionPx);
+        const int x = MENU_CARD_X + static_cast<int>(stationIndex) * MENU_CARD_STRIDE - scrollPx;
         if (menuTileCacheReady) {
             menuTileSprites[slot].pushSprite(&menuCarouselFrame, x, 0);
         } else {
@@ -4400,7 +4397,9 @@ void updateTouch() {
                 if (menuScrollPositionPx == oldPosition) {
                     menuScrollVelocity = 0.0f;
                 }
-                drawMenuCarousel();
+                if (static_cast<int>(menuScrollPositionPx) != static_cast<int>(oldPosition)) {
+                    drawMenuCarousel();
+                }
             }
 
             menuTouchLastX = screenX;
@@ -4447,7 +4446,7 @@ void updateMenuMotion(uint32_t now) {
     menuMotionLastAt = now;
     if (elapsed > 50) elapsed = 50;
 
-    const float oldPosition = menuScrollPositionPx;
+    const int oldScrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuSnapActive) {
         const float proposedPosition =
             menuScrollPositionPx + menuScrollVelocity * elapsed;
@@ -4487,7 +4486,7 @@ void updateMenuMotion(uint32_t now) {
         clampMenuScrollPosition();
     }
 
-    if (fabsf(menuScrollPositionPx - oldPosition) >= 0.1f) {
+    if (static_cast<int>(menuScrollPositionPx) != oldScrollPx) {
         drawMenuCarousel();
     }
 }
@@ -4997,15 +4996,6 @@ void loop() {
 
     // WiFi management
     updateWiFi();
-    struct tm firmwareCheckTime;
-    if (firmwareUpdateTaskHandle && WiFi.isConnected() &&
-        readLocalClock(firmwareCheckTime) &&
-        (firmwareInitialCheckPending ||
-         now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS)) {
-        if (queueFirmwareUpdateCheck()) {
-            DIAGNOSTICS_LOG(Serial.println("[OTA] Scheduled release check"));
-        }
-    }
     updateRadio();
     updateAudioBufferBar(millis());
     updateMainTextMarquees(now);
@@ -5025,6 +5015,11 @@ void loop() {
     if (now - lastClockDraw >= 1000) {
         lastClockDraw = now;
         drawClock();
+        if ((firmwareInitialCheckPending ||
+             now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS) &&
+            queueFirmwareUpdateCheck()) {
+            DIAGNOSTICS_LOG(Serial.println("[OTA] Scheduled release check"));
+        }
     }
 
     // System diagnostics

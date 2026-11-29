@@ -152,13 +152,26 @@ class AlacFile final : public fs::FileImpl {
             out.decoded_size % bytesPerSample != 0) return false;
         const size_t samples = out.decoded_size / bytesPerSample;
         if (samples > capacity / sizeof(int32_t)) return false;
-        // Expand in place so a sample remains aligned across WAV buffer reads.
-        for (size_t i = samples; i > 0; --i) {
-            uint8_t *dst = pcm + (i - 1) * sizeof(int32_t);
-            const uint8_t *src = pcm + (i - 1) * bytesPerSample;
-            unsigned padding = sizeof(int32_t) - bytesPerSample;
-            memmove(dst + padding, src, bytesPerSample);
-            memset(dst, 0, padding);
+        // Expand packed PCM backwards, writing the high bytes first so reads
+        // remain valid even when the current source and destination overlap.
+        if (bytesPerSample == 3) {
+            for (size_t i = samples; i-- > 0;) {
+                uint8_t *dst = pcm + i * sizeof(int32_t);
+                const uint8_t *src = pcm + i * 3;
+                dst[3] = src[2];
+                dst[2] = src[1];
+                dst[1] = src[0];
+                dst[0] = 0;
+            }
+        } else if (bytesPerSample == 2) {
+            for (size_t i = samples; i-- > 0;) {
+                uint8_t *dst = pcm + i * sizeof(int32_t);
+                const uint8_t *src = pcm + i * 2;
+                dst[3] = src[1];
+                dst[2] = src[0];
+                dst[1] = 0;
+                dst[0] = 0;
+            }
         }
         format = info;
         pending = samples * sizeof(int32_t);
