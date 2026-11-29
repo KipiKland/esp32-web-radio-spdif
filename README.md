@@ -12,6 +12,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 ### Radio and touchscreen
 
 - Plays compatible internet-radio streams over Wi-Fi using the ESP32-audioI2S library.
+- Radio Streams codecs accepted: MP3,AAC,OGG.
 - Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
 - Browse and select stations on the touchscreen. Playback status and volume are also available there.
 - Digital I2S audio is output at a configured 48 kHz sample rate for conversion to S/PDIF by the WM8805 board.
