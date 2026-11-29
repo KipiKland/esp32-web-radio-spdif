@@ -40,6 +40,23 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 </p>
 <p><em>Player and device settings pages.</em></p>
 
+### Touchscreen controls
+
+<p>
+  <img src="docs/ESP_page2_radio_selection.png" alt="Touchscreen station selection screen with horizontally browsable radio stations" width="420">
+  <img src="docs/ESP_page3_reset_updates.png" alt="Touchscreen page with Wi-Fi reset and firmware update controls" width="420">
+</p>
+<p><em>Swipe through station cards and tap one to play. The controls on the third page can reset saved Wi-Fi details or check for a firmware update and offer installation.</em></p>
+
+### Serial diagnostics
+
+Enable **Serial diagnostics** under **Settings > Diagnostics** to print periodic troubleshooting information to the USB serial monitor at 115200 baud. The output includes NTP synchronization, uptime, RAM/PSRAM and flash/filesystem usage, and Wi-Fi signal strength.
+
+<p align="center">
+  <img src="docs/Serial_Diagnostics.png" alt="Example serial monitor output with radio system and Wi-Fi diagnostics" width="760">
+</p>
+<p align="center"><em>Example serial diagnostics output.</em></p>
+
 ## Hardware
 
 ### Required parts
