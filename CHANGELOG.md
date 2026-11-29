@@ -4,6 +4,18 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-29
+
+- Play SD FLAC and Apple Lossless at their native sample rates over optical S/PDIF.
+- Display supported embedded SD cover art and matching JPEG or PNG cover files on the touchscreen and web player.
+- Show codec badges during SD playback, including the new FLAC and ALAC artwork.
+- Show elapsed time and track duration on the web player, with a seek slider for supported SD tracks.
+- Use a faster SD bus with mount fallbacks and bypass the unused equalizer to reduce the load during high-resolution playback.
+
+## [1.4.0] - 2026-11-29
+
+- Browse and play audio files from the SD card in the web interface.
+
 ## [1.3.0] - 2026-11-29
 
 ### Added
