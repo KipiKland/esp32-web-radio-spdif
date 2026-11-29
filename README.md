@@ -15,7 +15,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 - Radio Streams codecs accepted: MP3,AAC,OGG.
 - Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
 - Browse and select stations on the touchscreen. Playback status and volume are also available there.
-- Digital I2S audio is output at a configured 48 kHz sample rate for conversion to S/PDIF by the WM8805 board.
+- Radio streams and regular SD tracks use 48 kHz I2S output. SD Apple Lossless tracks use their native rate through the same WM8805 output.
 - A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
 
 ### Browser interface
@@ -129,9 +129,9 @@ Connect the SPI micro-SD module with a common ground and 3.3 V power:
 | VCC | 3.3 V |
 | GND | Common ground |
 
-Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`.
+Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
 
-MP3 artwork is read from ID3 APIC/PIC frames when the embedded image is JPEG or PNG and no larger than 256 KiB. M4A is more restrictive: the bundled decoder expects AAC audio in an `mp4a` track, an `M4A `, `isom` or `mp42` `ftyp` brand, and a common non-fragmented MP4 layout. ALAC, Dolby, Opus and MP3 tracks inside M4A are unsupported. AAC object types above 4 and some decoder-specific descriptor layouts are also rejected; AAC Main and SSR are not enabled in the bundled AAC decoder. Renaming an unsupported M4A does not fix its contents; convert it to AAC-LC `.m4a` or ADTS `.aac`. Actual card and audio behavior must be verified on the connected hardware.
+MP3 artwork is read from ID3 APIC/PIC frames when the embedded image is JPEG or PNG and no larger than 256 KiB. For Apple Lossless, select the file in the web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.
 
 ## First-time setup
 

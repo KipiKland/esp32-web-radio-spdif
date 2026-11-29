@@ -26,6 +26,7 @@
 #include "radio_display.h"
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
+#include "alac_sd.h"
 
 // ==========================================
 // WIFI CONFIGURATION
@@ -119,7 +120,6 @@ NtpSyncRecord lastNtpSync = {};
 portMUX_TYPE ntpSyncMux = portMUX_INITIALIZER_UNLOCKED;
 char configuredTimeZone[64] = "";
 
-// The decoder handles AAC/MP3 streams; this library does not support ALAC.
 // Replace these URLs with preferred public radio streams.
 constexpr uint8_t DEFAULT_STATION_VOLUME = 15;
 constexpr uint8_t MAX_STATION_VOLUME = 21;
@@ -211,6 +211,7 @@ constexpr size_t SD_PATH_MAX = 256;
 bool audioInitialized = false;
 bool sdCardReady = false;
 bool sdPlaybackActive = false;
+bool sdAlacPlayback = false;
 uint32_t sdPlaybackStartedAt = 0;
 char sdPlaybackPath[SD_PATH_MAX] = "";
 char sdPlaybackName[128] = "";
@@ -2089,7 +2090,8 @@ bool isSupportedSdAudioFile(const String& path) {
     return lowerPath.endsWith(".aac") || lowerPath.endsWith(".mp3") ||
            lowerPath.endsWith(".ogg") || lowerPath.endsWith(".wav") ||
            lowerPath.endsWith(".flac") || lowerPath.endsWith(".opus") ||
-           lowerPath.endsWith(".m4a");
+           lowerPath.endsWith(".m4a") || lowerPath.endsWith(".alac") ||
+           lowerPath.endsWith(".caf");
 }
 
 void handleGetSdListing() {
@@ -2208,7 +2210,7 @@ void handlePlaySdFile() {
         return;
     }
     if (!playSdFile(path)) {
-        sendJsonError(500, "Could not start SD card playback");
+        sendJsonError(422, radioStatus);
         return;
     }
     sendPlayerState();
@@ -2253,6 +2255,10 @@ void sendPlayerState() {
     }
     document["playing"] = radioIsPlaying();
     document["sdPlayback"] = sdPlaybackActive;
+    if (sdPlaybackActive && sdAlacPlayback) {
+        document["sampleRate"] = radioAudio.getSampleRate();
+        document["elapsedSeconds"] = radioAudio.getAudioCurrentTime();
+    }
     document["sdArtworkAvailable"] =
         sdPlaybackActive && sdArtworkAvailable;
     document["sdArtworkVersion"] = sdArtworkVersion;
@@ -4397,7 +4403,10 @@ void initSdCard() {
 }
 
 bool playSdFile(const char* path) {
-    if (!audioInitialized || !sdCardReady || !path || !path[0]) return false;
+    if (!audioInitialized || !sdCardReady || !path || !path[0]) {
+        setRadioStatus("SD audio is unavailable");
+        return false;
+    }
 
     radioPlaybackStopped = false;
     sdPlaybackActive = false;
@@ -4414,6 +4423,27 @@ bool playSdFile(const char* path) {
     setRadioStatus("Opening SD audio file");
 
     radioAudio.stopSong();
+    String suffix(path);
+    suffix.toLowerCase();
+    const bool m4a = suffix.endsWith(".m4a");
+    const bool mayBeAlac = m4a || suffix.endsWith(".alac") || suffix.endsWith(".caf");
+    const char *error = nullptr;
+    sdAlacPlayback = mayBeAlac && connectAlacSd(radioAudio, path, m4a, error);
+    if (!sdAlacPlayback) {
+        radioAudio.setOutputSampleRate(Audio::SR_48000);
+        if (!error && !radioAudio.connecttoFS(SD, path)) error = "Could not open SD audio file";
+    }
+    if (error) {
+        radioPlaybackStopped = true;
+        setRadioStatus(error);
+        drawMainScreen();
+        return false;
+    }
+    if (sdAlacPlayback) {
+        strlcpy(codecBadgeText, "ALAC", sizeof(codecBadgeText));
+        codecBadgeLocked = true;
+        codecBadgeDirty = true;
+    }
     strlcpy(sdPlaybackPath, path, sizeof(sdPlaybackPath));
     const char* fileName = strrchr(path, '/');
     strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
@@ -4424,12 +4454,6 @@ bool playSdFile(const char* path) {
     setRadioStatus("Playing from SD card");
     drawMainScreen();
 
-    if (!radioAudio.connecttoFS(SD, path)) {
-        sdPlaybackActive = false;
-        setRadioStatus("Could not open SD audio file");
-        drawMainScreen();
-        return false;
-    }
     sdPlaybackStartedAt = millis();
     return true;
 }
@@ -4439,6 +4463,12 @@ void updateRadio() {
     if (!audioInitialized) return;
 
     radioAudio.loop();
+    if (sdPlaybackActive && sdAlacPlayback && alacSdReadFailed()) {
+        radioAudio.stopSong();
+        sdPlaybackActive = false;
+        radioPlaybackStopped = true;
+        setRadioStatus("ALAC packet read or decode failed");
+    }
     updateAudioMetadata();
     const uint32_t now = millis();
     if (sdPlaybackActive && !radioAudio.isRunning() &&
@@ -4467,6 +4497,10 @@ void updateRadio() {
         lastRadioAttempt = now;
         setRadioStatus("Connecting to radio");
 
+        if (sdAlacPlayback) {
+            radioAudio.setOutputSampleRate(Audio::SR_48000);
+            sdAlacPlayback = false;
+        }
         if (radioAudio.connecttohost(radioStations[requestedStationIndex].url)) {
             selectedStationIndex = requestedStationIndex;
             DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",

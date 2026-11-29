@@ -56,12 +56,9 @@ button:disabled{opacity:.5;cursor:default}
     <p id="status" role="status" aria-live="polite"></p>
     <ul id="files"></ul>
     <p class="note">
-      Supported audio: AAC, MP3, OGG, WAV, FLAC, OPUS and M4A. JPEG/PNG cover art
-      is read from MP3 ID3 APIC/PIC tags before playback (up to 256 KiB).
-      M4A support is limited to AAC in an mp4a track and M4A/isom/mp42 brands;
-      ALAC, Dolby, Opus and MP3 tracks in M4A are not supported. Fragmented or
-      non-standard MP4 atoms, AAC object types above 4, and unrecognized
-      decoder descriptors can also prevent playback.
+      Play Apple Lossless tracks in M4A, MP4-based .alac, or CAF files at their
+      source sample rate. AAC, MP3, OGG, WAV, FLAC, OPUS and AAC-in-M4A files
+      use the radio’s regular player. MP3 files can display embedded JPEG or PNG artwork.
     </p>
   </section>
 </main>
