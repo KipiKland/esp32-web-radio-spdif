@@ -122,26 +122,6 @@ let draggingVolume=false;
 let controlPending=false;
 let controlVersion=0;
 const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false,sdPlayback:false,sdArtworkAvailable:false,sdArtworkVersion:0};
-// INCLUDE_RESIZE_ARTWORK
-async function showResizedSdArtwork(image,url){
-  try{
-    const response=await fetch(url);
-    if(!response.ok)throw new Error("Artwork unavailable");
-    const original=await response.blob();
-    const resized=await resizeArtwork(original,"image/jpeg");
-    if(!image.isConnected)return;
-    if(resized===original||resized.size>256*1024)throw new Error("Artwork resize failed");
-    const preview=URL.createObjectURL(resized);
-    image.addEventListener("load",()=>URL.revokeObjectURL(preview),{once:true});
-    image.addEventListener("error",()=>URL.revokeObjectURL(preview),{once:true});
-    image.src=preview;
-    const form=new FormData();
-    form.append("artwork",resized,"cover.jpg");
-    await fetch(url,{method:"POST",body:form});
-  }catch{
-    if(image.isConnected&&!image.src)image.src=url;
-  }
-}
 let stations=[];
 let stationListVersion=null;
 let initialSelectionApplied=false;
@@ -246,11 +226,9 @@ function updateSelection(){
       updatedArt.textContent=initials(name);
       const image=document.createElement("img");
       image.alt="";
+      image.src="/api/sd/artwork?v="+playerState.sdArtworkVersion;
       image.onerror=()=>image.remove();
       updatedArt.append(image);
-      const artworkUrl="/api/sd/artwork?v="+playerState.sdArtworkVersion;
-      if(playerState.sdArtworkNeedsResize)showResizedSdArtwork(image,artworkUrl);
-      else image.src=artworkUrl;
     }else{
       updatedArt=artwork(station,name,"art");
     }
