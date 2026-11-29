@@ -1,4 +1,4 @@
-"""Embed the two HTML sources as deterministic gzip members with a bounded window."""
+"""Embed the HTML sources as deterministic gzip members with a bounded window."""
 
 from pathlib import Path
 import zlib

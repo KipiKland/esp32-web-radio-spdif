@@ -11,6 +11,9 @@
 #include <new>
 #include <LittleFS.h>
 #include <WebServer.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Update.h>
 #include <DNSServer.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
@@ -28,6 +31,39 @@
 constexpr char DEFAULT_DEVICE_HOSTNAME[] = "esp32s3-webradio";
 char deviceHostname[32] = "esp32s3-webradio";
 constexpr char WIFI_SETUP_SSID[] = "ESP32-Radio-Setup";
+constexpr char FIRMWARE_VERSION[] = "1.2.0";
+constexpr char LATEST_RELEASE_API[] =
+    "https://api.github.com/repos/KipiKland/esp32-web-radio-spdif/releases/latest";
+constexpr char RELEASE_ASSET_PREFIX[] =
+    "https://github.com/KipiKland/esp32-web-radio-spdif/releases/download/";
+constexpr char RELEASE_ASSET_NAME[] = "firmware.bin";
+constexpr uint32_t FIRMWARE_UPDATE_INTERVAL_MS = 60UL * 60UL * 1000UL;
+
+enum class FirmwareUpdateState : uint8_t {
+    Idle,
+    Checking,
+    Available,
+    UpToDate,
+    Installing,
+    Failed
+};
+
+struct FirmwareUpdateSnapshot {
+    FirmwareUpdateState state;
+    char latestVersion[32];
+    char message[96];
+};
+
+FirmwareUpdateSnapshot firmwareUpdate = {
+    FirmwareUpdateState::Idle, "", "Waiting for Wi-Fi"
+};
+char firmwareAssetUrl[512] = "";
+portMUX_TYPE firmwareUpdateMux = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t firmwareUpdateTaskHandle = nullptr;
+uint8_t firmwareUpdateOperation = 0;
+uint32_t lastFirmwareUpdateCheck = 0;
+bool firmwareInitialCheckPending = true;
+char firmwareUpdateTouchMessage[64] = "";
 
 // ==========================================
 // NTP - EUROPE/ZURICH
@@ -249,7 +285,8 @@ constexpr int MENU_CARD_X = 16;
 constexpr int MENU_CARD_STRIDE = 96;
 constexpr int MENU_CARD_Y = 55;
 constexpr int MENU_CARD_SIZE = 82;
-constexpr int WIFI_SETUP_BUTTON_X = 114;
+constexpr int WIFI_RESET_BUTTON_X = 58;
+constexpr int FIRMWARE_UPDATE_BUTTON_X = 170;
 constexpr int WIFI_SETUP_BUTTON_Y = 38;
 constexpr int WIFI_SETUP_BUTTON_SIZE = 92;
 constexpr int WIFI_RESET_DIALOG_X = 28;
@@ -1249,6 +1286,391 @@ void sendJsonError(int statusCode, const char* message) {
     String response;
     serializeJson(document, response);
     radioWebServer.send(statusCode, "application/json", response);
+}
+
+FirmwareUpdateSnapshot getFirmwareUpdateSnapshot() {
+    FirmwareUpdateSnapshot snapshot;
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    snapshot = firmwareUpdate;
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+    return snapshot;
+}
+
+void setFirmwareUpdateStatus(FirmwareUpdateState state, const char* message) {
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    firmwareUpdate.state = state;
+    snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message), "%s",
+             message);
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+}
+
+void setFirmwareUpdateResult(FirmwareUpdateState state, const char* version,
+                             const char* assetUrl, const char* message) {
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    firmwareUpdate.state = state;
+    snprintf(firmwareUpdate.latestVersion, sizeof(firmwareUpdate.latestVersion),
+             "%s", version ? version : "");
+    snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message), "%s",
+             message);
+    snprintf(firmwareAssetUrl, sizeof(firmwareAssetUrl), "%s",
+             assetUrl ? assetUrl : "");
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+}
+
+bool parseFirmwareVersion(const char* version, uint32_t components[3]) {
+    if (!version || !*version) return false;
+    if (*version == 'v') ++version;
+
+    for (size_t component = 0; component < 3; ++component) {
+        if (*version < '0' || *version > '9') return false;
+        uint32_t value = 0;
+        do {
+            const uint32_t digit = static_cast<uint32_t>(*version - '0');
+            if (value > (UINT32_MAX - digit) / 10) return false;
+            value = value * 10 + digit;
+            ++version;
+        } while (*version >= '0' && *version <= '9');
+        components[component] = value;
+        if (component < 2) {
+            if (*version != '.') return false;
+            ++version;
+        }
+    }
+    return *version == '\0';
+}
+
+bool isFirmwareVersionNewer(const char* candidate, const char* current) {
+    uint32_t candidateParts[3];
+    uint32_t currentParts[3];
+    if (!parseFirmwareVersion(candidate, candidateParts) ||
+        !parseFirmwareVersion(current, currentParts)) {
+        return false;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (candidateParts[i] != currentParts[i]) {
+            return candidateParts[i] > currentParts[i];
+        }
+    }
+    return false;
+}
+
+bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
+                              char* assetUrl, size_t assetUrlCapacity,
+                              char* error, size_t errorCapacity) {
+    WiFiClientSecure secureClient;
+    secureClient.useBuiltinCACertBundle();
+
+    HTTPClient http;
+    http.setConnectTimeout(15000);
+    http.setTimeout(20000);
+    if (!http.begin(secureClient, LATEST_RELEASE_API)) {
+        snprintf(error, errorCapacity, "Could not start GitHub release request");
+        return false;
+    }
+    http.addHeader("Accept", "application/vnd.github+json");
+    http.addHeader("User-Agent", "ESP32-Web-Radio");
+
+    const int statusCode = http.GET();
+    if (statusCode != HTTP_CODE_OK) {
+        if (statusCode < 0) {
+            const String reason = http.errorToString(statusCode);
+            snprintf(error, errorCapacity, "GitHub check failed: %s",
+                     reason.c_str());
+        } else {
+            snprintf(error, errorCapacity, "GitHub returned HTTP %d",
+                     statusCode);
+        }
+        http.end();
+        return false;
+    }
+
+    JsonDocument filter;
+    filter["tag_name"] = true;
+    filter["draft"] = true;
+    filter["prerelease"] = true;
+    filter["assets"] = true;
+
+    JsonDocument document;
+    const DeserializationError parseError = deserializeJson(
+        document, http.getStream(), DeserializationOption::Filter(filter));
+    http.end();
+    if (parseError) {
+        snprintf(error, errorCapacity, "Could not read the GitHub release data");
+        return false;
+    }
+
+    const char* tag = document["tag_name"] | "";
+    if (!tag[0] || (document["draft"] | true) ||
+        (document["prerelease"] | true)) {
+        snprintf(error, errorCapacity, "GitHub returned no stable firmware release");
+        return false;
+    }
+    if (strlen(tag) >= versionCapacity) {
+        snprintf(error, errorCapacity, "GitHub release version is too long");
+        return false;
+    }
+
+    const char* binaryUrl = nullptr;
+    for (JsonObjectConst asset : document["assets"].as<JsonArrayConst>()) {
+        if (strcmp(asset["name"] | "", RELEASE_ASSET_NAME) == 0) {
+            binaryUrl = asset["browser_download_url"] | "";
+            break;
+        }
+    }
+    if (!binaryUrl || !binaryUrl[0]) {
+        snprintf(error, errorCapacity,
+                 "Latest release does not include %s", RELEASE_ASSET_NAME);
+        return false;
+    }
+
+    const size_t urlLength = strlen(binaryUrl);
+    const size_t prefixLength = strlen(RELEASE_ASSET_PREFIX);
+    const size_t assetNameLength = strlen(RELEASE_ASSET_NAME);
+    if (urlLength >= assetUrlCapacity || urlLength <= assetNameLength ||
+        strncmp(binaryUrl, RELEASE_ASSET_PREFIX, prefixLength) != 0 ||
+        strcmp(binaryUrl + urlLength - assetNameLength,
+               RELEASE_ASSET_NAME) != 0 ||
+        binaryUrl[urlLength - assetNameLength - 1] != '/') {
+        snprintf(error, errorCapacity, "Latest release has an invalid firmware URL");
+        return false;
+    }
+
+    snprintf(version, versionCapacity, "%s", tag);
+    snprintf(assetUrl, assetUrlCapacity, "%s", binaryUrl);
+    return true;
+}
+
+bool queueFirmwareUpdateCheck() {
+    struct tm timeInfo;
+    if (!firmwareUpdateTaskHandle || !WiFi.isConnected() ||
+        !readLocalClock(timeInfo)) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    if (firmwareUpdate.state == FirmwareUpdateState::Checking ||
+        firmwareUpdate.state == FirmwareUpdateState::Installing) {
+        portEXIT_CRITICAL(&firmwareUpdateMux);
+        return false;
+    }
+    firmwareUpdate.state = FirmwareUpdateState::Checking;
+    firmwareUpdate.latestVersion[0] = '\0';
+    snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
+             "Checking GitHub for updates...");
+    firmwareAssetUrl[0] = '\0';
+    firmwareUpdateOperation = 1;
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+
+    lastFirmwareUpdateCheck = millis();
+    firmwareInitialCheckPending = false;
+    xTaskNotifyGive(firmwareUpdateTaskHandle);
+    return true;
+}
+
+bool queueFirmwareUpdateInstall() {
+    if (!firmwareUpdateTaskHandle || !WiFi.isConnected()) return false;
+
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    if (firmwareUpdate.state != FirmwareUpdateState::Available ||
+        !firmwareAssetUrl[0]) {
+        portEXIT_CRITICAL(&firmwareUpdateMux);
+        return false;
+    }
+    firmwareUpdate.state = FirmwareUpdateState::Installing;
+    snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
+             "Installing firmware; the radio will restart...");
+    firmwareUpdateOperation = 2;
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+
+    xTaskNotifyGive(firmwareUpdateTaskHandle);
+    return true;
+}
+
+void checkForFirmwareUpdate() {
+    char version[32];
+    char assetUrl[sizeof(firmwareAssetUrl)];
+    char error[sizeof(firmwareUpdate.message)];
+    if (!getLatestFirmwareRelease(version, sizeof(version), assetUrl,
+                                  sizeof(assetUrl), error, sizeof(error))) {
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed, error);
+        DIAGNOSTICS_LOG(Serial.printf("[OTA] %s\n", error));
+        return;
+    }
+    uint32_t versionParts[3];
+    if (!parseFirmwareVersion(version, versionParts)) {
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Latest release tag is not MAJOR.MINOR.PATCH");
+        return;
+    }
+    if (!isFirmwareVersionNewer(version, FIRMWARE_VERSION)) {
+        setFirmwareUpdateResult(FirmwareUpdateState::UpToDate, version, nullptr,
+                                "Firmware is up to date");
+        DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware is up to date (%s)\n",
+                                      version));
+        return;
+    }
+
+    setFirmwareUpdateResult(FirmwareUpdateState::Available, version, assetUrl,
+                            "A firmware update is available");
+    DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware update available: %s\n",
+                                  version));
+}
+
+void installFirmwareUpdate() {
+    char assetUrl[sizeof(firmwareAssetUrl)];
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    snprintf(assetUrl, sizeof(assetUrl), "%s", firmwareAssetUrl);
+    portEXIT_CRITICAL(&firmwareUpdateMux);
+    if (!assetUrl[0]) {
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Firmware download URL is missing");
+        return;
+    }
+
+    WiFiClientSecure secureClient;
+    secureClient.useBuiltinCACertBundle();
+    HTTPClient http;
+    http.setConnectTimeout(15000);
+    http.setTimeout(30000);
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+    if (!http.begin(secureClient, assetUrl)) {
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Could not start firmware download");
+        return;
+    }
+
+    const int statusCode = http.GET();
+    if (statusCode != HTTP_CODE_OK) {
+        char message[sizeof(firmwareUpdate.message)];
+        if (statusCode < 0) {
+            const String reason = http.errorToString(statusCode);
+            snprintf(message, sizeof(message), "Download failed: %s",
+                     reason.c_str());
+        } else {
+            snprintf(message, sizeof(message), "Firmware download returned HTTP %d",
+                     statusCode);
+        }
+        http.end();
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed, message);
+        return;
+    }
+
+    const int contentLength = http.getSize();
+    if (contentLength <= 0 ||
+        static_cast<size_t>(contentLength) > ESP.getFreeSketchSpace()) {
+        http.end();
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Firmware image size is invalid or exceeds the OTA slot");
+        return;
+    }
+    if (!Update.begin(static_cast<size_t>(contentLength), U_FLASH)) {
+        const String reason = Update.errorString();
+        http.end();
+        char message[sizeof(firmwareUpdate.message)];
+        snprintf(message, sizeof(message), "Could not start update: %s",
+                 reason.c_str());
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed, message);
+        return;
+    }
+
+    const size_t written = Update.writeStream(*http.getStreamPtr());
+    http.end();
+    if (written != static_cast<size_t>(contentLength)) {
+        Update.abort();
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Firmware download was incomplete");
+        return;
+    }
+    if (!Update.end() || !Update.isFinished()) {
+        const String reason = Update.errorString();
+        char message[sizeof(firmwareUpdate.message)];
+        snprintf(message, sizeof(message), "Firmware validation failed: %s",
+                 reason.c_str());
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed, message);
+        return;
+    }
+
+    setFirmwareUpdateStatus(FirmwareUpdateState::Installing,
+                            "Firmware installed; restarting...");
+    delay(500);
+    ESP.restart();
+}
+
+void firmwareUpdateWorker(void*) {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        uint8_t operation;
+        portENTER_CRITICAL(&firmwareUpdateMux);
+        operation = firmwareUpdateOperation;
+        firmwareUpdateOperation = 0;
+        portEXIT_CRITICAL(&firmwareUpdateMux);
+
+        if (operation == 1) checkForFirmwareUpdate();
+        else if (operation == 2) installFirmwareUpdate();
+    }
+}
+
+void startFirmwareUpdateWorker() {
+    if (xTaskCreatePinnedToCore(firmwareUpdateWorker, "firmwareUpdate",
+                                12288, nullptr, 1,
+                                &firmwareUpdateTaskHandle, 0) != pdPASS) {
+        firmwareUpdateTaskHandle = nullptr;
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Could not start the firmware update service");
+        DIAGNOSTICS_LOG(Serial.println("[OTA] Could not start update worker"));
+    }
+}
+
+void handleFirmwareUpdateStatus() {
+    const FirmwareUpdateSnapshot snapshot = getFirmwareUpdateSnapshot();
+    const char* state = "idle";
+    switch (snapshot.state) {
+    case FirmwareUpdateState::Idle: state = "idle"; break;
+    case FirmwareUpdateState::Checking: state = "checking"; break;
+    case FirmwareUpdateState::Available: state = "available"; break;
+    case FirmwareUpdateState::UpToDate: state = "upToDate"; break;
+    case FirmwareUpdateState::Installing: state = "installing"; break;
+    case FirmwareUpdateState::Failed: state = "failed"; break;
+    }
+    JsonDocument document;
+    document["state"] = state;
+    document["currentVersion"] = FIRMWARE_VERSION;
+    document["latestVersion"] = snapshot.latestVersion;
+    document["message"] = snapshot.message;
+    document["updateAvailable"] =
+        snapshot.state == FirmwareUpdateState::Available;
+    String response;
+    serializeJson(document, response);
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleFirmwareUpdateCheck() {
+    if (!WiFi.isConnected()) {
+        sendJsonError(409, "Connect the radio to Wi-Fi before checking for updates");
+        return;
+    }
+    struct tm timeInfo;
+    if (!readLocalClock(timeInfo)) {
+        sendJsonError(409, "Wait for the radio clock to synchronize before checking for updates");
+        return;
+    }
+    if (!queueFirmwareUpdateCheck()) {
+        sendJsonError(409, "A firmware update operation is already in progress");
+        return;
+    }
+    radioWebServer.send(202, "application/json", "{\"ok\":true}");
+}
+
+void handleFirmwareUpdateInstall() {
+    if (!WiFi.isConnected()) {
+        sendJsonError(409, "Connect the radio to Wi-Fi before installing updates");
+        return;
+    }
+    if (!queueFirmwareUpdateInstall()) {
+        sendJsonError(409, "No firmware update is available to install");
+        return;
+    }
+    radioWebServer.send(202, "application/json", "{\"ok\":true}");
 }
 
 // Batch ArduinoJson's small writes into HTTP chunks, including across records.
@@ -2333,6 +2755,9 @@ void startRadioWebServer() {
                       handleWiFiProvisioningStatus);
     radioWebServer.on("/api/wifi/scan", HTTP_GET, handleWiFiScan);
     radioWebServer.on("/api/wifi", HTTP_POST, handleSaveWiFiCredentials);
+    radioWebServer.on("/api/updates", HTTP_GET, handleFirmwareUpdateStatus);
+    radioWebServer.on("/api/updates/check", HTTP_POST, handleFirmwareUpdateCheck);
+    radioWebServer.on("/api/updates/install", HTTP_POST, handleFirmwareUpdateInstall);
     radioWebServer.on("/api/hostname", HTTP_GET, sendDeviceHostname);
     radioWebServer.on("/api/hostname", HTTP_POST, handleSaveDeviceHostname);
     radioWebServer.on("/api/diagnostics", HTTP_GET, sendSerialDiagnosticsSetting);
@@ -2650,23 +3075,103 @@ void drawWiFiSetupScreen() {
     }
 
     const uint16_t tileColor = 0x2638;
-    display.fillRoundRect(WIFI_SETUP_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+    display.fillRoundRect(WIFI_RESET_BUTTON_X, WIFI_SETUP_BUTTON_Y,
                           WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
                           8, tileColor);
-    display.drawRoundRect(WIFI_SETUP_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+    display.drawRoundRect(WIFI_RESET_BUTTON_X, WIFI_SETUP_BUTTON_Y,
                           WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
                           8, TFT_CYAN);
     display.setTextDatum(middle_center);
     display.setTextColor(TFT_WHITE, tileColor);
-    display.drawString("WiFi-", 160, 67);
-    display.drawString("Reset", 160, 93);
+    display.drawString("WiFi-", 104, 67);
+    display.drawString("Reset", 104, 93);
+
+    FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+    const uint16_t updateTileColor =
+        update.state == FirmwareUpdateState::Available ? 0x2638 : 0x1830;
+    display.fillRoundRect(FIRMWARE_UPDATE_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
+                          8, updateTileColor);
+    display.drawRoundRect(FIRMWARE_UPDATE_BUTTON_X, WIFI_SETUP_BUTTON_Y,
+                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
+                          8, update.state == FirmwareUpdateState::Available
+                                 ? TFT_GREEN : TFT_CYAN);
+    display.setTextDatum(middle_center);
+    display.setTextColor(TFT_WHITE, updateTileColor);
+    if (update.state == FirmwareUpdateState::Available) {
+        display.drawString("Install", 216, 67);
+        display.drawString("update", 216, 93);
+    } else if (update.state == FirmwareUpdateState::Checking) {
+        display.drawString("Checking", 216, 67);
+        display.drawString("updates", 216, 93);
+    } else if (update.state == FirmwareUpdateState::Installing) {
+        display.drawString("Installing", 216, 67);
+        display.drawString("update", 216, 93);
+    } else {
+        display.drawString("Check", 216, 67);
+        display.drawString("updates", 216, 93);
+    }
+
     display.setTextDatum(top_left);
     display.setTextColor(TFT_WHITE, TFT_BLACK);
-    display.drawString("Tap to erase saved Wi-Fi details", 10, 140);
+    display.setClipRect(10, 136, 300, 32);
+    display.drawString("Tap WiFi Reset to erase saved details", 10, 136);
+    char updateMessage[64];
+    if (firmwareUpdateTouchMessage[0]) {
+        snprintf(updateMessage, sizeof(updateMessage), "%s",
+                 firmwareUpdateTouchMessage);
+    } else {
+        switch (update.state) {
+        case FirmwareUpdateState::Checking:
+            snprintf(updateMessage, sizeof(updateMessage), "Checking for updates...");
+            break;
+        case FirmwareUpdateState::Available:
+            snprintf(updateMessage, sizeof(updateMessage), "v%.40s available - tap Install",
+                     update.latestVersion);
+            break;
+        case FirmwareUpdateState::UpToDate:
+            snprintf(updateMessage, sizeof(updateMessage), "Firmware is up to date");
+            break;
+        case FirmwareUpdateState::Installing:
+            snprintf(updateMessage, sizeof(updateMessage), "Installing update; restarting...");
+            break;
+        case FirmwareUpdateState::Failed:
+            snprintf(updateMessage, sizeof(updateMessage), "Update check failed");
+            break;
+        case FirmwareUpdateState::Idle:
+            snprintf(updateMessage, sizeof(updateMessage), "Tap Check Updates to check now");
+            break;
+        }
+    }
+    display.drawString(updateMessage, 10, 152);
+    display.clearClipRect();
 
     if (wifiResetConfirmationVisible) {
         drawWiFiResetConfirmation();
     }
+}
+
+void refreshFirmwareUpdateDisplay() {
+    if (currentScreen != SCREEN_WIFI_SETUP || wifiResetConfirmationVisible) return;
+
+    static bool hasPreviousState = false;
+    static FirmwareUpdateState previousState = FirmwareUpdateState::Idle;
+    static char previousVersion[sizeof(firmwareUpdate.latestVersion)] = "";
+    static char previousMessage[sizeof(firmwareUpdate.message)] = "";
+    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+    if (hasPreviousState && update.state == previousState &&
+        strcmp(update.latestVersion, previousVersion) == 0 &&
+        strcmp(update.message, previousMessage) == 0) {
+        return;
+    }
+
+    hasPreviousState = true;
+    previousState = update.state;
+    snprintf(previousVersion, sizeof(previousVersion), "%s",
+             update.latestVersion);
+    snprintf(previousMessage, sizeof(previousMessage), "%s", update.message);
+    firmwareUpdateTouchMessage[0] = '\0';
+    drawWiFiSetupScreen();
 }
 
 // ==========================================
@@ -2828,13 +3333,43 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         return;
     }
 
-    if (screenX >= WIFI_SETUP_BUTTON_X &&
-        screenX < WIFI_SETUP_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
+    if (screenX >= WIFI_RESET_BUTTON_X &&
+        screenX < WIFI_RESET_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
         screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
         DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi reset confirmation"));
         wifiResetConfirmationVisible = true;
         wifiResetFailed = false;
+        drawWiFiSetupScreen();
+    } else if (screenX >= FIRMWARE_UPDATE_BUTTON_X &&
+               screenX < FIRMWARE_UPDATE_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
+               screenY >= WIFI_SETUP_BUTTON_Y &&
+               screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
+        const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+        firmwareUpdateTouchMessage[0] = '\0';
+        if (update.state == FirmwareUpdateState::Available) {
+            if (!queueFirmwareUpdateInstall()) {
+                snprintf(firmwareUpdateTouchMessage,
+                         sizeof(firmwareUpdateTouchMessage),
+                         "Could not start firmware installation");
+            }
+        } else if (update.state != FirmwareUpdateState::Checking &&
+                   update.state != FirmwareUpdateState::Installing) {
+            struct tm timeInfo;
+            if (!WiFi.isConnected()) {
+                snprintf(firmwareUpdateTouchMessage,
+                         sizeof(firmwareUpdateTouchMessage),
+                         "Connect Wi-Fi to check for updates");
+            } else if (!readLocalClock(timeInfo)) {
+                snprintf(firmwareUpdateTouchMessage,
+                         sizeof(firmwareUpdateTouchMessage),
+                         "Wait for time sync before checking");
+            } else if (!queueFirmwareUpdateCheck()) {
+                snprintf(firmwareUpdateTouchMessage,
+                         sizeof(firmwareUpdateTouchMessage),
+                         "Could not start update check");
+            }
+        }
         drawWiFiSetupScreen();
     }
 }
@@ -3428,6 +3963,7 @@ void setup() {
     }
     startRadioWebServer();
     initAudio();
+    startFirmwareUpdateWorker();
 }
 
 // ==========================================
@@ -3480,6 +4016,15 @@ void loop() {
 
     // WiFi management
     updateWiFi();
+    struct tm firmwareCheckTime;
+    if (firmwareUpdateTaskHandle && WiFi.isConnected() &&
+        readLocalClock(firmwareCheckTime) &&
+        (firmwareInitialCheckPending ||
+         now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS)) {
+        if (queueFirmwareUpdateCheck()) {
+            DIAGNOSTICS_LOG(Serial.println("[OTA] Scheduled release check"));
+        }
+    }
     updateRadio();
     updateAudioBufferBar(millis());
     updateMainTextMarquees(now);
@@ -3487,6 +4032,7 @@ void loop() {
         wifiDnsServer.processNextRequest();
     }
     radioWebServer.handleClient();
+    refreshFirmwareUpdateDisplay();
     if (deviceHostnameRestartAt &&
         static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
         DIAGNOSTICS_LOG(Serial.println("[WiFi] Rebooting to apply the new hostname"));

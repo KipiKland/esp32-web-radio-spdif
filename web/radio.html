@@ -79,6 +79,15 @@ button:disabled{opacity:.6}
   <div id="hostnameStatus" role="status" aria-live="polite"></div>
 </div>
 <div class="panel">
+  <h2>Firmware updates</h2>
+  <p>Updates are checked automatically every hour. Installing an update restarts the radio.</p>
+  <div class="actions">
+    <button id="checkUpdates" class="secondary" type="button">Check for updates</button>
+    <button id="installUpdate" type="button" hidden>Install update</button>
+  </div>
+  <div id="updateStatus" role="status" aria-live="polite">Checking update status…</div>
+</div>
+<div class="panel">
   <h2>Diagnostics</h2>
   <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
   <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
@@ -132,9 +141,58 @@ const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new Int
 let savedStationsJson;
 const hostnameInput=document.querySelector("#deviceHostname");
 const hostnameStatus=document.querySelector("#hostnameStatus");
+const checkUpdatesButton=document.querySelector("#checkUpdates");
+const installUpdateButton=document.querySelector("#installUpdate");
+const updateStatus=document.querySelector("#updateStatus");
 const diagnosticsToggle=document.querySelector("#serialDiagnostics");
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const timeStatus=document.querySelector("#timeStatus");
+function renderFirmwareUpdate(result){
+  checkUpdatesButton.disabled=result.state==="checking"||result.state==="installing";
+  installUpdateButton.hidden=!result.updateAvailable;
+  installUpdateButton.disabled=result.state==="installing";
+  updateStatus.textContent=result.state==="available"
+    ?`Version ${result.latestVersion} is available. Install it to flash and restart the radio.`
+    :result.message;
+}
+async function loadFirmwareUpdate(){
+  const response=await fetch("/api/updates",{cache:"no-store"});
+  const result=await response.json();
+  if(!response.ok)throw new Error(result.error||"Could not load firmware update status");
+  renderFirmwareUpdate(result);
+}
+checkUpdatesButton.onclick=async()=>{
+  checkUpdatesButton.disabled=true;
+  updateStatus.textContent="Checking GitHub for updates…";
+  try{
+    const response=await fetch("/api/updates/check",{method:"POST"});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not check for updates");
+    await loadFirmwareUpdate();
+  }catch(error){
+    updateStatus.textContent=error.message;
+    checkUpdatesButton.disabled=false;
+  }
+};
+installUpdateButton.onclick=async()=>{
+  if(!window.confirm("Install this firmware update and restart the radio?"))return;
+  installUpdateButton.disabled=true;
+  checkUpdatesButton.disabled=true;
+  updateStatus.textContent="Starting firmware update…";
+  try{
+    const response=await fetch("/api/updates/install",{method:"POST"});
+    const result=await response.json();
+    if(!response.ok)throw new Error(result.error||"Could not start firmware update");
+    await loadFirmwareUpdate();
+  }catch(error){
+    updateStatus.textContent=error.message;
+    installUpdateButton.disabled=false;
+    checkUpdatesButton.disabled=false;
+  }
+};
+setInterval(()=>{
+  loadFirmwareUpdate().catch(error=>{updateStatus.textContent=error.message;});
+},15000);
 function makeInput(className,value,placeholder){
   const input=document.createElement("input");
   input.className=className;
@@ -482,6 +540,7 @@ document.querySelector("#save").onclick=async()=>{
 };
 loadStations();
 loadHostname().catch(error=>{hostnameStatus.textContent=error.message;});
+loadFirmwareUpdate().catch(error=>{updateStatus.textContent=error.message;});
 loadDiagnostics().catch(error=>{diagnosticsStatus.textContent=error.message;});
 loadTimeSettings().catch(error=>{timeStatus.textContent=error.message;});
 </script>

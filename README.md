@@ -8,6 +8,7 @@ Firmware for a LILYGO T-Display-S3 Touch internet radio with audio output throug
 - Wi-Fi provisioning through the `ESP32-Radio-Setup` access point and a local web page.
 - Web-based station management for up to 64 stations, including JPEG/PNG artwork uploads up to 256 KiB per image.
 - Configurable device hostname, NTP servers, and time zone.
+- Hourly GitHub release checks with optional over-the-air firmware installation.
 - Station settings and artwork stored in LittleFS; Wi-Fi and time settings stored in Preferences.
 - Embedded web pages are gzip-compressed at build time and served in gzip or uncompressed form, depending on browser support.
 
@@ -45,3 +46,5 @@ The radio's home page opens the web player. Select **+Manage Radio/Settings** to
 ## Versioning and releases
 
 Versions use Semantic Versioning (`MAJOR.MINOR.PATCH`) and Git tags use the `v` prefix (for example, `v1.2.3`). Record user-visible changes in [CHANGELOG.md](CHANGELOG.md) and include the corresponding notes when publishing a GitHub Release.
+
+For OTA updates, the repository and its releases must be public because the radio does not store GitHub credentials. Publish the application image as a release asset named `firmware.bin` (the output of `pio run -e lilygo-t-display-s3-touch`). The radio checks the latest stable GitHub Release hourly and only flashes the image after the user confirms the update in the web settings page or on the touchscreen. Keep `FIRMWARE_VERSION` in `src/main.cpp` in sync with the firmware release tag.
