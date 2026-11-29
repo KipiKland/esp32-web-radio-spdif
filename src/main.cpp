@@ -4430,7 +4430,7 @@ bool playSdFile(const char* path) {
     const char *error = nullptr;
     sdAlacPlayback = mayBeAlac && connectAlacSd(radioAudio, path, m4a, error);
     if (!sdAlacPlayback) {
-        radioAudio.setOutputSampleRate(Audio::SR_48000);
+        radioAudio.setOutputSampleRate(suffix.endsWith(".flac") ? Audio::SR_ORIGIN : Audio::SR_48000);
         if (!error && !radioAudio.connecttoFS(SD, path)) error = "Could not open SD audio file";
     }
     if (error) {
@@ -4497,10 +4497,8 @@ void updateRadio() {
         lastRadioAttempt = now;
         setRadioStatus("Connecting to radio");
 
-        if (sdAlacPlayback) {
-            radioAudio.setOutputSampleRate(Audio::SR_48000);
-            sdAlacPlayback = false;
-        }
+        radioAudio.setOutputSampleRate(Audio::SR_48000);
+        sdAlacPlayback = false;
         if (radioAudio.connecttohost(radioStations[requestedStationIndex].url)) {
             selectedStationIndex = requestedStationIndex;
             DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",

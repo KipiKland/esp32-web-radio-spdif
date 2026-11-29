@@ -15,7 +15,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 - Radio Streams codecs accepted: MP3,AAC,OGG.
 - Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
 - Browse and select stations on the touchscreen. Playback status and volume are also available there.
-- Radio streams and regular SD tracks use 48 kHz I2S output. SD Apple Lossless tracks use their native rate through the same WM8805 output.
+- SD FLAC and Apple Lossless tracks use their native sample rate through the WM8805 output. Radio streams and other SD tracks use 48 kHz I2S output.
 - A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
 
 ### Browser interface
