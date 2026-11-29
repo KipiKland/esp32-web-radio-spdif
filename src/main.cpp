@@ -136,6 +136,7 @@ struct RadioStation {
 
 constexpr size_t MAX_RADIO_STATIONS = 64;
 constexpr size_t MAX_RADIO_ICON_BYTES = 256 * 1024;
+constexpr size_t MAX_FLAC_ARTWORK_BYTES = 768 * 1024;
 constexpr uint32_t STATION_VOLUME_SAVE_DELAY_MS = 750;
 constexpr struct {
     uint32_t id;
@@ -818,7 +819,7 @@ void drawAudioInfo() {
                 color = 0x781F;
                 icon = CodecBadgeIcon::AAC;
             } else if (strcmp(codec, "FLAC") == 0) {
-                color = TFT_DARKGREEN;
+                color = 0x9018;
                 icon = CodecBadgeIcon::FLAC;
             } else if (strcmp(codec, "ALAC") == 0) {
                 icon = CodecBadgeIcon::ALAC;
@@ -1516,7 +1517,7 @@ bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
                 if (i == 1 && limit - cursor >= 20 &&
                     readSdBytes(file, cursor + 16, field, sizeof(field))) {
                     const uint32_t bytesOfImage = readBigEndian32(field);
-                    if (bytesOfImage >= 8 && bytesOfImage <= MAX_RADIO_ICON_BYTES &&
+                    if (bytesOfImage >= 8 && bytesOfImage <= MAX_FLAC_ARTWORK_BYTES &&
                         bytesOfImage == limit - cursor - 20) {
                         offset = cursor + 20;
                         size = bytesOfImage;
@@ -1568,10 +1569,11 @@ bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
 }
 
 bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
-                   const uint8_t* image = nullptr) {
+                   const uint8_t* image = nullptr,
+                   size_t maxImageBytes = MAX_RADIO_ICON_BYTES) {
     constexpr char temporaryPath[] = "/sd_artwork.tmp";
     if (!radioIconCacheReady || imageSize == 0 ||
-        imageSize > MAX_RADIO_ICON_BYTES || (!image && !source.seek(imageOffset))) {
+        imageSize > maxImageBytes || (!image && !source.seek(imageOffset))) {
         return false;
     }
 
@@ -1753,19 +1755,21 @@ bool prepareSdArtwork(const char* path) {
 
     uint32_t imageOffset = 0;
     uint32_t imageSize = 0;
+    size_t maxImageBytes = MAX_RADIO_ICON_BYTES;
     bool found = false;
     if (memcmp(header, "OggS", 4) == 0) {
         if (findOggArtwork(audioFile, end)) return true;
     } else if (memcmp(header, "ID3", 3) == 0) {
         found = findId3Artwork(audioFile, 0, end, imageOffset, imageSize);
     } else if (memcmp(header, "fLaC", 4) == 0) {
+        maxImageBytes = MAX_FLAC_ARTWORK_BYTES;
         found = findFlacArtwork(audioFile, end, imageOffset, imageSize);
     } else if (memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
         found = findWaveArtwork(audioFile, end, imageOffset, imageSize);
     } else if (memcmp(header + 4, "ftyp", 4) == 0) {
         found = findMp4Artwork(audioFile, 0, end, 0, imageOffset, imageSize);
     }
-    if (found && saveSdArtwork(audioFile, imageOffset, imageSize)) return true;
+    if (found && saveSdArtwork(audioFile, imageOffset, imageSize, nullptr, maxImageBytes)) return true;
     audioFile.close();
 
     // A same-name cover also works for containers without an embedded cover tag.
