@@ -48,7 +48,7 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 | --- | --- |
 | **LILYGO T-Display-S3 Touch** | ESP32-S3 controller, 1.9-inch 170 x 320 touchscreen, Wi-Fi and USB-C programming/power. The configured board uses 16 MB flash and 8 MB OPI PSRAM. |
 | **WM8805 I2S-to-S/PDIF board** | Converts the ESP32's I2S audio output to optical TOSLINK S/PDIF. Use a board variant with the six-pin I2S input described below. |
-| **USB-C cable and 5 V USB supply** | Powers and programs the T-Display-S3. |
+| **5V USB-C power supply or powered USB-C Cable connected to PC for Visual studio code serial Diagnostics** | Powers the T-Display-S3 and the I2S Board. |
 | **Six insulated hookup wires or a matching cable** | Connects the T-Display-S3 P2 pins to the WM8805 board's CN3 input. |
 | **Soldering iron, solder, flux and insulation** | Fits the required wires or headers to the boards. |
 
