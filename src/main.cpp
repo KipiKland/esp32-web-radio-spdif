@@ -136,7 +136,7 @@ struct RadioStation {
 
 constexpr size_t MAX_RADIO_STATIONS = 64;
 constexpr size_t MAX_RADIO_ICON_BYTES = 256 * 1024;
-constexpr size_t MAX_FLAC_ARTWORK_BYTES = 768 * 1024;
+constexpr size_t MAX_HIRES_ARTWORK_BYTES = 768 * 1024;
 constexpr uint32_t STATION_VOLUME_SAVE_DELAY_MS = 750;
 constexpr struct {
     uint32_t id;
@@ -220,6 +220,7 @@ uint32_t sdPlaybackOffset = 0;
 char sdPlaybackPath[SD_PATH_MAX] = "";
 char sdPlaybackName[128] = "";
 bool sdArtworkAvailable = false;
+bool sdArtworkNeedsResize = false;
 uint32_t sdArtworkVersion = 0;
 char sdArtworkPath[32] = "";
 bool stationVolumesDirty = false;
@@ -1517,7 +1518,7 @@ bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
                 if (i == 1 && limit - cursor >= 20 &&
                     readSdBytes(file, cursor + 16, field, sizeof(field))) {
                     const uint32_t bytesOfImage = readBigEndian32(field);
-                    if (bytesOfImage >= 8 && bytesOfImage <= MAX_FLAC_ARTWORK_BYTES &&
+                    if (bytesOfImage >= 8 && bytesOfImage <= MAX_HIRES_ARTWORK_BYTES &&
                         bytesOfImage == limit - cursor - 20) {
                         offset = cursor + 20;
                         size = bytesOfImage;
@@ -1532,7 +1533,7 @@ bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
     return false;
 }
 
-bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
+bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth, size_t maxImageBytes,
                     uint32_t& offset, uint32_t& size) {
     if (depth > 5) return false;
     while (end - start >= 8) {
@@ -1553,7 +1554,7 @@ bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
         uint32_t body = start + headerSize;
         const uint8_t* type = header + 4;
         if (depth == 5 && memcmp(type, "data", 4) == 0 && limit - body >= 16 &&
-            limit - body - 8 <= MAX_RADIO_ICON_BYTES) {
+            limit - body - 8 <= maxImageBytes) {
             offset = body + 8;
             size = limit - offset;
             return true;
@@ -1561,7 +1562,7 @@ bool findMp4Artwork(File& file, uint32_t start, uint32_t end, unsigned depth,
         const char* containers[] = {"moov", "udta", "meta", "ilst", "covr"};
         if (depth < 5 && memcmp(type, containers[depth], 4) == 0) {
             if (depth == 2 && limit - body >= 4) body += 4; // FullBox header
-            if (findMp4Artwork(file, body, limit, depth + 1, offset, size)) return true;
+            if (findMp4Artwork(file, body, limit, depth + 1, maxImageBytes, offset, size)) return true;
         }
         start = limit;
     }
@@ -1606,6 +1607,42 @@ bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
     if (!readImageSignature(temporaryPath, isJpeg, isPng)) {
         LittleFS.remove(temporaryPath);
         return false;
+    }
+    if (imageSize > MAX_RADIO_ICON_BYTES) {
+        // Fit large covers to the same 192-pixel bound as the station artwork optimizer.
+        constexpr int coverSize = 192;
+        lgfx::LGFX_Sprite cover(&display);
+        cover.setPsram(true);
+        cover.setColorDepth(16);
+        bool saved = false;
+        bool rewriteStarted = false;
+        if (cover.createSprite(coverSize, coverSize)) {
+            cover.fillScreen(TFT_BLACK);
+            const bool decoded = isJpeg
+                ? cover.drawJpgFile(LittleFS, temporaryPath, 0, 0, coverSize, coverSize,
+                                    0, 0, 0.0f, 0.0f, datum_t::middle_center)
+                : cover.drawPngFile(LittleFS, temporaryPath, 0, 0, coverSize, coverSize,
+                                    0, 0, 0.0f, 0.0f, datum_t::middle_center);
+            if (decoded) {
+                size_t pngSize = 0;
+                void* png = cover.createPng(&pngSize, 0, 0, coverSize, coverSize);
+                if (png && pngSize > 0 && pngSize <= MAX_RADIO_ICON_BYTES) {
+                    output = LittleFS.open(temporaryPath, "w");
+                    if (output) {
+                        rewriteStarted = true;
+                        saved = output.write(static_cast<const uint8_t*>(png), pngSize) == pngSize;
+                        output.close();
+                    }
+                }
+                free(png);
+            }
+        }
+        if (rewriteStarted && !saved) {
+            LittleFS.remove(temporaryPath);
+            return false;
+        }
+        if (saved) isJpeg = false;
+        sdArtworkNeedsResize = !saved;
     }
     const char* destination = isJpeg ? "/sd_artwork.jpg" : "/sd_artwork.png";
     LittleFS.remove("/sd_artwork.jpg");
@@ -1739,6 +1776,7 @@ bool findWaveArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
 
 bool prepareSdArtwork(const char* path) {
     sdArtworkAvailable = false;
+    sdArtworkNeedsResize = false;
     sdArtworkPath[0] = '\0';
     if (radioIconCacheReady) {
         LittleFS.remove("/sd_artwork.jpg");
@@ -1762,12 +1800,13 @@ bool prepareSdArtwork(const char* path) {
     } else if (memcmp(header, "ID3", 3) == 0) {
         found = findId3Artwork(audioFile, 0, end, imageOffset, imageSize);
     } else if (memcmp(header, "fLaC", 4) == 0) {
-        maxImageBytes = MAX_FLAC_ARTWORK_BYTES;
+        maxImageBytes = MAX_HIRES_ARTWORK_BYTES;
         found = findFlacArtwork(audioFile, end, imageOffset, imageSize);
     } else if (memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
         found = findWaveArtwork(audioFile, end, imageOffset, imageSize);
     } else if (memcmp(header + 4, "ftyp", 4) == 0) {
-        found = findMp4Artwork(audioFile, 0, end, 0, imageOffset, imageSize);
+        if (sdAlacPlayback) maxImageBytes = MAX_HIRES_ARTWORK_BYTES;
+        found = findMp4Artwork(audioFile, 0, end, 0, maxImageBytes, imageOffset, imageSize);
     }
     if (found && saveSdArtwork(audioFile, imageOffset, imageSize, nullptr, maxImageBytes)) return true;
     audioFile.close();
@@ -2483,6 +2522,60 @@ void handleGetSdArtwork() {
     file.close();
 }
 
+File sdArtworkUpload;
+bool sdArtworkUploadReady = false;
+constexpr char SD_ARTWORK_UPLOAD_PATH[] = "/sd_artwork_resize.tmp";
+
+void handleSdArtworkUpload() {
+    HTTPUpload& upload = radioWebServer.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        sdArtworkUpload.close();
+        LittleFS.remove(SD_ARTWORK_UPLOAD_PATH);
+        sdArtworkUploadReady = false;
+        if (sdPlaybackActive && sdArtworkAvailable && sdArtworkNeedsResize &&
+            radioWebServer.arg("v") == String(sdArtworkVersion)) {
+            sdArtworkUpload = LittleFS.open(SD_ARTWORK_UPLOAD_PATH, "w");
+        }
+    } else if (upload.status == UPLOAD_FILE_WRITE && sdArtworkUpload) {
+        if (upload.currentSize > MAX_RADIO_ICON_BYTES - sdArtworkUpload.position() ||
+            sdArtworkUpload.write(upload.buf, upload.currentSize) != upload.currentSize) {
+            sdArtworkUpload.close();
+            LittleFS.remove(SD_ARTWORK_UPLOAD_PATH);
+        }
+    } else if (upload.status == UPLOAD_FILE_END && sdArtworkUpload) {
+        sdArtworkUpload.close();
+        sdArtworkUploadReady = true;
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        sdArtworkUpload.close();
+        LittleFS.remove(SD_ARTWORK_UPLOAD_PATH);
+    }
+}
+
+void handleReplaceSdArtwork() {
+    bool isJpeg = false;
+    bool isPng = false;
+    if (!sdArtworkUploadReady || !sdPlaybackActive || !sdArtworkAvailable ||
+        !sdArtworkNeedsResize || radioWebServer.arg("v") != String(sdArtworkVersion) ||
+        !readImageSignature(SD_ARTWORK_UPLOAD_PATH, isJpeg, isPng) || !isJpeg) {
+        LittleFS.remove(SD_ARTWORK_UPLOAD_PATH);
+        sdArtworkUploadReady = false;
+        sendJsonError(400, "Invalid resized artwork or track changed");
+        return;
+    }
+    sdArtworkUploadReady = false;
+    if (!LittleFS.rename(SD_ARTWORK_UPLOAD_PATH, "/sd_artwork.jpg")) {
+        LittleFS.remove(SD_ARTWORK_UPLOAD_PATH);
+        sendJsonError(500, "Could not cache the resized artwork");
+        return;
+    }
+    if (strcmp(sdArtworkPath, "/sd_artwork.jpg") != 0) LittleFS.remove(sdArtworkPath);
+    strlcpy(sdArtworkPath, "/sd_artwork.jpg", sizeof(sdArtworkPath));
+    sdArtworkNeedsResize = false;
+    if (++sdArtworkVersion == 0) ++sdArtworkVersion;
+    radioWebServer.send(204);
+    if (currentScreen == SCREEN_MAIN) drawMainScreen();
+}
+
 uint32_t sdTrackDuration() {
     return sdAlacPlayback ? alacSdDuration() : radioAudio.getAudioFileDuration();
 }
@@ -2518,6 +2611,7 @@ void sendPlayerState() {
     document["sdArtworkAvailable"] =
         sdPlaybackActive && sdArtworkAvailable;
     document["sdArtworkVersion"] = sdArtworkVersion;
+    document["sdArtworkNeedsResize"] = sdArtworkNeedsResize;
     document["stopped"] = radioPlaybackStopped;
     document["muted"] = radioAudio.getMute();
     document["volume"] = radioAudio.getVolume();
@@ -3576,6 +3670,7 @@ void startRadioWebServer() {
     radioWebServer.on("/api/sd/list", HTTP_GET, handleGetSdListing);
     radioWebServer.on("/api/sd/play", HTTP_POST, handlePlaySdFile);
     radioWebServer.on("/api/sd/artwork", HTTP_GET, handleGetSdArtwork);
+    radioWebServer.on("/api/sd/artwork", HTTP_POST, handleReplaceSdArtwork, handleSdArtworkUpload);
     radioWebServer.on("/api/codec-icon", HTTP_GET, handleGetCodecIcon);
     radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
     radioWebServer.on("/api/icon", HTTP_POST,
@@ -3623,7 +3718,7 @@ void drawStationArtwork(uint32_t stationId, int x, int y, int size) {
 }
 
 void drawSdArtwork(LovyanGFX& target, int x, int y, int size) {
-    if (!radioIconCacheReady || !sdArtworkAvailable || !sdArtworkPath[0]) {
+    if (!radioIconCacheReady || !sdArtworkAvailable || sdArtworkNeedsResize || !sdArtworkPath[0]) {
         return;
     }
 

@@ -18,7 +18,11 @@ for filename, symbol in (
     ("player.html", "PLAYER_PAGE"),
     ("sd.html", "SD_PAGE"),
 ):
-    html = (web_dir / filename).read_text(encoding="utf-8").encode("utf-8")
+    html = (web_dir / filename).read_text(encoding="utf-8")
+    if "// INCLUDE_RESIZE_ARTWORK" in html:
+        helper = (web_dir / "resize_artwork.js").read_text(encoding="utf-8")
+        html = html.replace("// INCLUDE_RESIZE_ARTWORK", helper)
+    html = html.encode("utf-8")
     compressor = zlib.compressobj(level=9, wbits=16 + window_bits)
     gzip = compressor.compress(html) + compressor.flush()
     # The ROM decoder receives raw DEFLATE after the fixed gzip header.
