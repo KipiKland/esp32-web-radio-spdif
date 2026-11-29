@@ -4648,6 +4648,8 @@ bool initAudio() {
     Audio::audio_info_callback = onAudioInfo;
     // No tone controls are configured. Skip the flat EQ on the PCM output path.
     radioAudio.settings.IIR_FILTER = false;
+    // Give native-rate playback more time to absorb a FLAC decode burst.
+    radioAudio.settings.DMA_FRAME_NUM = 384;
     audioInitialized = radioAudio.setPinout(
         PIN_BCLK,
         PIN_LRCK,
@@ -4656,6 +4658,9 @@ bool initAudio() {
     );
 
     if (audioInitialized) {
+        // The high-priority Wi-Fi tasks run on core 0. The audio task can
+        // preempt the lower-priority Arduino loop on core 1.
+        radioAudio.setAudioTaskCore(1);
         radioAudio.setOutputSampleRate(Audio::SR_48000);
         radioAudio.setVolume(15);
         DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialized"));
