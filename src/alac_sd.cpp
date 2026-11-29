@@ -13,94 +13,6 @@ bool readFailed;
 uint32_t trackDuration;
 bool trackCanSeek;
 
-// Memory pool for ALAC decoder frames to eliminate dynamic allocation
-// This implementation replaces ps_malloc() calls with a fixed-size pool of 8 blocks
-// Each block is 4096 bytes which is optimal for ALAC frame decoding
-class AlacMemoryPool {
-private:
-    static constexpr size_t POOL_SIZE = 8;
-    static constexpr size_t FRAME_SIZE = 4096;  // Optimal for ALAC decoding
-    uint8_t pool[POOL_SIZE][FRAME_SIZE];
-    bool used[POOL_SIZE];
-    
-public:
-    AlacMemoryPool() {
-        memset(used, 0, sizeof(used));
-    }
-    
-    uint8_t* allocate() {
-#ifdef ALAC_PROFILE
-        uint32_t start = micros();
-#endif
-        for (size_t i = 0; i < POOL_SIZE; i++) {
-            if (!used[i]) {
-                used[i] = true;
-                return pool[i];
-            }
-        }
-#ifdef ALAC_PROFILE
-        g_allocationTime += (micros() - start);
-#endif
-        return nullptr; // Pool exhausted
-    }
-    
-    void deallocate(uint8_t* ptr) {
-#ifdef ALAC_PROFILE
-        uint32_t start = micros();
-#endif
-        // Find the pool block and mark as unused
-        for (size_t i = 0; i < POOL_SIZE; i++) {
-            if (ptr == pool[i]) {
-                used[i] = false;
-                break;
-            }
-        }
-#ifdef ALAC_PROFILE
-        g_deallocationTime += (micros() - start);
-#endif
-    }
-};
-
-// Test function to validate memory pool functionality
-bool testMemoryPool() {
-    AlacMemoryPool pool;
-    
-    // Allocate all blocks
-    uint8_t* blocks[8];
-    for (int i = 0; i < 8; i++) {
-        blocks[i] = pool.allocate();
-        if (!blocks[i]) {
-            Serial.printf("[ALAC] Failed to allocate block %d\n", i);
-            return false;
-        }
-    }
-    
-    // Try to allocate one more (should fail)
-    uint8_t* extra_block = pool.allocate();
-    if (extra_block) {
-        Serial.println("[ALAC] Memory pool overflow - this should not happen");
-        return false;
-    }
-    
-    // Deallocate first block
-    pool.deallocate(blocks[0]);
-    
-    // Allocate again (should succeed)
-    uint8_t* new_block = pool.allocate();
-    if (!new_block) {
-        Serial.println("[ALAC] Failed to reallocate after deallocation");
-        return false;
-    }
-    
-    // Deallocate all blocks
-    for (int i = 0; i < 8; i++) {
-        pool.deallocate(blocks[i]);
-    }
-    
-    Serial.println("[ALAC] Memory pool test passed");
-    return true;
-}
-
 uint32_t be32(const uint8_t *p) {
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
@@ -207,8 +119,7 @@ class AlacFile final : public fs::FileImpl {
     uint32_t duration = 0;
     WaveHeader header{};
     esp_audio_dec_info_t format{};
-    AlacMemoryPool memoryPool; // Memory pool for ALAC frames
-    
+
     bool nextFrame() {
         esp_extractor_frame_info_t frame{};
         auto extractStatus = esp_extractor_read_frame(extractor, &frame);
@@ -220,15 +131,8 @@ class AlacFile final : public fs::FileImpl {
         raw.buffer = frame.frame_buffer;
         raw.len = frame.frame_size;
         esp_audio_dec_out_frame_t out{};
-        
-        // Use memory pool instead of dynamic allocation
-        out.buffer = memoryPool.allocate();
-        if (!out.buffer) {
-            Serial.printf("[ALAC] Memory pool exhausted at PCM byte %lu\n", (unsigned long)cursor);
-            return false;
-        }
+        out.buffer = pcm;
         out.len = capacity;
-        
         // The frame decoder fills the stream format on its first packet.
         esp_audio_dec_info_t info = format;
         frameTimeMs = frame.pts;
@@ -239,29 +143,19 @@ class AlacFile final : public fs::FileImpl {
             Serial.printf("[ALAC] Decoder returned %d, used %lu/%lu, output %lu/%lu\n",
                           ret, (unsigned long)raw.consumed, (unsigned long)raw.len,
                           (unsigned long)out.decoded_size, (unsigned long)capacity);
-            memoryPool.deallocate(out.buffer); // Return memory to pool on failure
             return false;
         }
         if (format.sample_rate && (format.sample_rate != info.sample_rate ||
-            format.channel != info.channel || format.bits_per_sample != info.bits_per_sample)) {
-            memoryPool.deallocate(out.buffer); // Return memory to pool on failure
-            return false;
-        }
+            format.channel != info.channel || format.bits_per_sample != info.bits_per_sample)) return false;
         const unsigned bytesPerSample = info.bits_per_sample / 8;
         if (bytesPerSample < 2 || bytesPerSample > 4 ||
-            out.decoded_size % bytesPerSample != 0) {
-            memoryPool.deallocate(out.buffer); // Return memory to pool on failure
-            return false;
-        }
+            out.decoded_size % bytesPerSample != 0) return false;
         const size_t samples = out.decoded_size / bytesPerSample;
-        if (samples > capacity / sizeof(int32_t)) {
-            memoryPool.deallocate(out.buffer); // Return memory to pool on failure
-            return false;
-        }
+        if (samples > capacity / sizeof(int32_t)) return false;
         // Expand in place so a sample remains aligned across WAV buffer reads.
         for (size_t i = samples; i > 0; --i) {
-            uint8_t *dst = out.buffer + (i - 1) * sizeof(int32_t);
-            const uint8_t *src = out.buffer + (i - 1) * bytesPerSample;
+            uint8_t *dst = pcm + (i - 1) * sizeof(int32_t);
+            const uint8_t *src = pcm + (i - 1) * bytesPerSample;
             unsigned padding = sizeof(int32_t) - bytesPerSample;
             memmove(dst + padding, src, bytesPerSample);
             memset(dst, 0, padding);
@@ -269,11 +163,6 @@ class AlacFile final : public fs::FileImpl {
         format = info;
         pending = samples * sizeof(int32_t);
         offset = 0;
-        
-        // Copy from pool buffer to our internal pcm buffer
-        memcpy(pcm, out.buffer, pending);
-        memoryPool.deallocate(out.buffer); // Return memory to pool after use
-        
         return true;
     }
 
@@ -429,16 +318,6 @@ private:
 
 bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
                    const char *&error, uint32_t startSeconds) {
-    // Test memory pool functionality on first use
-    static bool poolTested = false;
-    if (!poolTested) {
-        if (!testMemoryPool()) {
-            Serial.println("[ALAC] Memory pool test failed");
-            return false;
-        }
-        poolTested = true;
-    }
-    
     static const bool registered = esp_mp4_extractor_register() == ESP_EXTRACTOR_ERR_OK &&
                                    esp_caf_extractor_register() == ESP_EXTRACTOR_ERR_OK;
     if (!registered) {
@@ -467,20 +346,3 @@ bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
 bool alacSdReadFailed() { return readFailed; }
 uint32_t alacSdDuration() { return trackDuration; }
 bool alacSdCanSeek() { return trackCanSeek; }
-
-// Reset profiling counters
-void resetAlacProfile() {
-#ifdef ALAC_PROFILE
-    g_allocationTime = 0;
-    g_deallocationTime = 0;
-    g_decodeTime = 0;
-#endif
-}
-
-// Report profiling results
-void reportAlacProfile() {
-#ifdef ALAC_PROFILE
-    Serial.printf("[ALAC] Profiling Results - Allocation: %lu μs, Deallocation: %lu μs\n", 
-                  g_allocationTime, g_deallocationTime);
-#endif
-}
