@@ -16,9 +16,11 @@ for filename, symbol in (
     ("wifi_setup.html", "WIFI_SETUP_PAGE"),
     ("radio.html", "RADIO_PAGE"),
     ("player.html", "PLAYER_PAGE"),
-    ("sd.html", "SD_PAGE"),
 ):
-    html = (web_dir / filename).read_text(encoding="utf-8").encode("utf-8")
+    html = (web_dir / filename).read_text(encoding="utf-8")
+    if "/* shared-tabs */" in html:
+        html = html.replace("/* shared-tabs */", (web_dir / "tabs.css").read_text(encoding="utf-8"))
+    html = html.encode("utf-8")
     compressor = zlib.compressobj(level=9, wbits=16 + window_bits)
     gzip = compressor.compress(html) + compressor.flush()
     # The ROM decoder receives raw DEFLATE after the fixed gzip header.

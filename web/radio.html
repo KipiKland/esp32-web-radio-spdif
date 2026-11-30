@@ -4,30 +4,31 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#101820">
-<title>ESP32 Web Radio</title>
+<meta name="theme-color" content="#26292d">
+<title>Settings | ESP32 Web Radio</title>
 <style>
-:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
 *{box-sizing:border-box}
-body{width:100%;max-width:980px;margin:0 auto;padding:24px 18px calc(24px + env(safe-area-inset-bottom))}
+body{width:100%;max-width:980px;margin:0 auto;padding:max(18px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
 h1{margin:.5rem 0;font-size:clamp(1.6rem,4vw,2rem)}
 h2{margin:0 0 .4rem;font-size:1.2rem}
-p{color:#b9c5d0;line-height:1.5}
-.panel{margin:1rem 0;padding:1rem;background:#1b2835;border-radius:.8rem}
+p{color:var(--muted);line-height:1.5}
+.panel{margin:1rem 0;padding:1rem;background:var(--panel);border:1px solid var(--line);border-radius:1.15rem}
 .hostname-fields{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.7rem;align-items:end}
 .hostname-fields label,.time-fields label{display:block;margin-bottom:.4rem;font-weight:600}
-input,select{width:100%;min-width:0;min-height:48px;padding:.7rem;border:1px solid #536576;border-radius:.5rem;background:#101820;color:#fff;font:inherit;font-size:16px}
+input,select{width:100%;min-width:0;min-height:48px;padding:.7rem;border:1px solid var(--line);border-radius:.5rem;background:var(--surface);color:#fff;font:inherit;font-size:16px}
 .time-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem}
 .time-fields .timezone-field{grid-column:1/-1}
-section.station-row{display:grid;grid-template-columns:2rem minmax(9rem,1fr) minmax(14rem,2fr) minmax(10rem,1fr) auto;gap:.6rem;align-items:center;margin:.75rem 0;padding:.8rem;background:#1b2835;border-radius:.7rem}
-.station-number{color:#b9c5d0;font-weight:700;text-align:center}
+section.station-row{display:grid;grid-template-columns:2rem minmax(9rem,1fr) minmax(14rem,2fr) minmax(10rem,1fr) auto;gap:.6rem;align-items:center;margin:.75rem 0;padding:.8rem;background:var(--panel);border-radius:.7rem}
+.station-number{color:var(--muted);font-weight:700;text-align:center}
 .station-order{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.4rem}
 .station-order button{min-height:36px;padding:.35rem .65rem}
 .drag-handle{display:inline-flex;align-items:center;padding:.35rem .65rem;min-height:36px;cursor:grab;touch-action:none;user-select:none}
-.station-row.drop-target{outline:2px solid #8ce0be}
+.station-row.drop-target{outline:2px solid var(--coral)}
 .station-row.dragging{opacity:.65}
-button.remove{background:#a33}button.secondary{background:#46596b}
-button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:.5rem;background:#18a878;color:#fff;font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
+button.remove{background:#64353d;color:var(--ink)}
+button.secondary{background:var(--surface);color:var(--ink)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
+button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:999px;background:var(--gradient);color:var(--dark-ink);font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.6}
 .remove{white-space:nowrap}
 .station-icon{display:flex;align-items:center;gap:.5rem;min-width:0}
@@ -35,11 +36,12 @@ button:disabled{opacity:.6}
 .station-icon input[type=file]{flex:1;width:0;min-width:0;padding:.4rem;font-size:16px}
 .actions{display:flex;gap:.7rem;flex-wrap:wrap;margin:1rem 0}
 #stationEditor{border:0;margin:0;padding:0;min-width:0}
-#status{min-height:1.5em;color:#8ce0be}
-#hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:#8ce0be}
+#status{min-height:1.5em;color:var(--coral)}
+#hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:var(--coral)}
 #serialDiagnostics{width:auto;min-height:0}
-@media(max-width:720px){
-  body{padding:16px 14px calc(20px + env(safe-area-inset-bottom))}
+/* shared-tabs */
+@media(max-width:800px){
+  body{padding:max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
   .panel{padding:.9rem}
   .hostname-fields{grid-template-columns:minmax(0,1fr)}
   .hostname-fields button{width:100%}
@@ -63,8 +65,12 @@ button:disabled{opacity:.6}
 </style>
 </head>
 <body>
-<h1>ESP32 Web Radio</h1>
-<p><a href="/">← Back to player</a></p>
+<header class="page-header">
+  <h1>ESP32 Web Radio</h1>
+  <nav class="page-tabs" aria-label="Main navigation">
+    <a href="/">Radio</a><a href="/sd">SD Card</a><a href="/settings" aria-current="page">Settings</a>
+  </nav>
+</header>
 <p>Manage your radio stations and device name. Changes are saved on the radio.</p>
 <div class="panel">
   <h2>Device hostname</h2>

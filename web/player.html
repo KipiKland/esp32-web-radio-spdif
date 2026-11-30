@@ -3,76 +3,126 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#101820">
+<meta name="theme-color" content="#26292d">
 <title>ESP32 Web Radio</title>
 <style>
-:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
 *{box-sizing:border-box}
-body{width:100%;max-width:900px;min-height:100vh;margin:0 auto;padding:20px 16px calc(28px + env(safe-area-inset-bottom))}
-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;margin-bottom:1.2rem}
-nav{display:flex;align-items:center;gap:1rem}
-h1{margin:0;font-size:clamp(1.45rem,5vw,2rem)}
-h2{margin:0 0 .8rem;font-size:1.2rem}
-a{color:#8ce0be}
-button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:.65rem;background:#18a878;color:#fff;font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
-button:disabled{opacity:.5;cursor:default}
-.secondary{background:#46596b}
-.panel{margin:1rem 0;padding:1rem;background:#1b2835;border-radius:1rem}
+body{width:100%;max-width:1140px;min-height:100vh;margin:0 auto;padding:max(18px,env(safe-area-inset-top)) max(18px,env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(18px,env(safe-area-inset-left))}
+[hidden]{display:none!important}
+/* shared-tabs */
+h2{margin:0 0 .85rem;font-size:1.15rem;letter-spacing:-.02em}
+button{min-height:44px;padding:.6rem .85rem;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink);font:inherit;font-weight:650;cursor:pointer;touch-action:manipulation}
+button:disabled{opacity:.38;cursor:default}
+button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
+.panel{margin:1rem 0;padding:clamp(.85rem,3vw,1.4rem);background:var(--panel);border:1px solid var(--line);border-radius:1.2rem}
+.player-panel{background:linear-gradient(145deg,#2b2c30,var(--panel) 72%);box-shadow:0 12px 28px #0003}
 .now-playing{display:grid;grid-template-columns:clamp(7rem,25vw,12rem) minmax(0,1fr);gap:1.1rem;align-items:center}
-.art{position:relative;display:grid;place-items:center;aspect-ratio:1;border-radius:.9rem;background:#263746;color:#8ce0be;font-size:clamp(2rem,8vw,4rem);font-weight:800;overflow:hidden}
+.art{position:relative;display:grid;place-items:center;aspect-ratio:1;border-radius:.9rem;background:var(--surface);color:var(--coral);font-size:clamp(2rem,8vw,4rem);font-weight:800;overflow:hidden}
+.now-playing .art{background:var(--gradient);color:var(--dark-ink);border:1px solid #ffffff35;box-shadow:inset 0 0 0 7px #fff2;font-size:clamp(1.45rem,5vw,3.5rem)}
 .art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.eyebrow{margin:0 0 .3rem;color:#8ce0be;font-size:.8rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
+.eyebrow{margin:0 0 .3rem;color:var(--coral);font-size:.875rem;font-weight:700}
 .station-name{margin:0 0 .3rem;font-size:clamp(1.35rem,5vw,2rem);overflow-wrap:anywhere}
-.track{margin:.25rem 0;color:#edf2f7;font-size:1.05rem;overflow-wrap:anywhere}
-.artist,.status{margin:.3rem 0;color:#b9c5d0;overflow-wrap:anywhere}
+.track{margin:.25rem 0;color:var(--ink);font-size:1.05rem;overflow-wrap:anywhere}
+.artist,.status{margin:.3rem 0;color:var(--muted);overflow-wrap:anywhere}
 .badges{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-top:.7rem}
-.badge{padding:.3rem .55rem;border-radius:999px;background:#34495b;color:#d9e3eb;font-size:.82rem}
+.badge{padding:.3rem .55rem;border-radius:999px;background:var(--surface);color:var(--muted);font-size:.82rem}
 .codec-badge{display:inline-flex;align-items:center;gap:.4rem}
 .codec-icon{width:40px;height:18px;object-fit:contain}
-.track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:#b9c5d0;font-size:.85rem;font-variant-numeric:tabular-nums}
+.track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:var(--muted);font-size:.85rem;font-variant-numeric:tabular-nums}
 .track-progress[hidden]{display:none}
-#trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:#28d49b}
+#trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
 #trackDuration{text-align:right}
-.controls{display:flex;gap:.65rem;flex-wrap:wrap;margin-top:1rem}
-.controls button{flex:1}
-.volume-control{flex:1.5;min-width:0;display:grid;grid-template-columns:1fr auto;align-content:center;column-gap:.5rem}
+.controls{display:flex;align-items:center;gap:clamp(.85rem,4vw,2rem);margin-top:1.15rem}
+.transport{display:flex;justify-content:space-between;gap:clamp(.3rem,1.4vw,.65rem)}
+.transport button{display:grid;place-items:center;width:46px;height:46px;padding:0;border:0;border-radius:50%;background:var(--paper);color:var(--dark-ink);box-shadow:0 4px 10px #0005}
+.transport button:disabled{opacity:1;background:#35383b;color:#85878a;box-shadow:none}
+.transport #play:not(:disabled){background:var(--gradient);color:var(--dark-ink)}
+.transport #mute[aria-pressed="true"]:not(:disabled){background:var(--gradient)}
+.transport-icon{position:relative;display:block;width:21px;height:21px}
+.transport-icon::before,.transport-icon::after{content:"";position:absolute}
+.icon-play::before{inset:2px 3px 2px 5px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.icon-stop::before{inset:4px;background:currentColor;border-radius:2px}
+.icon-next::before,.icon-prev::before{inset:3px 3px 3px 2px;background:currentColor;clip-path:polygon(0 0,72% 46%,72% 0,100% 0,100% 100%,72% 100%,72% 54%,0 100%)}
+.icon-prev{transform:scaleX(-1)}
+.icon-volume::before{inset:3px 8px 3px 0;background:currentColor;clip-path:polygon(0 30%,40% 30%,100% 0,100% 100%,40% 70%,0 70%)}
+.icon-volume::after{inset:3px 1px 3px auto;width:6px;border-right:2px solid currentColor;border-radius:50%}
+[aria-pressed="true"]>.icon-volume::after{inset:3px 1px 3px auto;width:2px;border:0;border-radius:0;background:currentColor;transform:rotate(-40deg)}
+.volume-control{flex:1;max-width:21rem;min-width:0;display:grid;grid-template-columns:1fr auto;align-content:center;column-gap:.5rem}
 .volume-control output{font-variant-numeric:tabular-nums}
-#volume{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:#28d49b}
+#volume{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
 .station-grid{
-  --row-height:clamp(6.5rem,22vw,12rem);
+  --row-height:clamp(7.5rem,21vw,10.5rem);
   --gap:clamp(.25rem,1.4vw,.8rem);
   position:relative;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));
   grid-auto-rows:var(--row-height);gap:var(--gap);
-  height:calc(3 * var(--row-height) + 2 * var(--gap));
-  overflow-y:auto;scrollbar-color:#536576 #1b2835;
+  max-height:calc(3 * var(--row-height) + 2 * var(--gap));
+  overflow-y:auto;scrollbar-color:#63676b var(--panel);
 }
-.station{display:grid;grid-template-rows:minmax(0,1fr) 2.6em;gap:.35rem;min-width:0;padding:.5rem;border:2px solid transparent;border-radius:.8rem;background:#263746;color:#edf2f7;text-align:left}
-.station:focus-visible{outline:2px solid #edf2f7;outline-offset:-2px}
-.station.selected{border-color:#28d49b;background:#183c38}
-.station .art{height:100%;max-width:100%;justify-self:center;border-radius:.55rem;font-size:clamp(1rem,4vw,2rem)}
+.station{display:grid;grid-template-rows:minmax(0,1fr) 2.6em;gap:.35rem;min-width:0;padding:.55rem;border:1px solid var(--line);border-radius:.8rem;background:var(--surface);color:var(--ink);text-align:left}
+.station:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
+.station.selected{border-color:var(--coral);background:#392b2e}
+.station:hover:not(:disabled),.file button:hover:not(:disabled),.toolbar button:hover:not(:disabled){border-color:var(--coral)}
+.station .art{height:100%;max-width:100%;justify-self:center;border-radius:.65rem;background:#36373a;font-size:clamp(1rem,4vw,2rem)}
+.station.selected .art{background:var(--gradient);color:var(--dark-ink)}
 .station .label{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;line-height:1.3;overflow-wrap:anywhere}
-#message{min-height:1.5em;color:#8ce0be}
+#message,#sdStatus{margin:.75rem 0 0;color:var(--coral);overflow-wrap:anywhere}
+#message:empty,#sdStatus:empty,.track:empty,.artist:empty,.eyebrow:empty{display:none}
+.directory-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.65rem;margin-bottom:.75rem}
+.directory-header h2{margin:0}
+.toolbar{display:flex;gap:.5rem}
+#sdCapacity{margin:.5rem 0;color:var(--muted);font-size:.875rem}
+#sdPath{margin:.65rem 0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+#sdFiles{display:grid;gap:.4rem;margin:.7rem 0 0;padding:0;list-style:none}
+.file{display:flex;align-items:center;justify-content:space-between;gap:.7rem;padding:.5rem .65rem;border:1px solid var(--line);border-radius:.7rem;background:var(--surface);min-width:0}
+.file::before{content:"";width:.75rem;height:.75rem;flex:none;border-radius:4px;background:var(--gradient)}
+.file-name{flex:1;min-width:0;overflow-wrap:anywhere}
+.file-meta{display:block;color:var(--muted);font-size:.875rem}
+.file button{flex:none}
+.file.is-playing{border-color:var(--coral)}
+.file.is-playing button{opacity:1;color:var(--coral)}
+
+input[type=range]{appearance:none;-webkit-appearance:none;background:transparent;cursor:pointer}
+input[type=range]:disabled{opacity:.55;cursor:default}
+input[type=range]:focus-visible{outline:2px solid var(--coral);outline-offset:3px;border-radius:999px}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:999px;background:linear-gradient(90deg,#ff4c62,#ff9a88) 0 0/var(--fill,0%) 100% no-repeat,#535559}
+input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:20px;height:20px;margin-top:-7px;border:4px solid var(--paper);border-radius:50%;background:#ff586c;box-shadow:0 2px 5px #0005}
+input[type=range]::-moz-range-track{height:6px;border-radius:999px;background:#535559}
+input[type=range]::-moz-range-progress{height:6px;border-radius:999px;background:var(--gradient)}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(--paper);border-radius:50%;background:#ff586c}
+@media(min-width:850px){
+ main{display:grid;grid-template-columns:minmax(19rem, .85fr) minmax(0, 1.35fr);gap:1.25rem;align-items:start}
+ .panel{margin:0}
+ .player-panel{position:sticky;top:1rem}
+ .now-playing{grid-template-columns:minmax(0,1fr);gap:1rem;text-align:center}
+ .now-playing .art{width:min(100%,15rem);margin:auto}
+ .badges{justify-content:center}
+ .controls{display:grid;justify-content:stretch;gap:.95rem}
+ .transport{justify-content:space-evenly}
+ .volume-control{max-width:none}
+ .station-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
 @media(max-width:520px){
- body{padding:14px 12px calc(22px + env(safe-area-inset-bottom))}
- .panel{padding:.85rem}
- .now-playing{grid-template-columns:88px minmax(0,1fr);gap:.8rem}
- .controls{display:grid;grid-template-columns:1fr 1fr}
- .station{padding:.25rem;font-size:.8rem}
- header a{font-size:.9rem}
- nav{gap:.65rem}
+ body{padding:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) calc(22px + env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))}
+ .now-playing{grid-template-columns:80px minmax(0,1fr);gap:.75rem}
+ .controls{display:grid;justify-content:stretch;gap:.75rem}
+ .transport{justify-content:space-evenly}
+ .volume-control{max-width:none}
+ .station-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .station{padding:.3rem;font-size:.875rem}
 }
 </style>
 </head>
 <body>
-<header>
+<header class="page-header">
   <h1>ESP32 Web Radio</h1>
-  <nav>
-    <a href="/sd">Browse SD card</a>
-    <a href="/settings">+Manage Radio/Settings</a>
+  <nav class="page-tabs" aria-label="Main navigation">
+    <a id="radioTab" href="/">Radio</a>
+    <a id="sdTab" href="/sd">SD Card</a>
+    <a href="/settings">Settings</a>
   </nav>
 </header>
 <main>
-  <section class="panel" aria-labelledby="nowHeading">
+  <section class="panel player-panel" aria-labelledby="nowHeading">
     <h2 id="nowHeading">Now playing</h2>
     <div class="now-playing">
       <div id="currentArt" class="art" aria-hidden="true">♪</div>
@@ -92,9 +142,13 @@ button:disabled{opacity:.5;cursor:default}
       <span id="trackElapsed">0:00</span><span id="trackDuration">--:--</span>
     </div>
     <div class="controls">
-      <button id="play" type="button" disabled>Play</button>
-      <button id="stop" class="secondary" type="button" disabled>Stop</button>
-      <button id="mute" class="secondary" type="button" aria-pressed="false">Mute</button>
+      <div class="transport" role="group" aria-label="Playback controls">
+        <button id="previous" type="button" title="Previous track" aria-label="Previous track" disabled><span class="transport-icon icon-prev" aria-hidden="true"></span></button>
+        <button id="play" type="button" title="Play" aria-label="Play" disabled><span class="transport-icon icon-play" aria-hidden="true"></span></button>
+        <button id="stop" type="button" title="Stop" aria-label="Stop" disabled><span class="transport-icon icon-stop" aria-hidden="true"></span></button>
+        <button id="next" type="button" title="Next track" aria-label="Next track" disabled><span class="transport-icon icon-next" aria-hidden="true"></span></button>
+        <button id="mute" type="button" title="Mute" aria-label="Mute" aria-pressed="false" disabled><span class="transport-icon icon-volume" aria-hidden="true"></span></button>
+      </div>
       <div class="volume-control">
         <label for="volume">Volume</label><output id="volumeLevel" for="volume"></output>
         <input id="volume" type="range" min="0" step="1" disabled>
@@ -102,9 +156,22 @@ button:disabled{opacity:.5;cursor:default}
     </div>
     <p id="message" role="status" aria-live="polite"></p>
   </section>
-  <section class="panel" aria-labelledby="stationsHeading">
+  <section id="radioPanel" class="panel" aria-labelledby="stationsHeading" hidden>
     <h2 id="stationsHeading">Choose a radio</h2>
     <div id="stations" class="station-grid" aria-label="Radio stations"></div>
+  </section>
+  <section id="sdPanel" class="panel" aria-labelledby="sdHeading" hidden>
+    <div class="directory-header">
+      <h2 id="sdHeading">SD card files</h2>
+      <div class="toolbar">
+        <button id="sdUp" type="button" disabled>Up one level</button>
+        <button id="sdRefresh" type="button">Refresh</button>
+      </div>
+    </div>
+    <p id="sdCapacity"></p>
+    <p id="sdPath">/</p>
+    <p id="sdStatus" role="status" aria-live="polite"></p>
+    <ul id="sdFiles"></ul>
   </section>
 </main>
 <script>
@@ -116,17 +183,40 @@ const trackProgress=document.querySelector("#trackProgress");
 const trackPosition=document.querySelector("#trackPosition");
 const trackElapsed=document.querySelector("#trackElapsed");
 const trackDuration=document.querySelector("#trackDuration");
+const radioTab=document.querySelector("#radioTab");
+const sdTab=document.querySelector("#sdTab");
+const radioPanel=document.querySelector("#radioPanel");
+const sdPanel=document.querySelector("#sdPanel");
+const sdFiles=document.querySelector("#sdFiles");
+const sdStatus=document.querySelector("#sdStatus");
+const sdCapacity=document.querySelector("#sdCapacity");
+const sdUp=document.querySelector("#sdUp");
+const playButton=document.querySelector("#play");
+const stopButton=document.querySelector("#stop");
+const muteButton=document.querySelector("#mute");
+const previousButton=document.querySelector("#previous");
+const nextButton=document.querySelector("#next");
 let trackPointerId=null;
 let seekingTrackId=null;
 let trackClock=null;
 let progressFrame=null;
 let draggingVolume=false;
+let volumeRequest=null;
+let queuedVolume=null;
 let controlPending=false;
 let controlVersion=0;
-const playerState={stationId:0,stationName:"",artist:"",title:"",status:"Loading…",codec:"WAIT",playing:false,stopped:false,muted:false,wifiConnected:false,sdPlayback:false,sdArtworkAvailable:false,sdArtworkVersion:0};
+let playerState={status:"Loading…"};
 let stations=[];
 let stationListVersion=null;
+let stationsRequest=null;
 let initialSelectionApplied=false;
+let view="radio";
+let sdPath="/";
+let lastSdTrack="";
+let directoryVersion=0;
+let displayedDirectory=null;
+let playingDirectory=null;
+let playingDirectoryRequest=null;
 function formatTrackTime(seconds){
   seconds=Math.max(0,Math.floor(seconds));
   const minutes=Math.floor(seconds/60);
@@ -167,11 +257,18 @@ function syncTrackClock(state,seekSeconds){
     trackClock.confirmedAt=now;
   }
 }
+function paintRange(range){
+  const max=Number(range.max);
+  range.style.setProperty("--fill",max>0?(100*Number(range.value)/max).toFixed(2)+"%":"0%");
+}
 function drawTrackProgress(now){
   if(!trackClock||controlPending||seekingTrackId===playerState.sdPlaybackId)return;
   const position=estimatedTrackPosition(now);
   const sliderValue=Math.min(Number(trackPosition.max),position).toFixed(2);
-  if(Number(trackPosition.value)!==Number(sliderValue))trackPosition.value=sliderValue;
+  if(Number(trackPosition.value)!==Number(sliderValue)){
+    trackPosition.value=sliderValue;
+    paintRange(trackPosition);
+  }
   showTrackPosition(position);
 }
 function animateTrackProgress(now){
@@ -193,6 +290,7 @@ function updateTrackProgress(){
   trackDuration.textContent=duration?formatTrackTime(duration):"--:--";
   trackPosition.disabled=controlPending||!playerState.seekable;
   trackPosition.max=Math.max(1,duration);
+  paintRange(trackPosition);
   drawTrackProgress(performance.now());
   if(trackClock?.playing&&progressFrame===null)progressFrame=requestAnimationFrame(animateTrackProgress);
 }
@@ -250,14 +348,19 @@ function renderStations(){
   updateSelection();
 }
 function updateSelection(){
+  const radioSelected=!playerState.sdPlayback&&!playerState.stopped&&Boolean(playerState.stationId);
+  const hasSelection=playerState.sdPlayback||radioSelected;
   stationList.querySelectorAll(".station").forEach(button=>{
-    const selected=Number(button.dataset.id)===playerState.stationId;
+    const selected=radioSelected&&Number(button.dataset.id)===playerState.stationId;
+    button.disabled=controlPending;
     button.classList.toggle("selected",selected);
     button.setAttribute("aria-pressed",String(selected));
   });
-  const station=stations.find(item=>item.id===playerState.stationId);
-  const name=playerState.stationName||station?.name||"No radio selected";
-  document.querySelector(".eyebrow").textContent=playerState.sdPlayback?"SD card":"Radio";
+  const station=radioSelected&&Number.isInteger(playerState.stationIconVersion)
+    ?{id:playerState.stationId,hasIcon:true,iconVersion:playerState.stationIconVersion}
+    :null;
+  const name=hasSelection?playerState.stationName||"Loading…":"No station or track selected";
+  document.querySelector(".eyebrow").textContent=hasSelection?(playerState.sdPlayback?"SD Card":"Radio"):"";
   document.querySelector("#stationName").textContent=name;
   const currentArt=document.querySelector("#currentArt");
   const useSdArtwork=playerState.sdPlayback&&playerState.sdArtworkAvailable;
@@ -276,7 +379,7 @@ function updateSelection(){
       image.onerror=()=>image.remove();
       updatedArt.append(image);
     }else{
-      updatedArt=artwork(station,name,"art");
+      updatedArt=artwork(station,hasSelection?name:"","art");
     }
     updatedArt.id="currentArt";
     updatedArt.dataset.key=artKey;
@@ -284,10 +387,11 @@ function updateSelection(){
   }
   document.querySelector("#trackTitle").textContent=playerState.sdPlayback
     ?[playerState.artist,playerState.album].filter(Boolean).join(" - ")
-    :(playerState.title||"Waiting for track information");
-  document.querySelector("#artist").textContent=playerState.sdPlayback?"":(playerState.artist||"");
+    :(radioSelected?playerState.title||"":"");
+  document.querySelector("#artist").textContent=radioSelected?(playerState.artist||""):"";
   document.querySelector("#playStatus").textContent=playerState.status||"";
   updateTrackProgress();
+  document.querySelector("#codec").hidden=!hasSelection;
   document.querySelector("#codecText").textContent=playerState.codec||"WAIT";
   const codecIcon=document.querySelector("#codecIcon");
   const iconType=playerState.codecIcon||"";
@@ -302,23 +406,25 @@ function updateSelection(){
       codecIcon.removeAttribute("src");
     }
   }
-  const mute=document.querySelector("#mute");
-  mute.textContent=playerState.muted?"Unmute":"Mute";
-  mute.setAttribute("aria-pressed",String(playerState.muted));
-  volume.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
-  if(!volume.disabled&&!draggingVolume){
-    volume.max=playerState.volumeMax;
-    volume.value=playerState.volume;
-    volumeLevel.value=volume.value+" / "+volume.max;
-  }
-  const playbackRequested=!playerState.stopped&&
-    (playerState.playing||playerState.sdPlayback||playerState.stationId);
-  document.querySelector("#play").disabled=controlPending||!stations.length||Boolean(playbackRequested);
-  document.querySelector("#stop").disabled=controlPending||!playbackRequested;
-  if(!initialSelectionApplied&&station){
+  const muteLabel=playerState.muted?"Unmute":"Mute";
+  muteButton.title=muteLabel;
+  muteButton.setAttribute("aria-label",muteLabel);
+  muteButton.setAttribute("aria-pressed",String(Boolean(playerState.muted)));
+  muteButton.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
+  updateVolumeControl();
+  playButton.disabled=controlPending||(view==="sd"
+    ?Boolean(playerState.sdPlayback)||!sdStartTrack()
+    :radioSelected||!stations.length);
+  stopButton.disabled=controlPending||!hasSelection;
+  previousButton.disabled=controlPending||!adjacentSdTrack(-1);
+  nextButton.disabled=controlPending||!adjacentSdTrack(1);
+  updateSdRows();
+  if(view==="radio"&&!initialSelectionApplied&&radioSelected){
     const selected=stationList.querySelector(".selected");
-    stationList.scrollTop=Math.max(0,selected.offsetTop+selected.offsetHeight-stationList.clientHeight);
-    initialSelectionApplied=true;
+    if(selected){
+      stationList.scrollTop=Math.max(0,selected.offsetTop+selected.offsetHeight-stationList.clientHeight);
+      initialSelectionApplied=true;
+    }
   }
 }
 async function requestJson(path,options){
@@ -327,62 +433,255 @@ async function requestJson(path,options){
   if(!response.ok)throw new Error(result.error||"Request failed");
   return result;
 }
+function postJson(path,data){
+  return requestJson(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
+}
+function updateVolumeControl(){
+  volume.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
+  if(volume.disabled||draggingVolume||volumeRequest)return;
+  volume.max=playerState.volumeMax;
+  volume.value=playerState.volume;
+  volumeLevel.value=volume.value+" / "+volume.max;
+  paintRange(volume);
+}
+function changeVolume(value){
+  queuedVolume=value;
+  if(volumeRequest)return;
+  controlVersion++;
+  volumeRequest=(async()=>{
+    while(queuedVolume!==null){
+      const volumeToSend=queuedVolume;
+      queuedVolume=null;
+      try{
+        const state=await postJson("/api/player",{action:"volume",volume:volumeToSend});
+        playerState.volume=state.volume;
+        playerState.volumeMax=state.volumeMax;
+      }catch(error){
+        message.textContent=error.message;
+      }
+    }
+  })().finally(()=>{
+    volumeRequest=null;
+    updateVolumeControl();
+  });
+}
+function applyPlayerState(state,seekSeconds){
+  syncTrackClock(state,seekSeconds);
+  playerState=state;
+  updateSelection();
+  loadPlayingDirectory();
+}
+function loadStations(){
+  if(view!=="radio"||stationsRequest||
+     (stationListVersion!==null&&stationListVersion===playerState.stationListVersion))return;
+  stationsRequest=requestJson("/api/stations").then(result=>{
+    if(!Array.isArray(result.stations))throw new Error("Invalid station list");
+    stations=result.stations;
+    stationListVersion=result.version;
+    renderStations();
+  }).catch(error=>{if(view==="radio")message.textContent=error.message;})
+    .finally(()=>{stationsRequest=null;});
+}
 async function refreshPlayer(){
   try{
-    if(controlPending)return;
+    if(controlPending||volumeRequest)return;
     const version=controlVersion;
     const state=await requestJson("/api/player");
     if(version!==controlVersion)return;
-    syncTrackClock(state);
-    Object.assign(playerState,state);
-    updateSelection();
+    applyPlayerState(state);
     if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
-    else if(playerState.status==="Playback stopped")message.textContent="Playback is stopped.";
     else message.textContent="";
-    if(stationListVersion!==playerState.stationListVersion){
-      const result=await requestJson("/api/stations");
-      if(!Array.isArray(result.stations))throw new Error("Invalid station list");
-      stations=result.stations;
-      renderStations();
-      stationListVersion=result.version;
-    }
+    loadStations();
   }catch(error){message.textContent=error.message;}
   finally{window.setTimeout(refreshPlayer,2000);}
 }
-async function sendControl(control){
+async function sendControl(control,endpoint="/api/player"){
   if(controlPending)return;
   controlPending=true;
   controlVersion++;
-  volume.disabled=true;
-  trackPosition.disabled=true;
-  const controls=[...document.querySelectorAll(".controls button"),...stationList.querySelectorAll("button")];
-  controls.forEach(button=>button.disabled=true);
-  message.textContent="Updating radio…";
+  updateSelection();
+  message.textContent="";
   try{
-    const state=await requestJson("/api/player",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(control)});
+    if(volumeRequest)await volumeRequest;
+    const state=await postJson(endpoint,control);
     const seekSeconds=control.action==="seek"&&state.sdPlaybackId===control.sdPlaybackId
       ?control.seconds:undefined;
-    syncTrackClock(state,seekSeconds);
-    Object.assign(playerState,state);
-    updateSelection();
-    message.textContent=playerState.status||"";
+    if(endpoint==="/api/sd/play")lastSdTrack=control.path;
+    applyPlayerState(state,seekSeconds);
   }catch(error){message.textContent=error.message;}
   finally{
     controlPending=false;
-    controls.forEach(button=>button.disabled=false);
     updateSelection();
   }
 }
-document.querySelector("#play").onclick=()=>sendControl({action:"play"});
-document.querySelector("#stop").onclick=()=>sendControl({action:"stop"});
-document.querySelector("#mute").onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
+function parentDirectory(path){
+  return path.slice(0,path.lastIndexOf("/"))||"/";
+}
+function directoryUrl(path){
+  return path==="/" ? "/sd" : "/sd?"+new URLSearchParams({path});
+}
+async function fetchDirectory(path){
+  const result=await requestJson("/api/sd/list?"+new URLSearchParams({path}));
+  const entries=(result.entries||[]).sort((a,b)=>
+    Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,undefined,{numeric:true}));
+  return {...result,entries,tracks:entries.filter(entry=>entry.playable&&!entry.directory)};
+}
+function sdStartTrack(){
+  const tracks=displayedDirectory?.tracks;
+  return tracks?.find(entry=>entry.path===lastSdTrack)||tracks?.[0];
+}
+function adjacentSdTrack(direction){
+  const path=playerState.sdPlaybackPath;
+  if(view!=="sd"||!playerState.sdPlayback||!path)return undefined;
+  const parent=parentDirectory(path);
+  const directory=displayedDirectory?.path===parent?displayedDirectory:playingDirectory;
+  if(directory?.path!==parent)return undefined;
+  const index=directory.tracks.findIndex(entry=>entry.path===path);
+  return index>=0?directory.tracks[index+direction]:undefined;
+}
+function loadPlayingDirectory(){
+  const path=playerState.sdPlaybackPath;
+  if(view!=="sd"||!playerState.sdPlayback||!path||playingDirectoryRequest)return;
+  const parent=parentDirectory(path);
+  if(parent===sdPath||playingDirectory?.path===parent)return;
+  playingDirectoryRequest=fetchDirectory(parent).then(directory=>{
+    playingDirectory=directory;
+    updateSelection();
+  }).catch(error=>{
+    if(view==="sd"&&playerState.sdPlaybackPath===path)sdStatus.textContent=error.message;
+  }).finally(()=>{playingDirectoryRequest=null;});
+}
+function playSdTrack(entry){
+  if(entry)sendControl({path:entry.path},"/api/sd/play");
+}
+function formatBytes(size){
+  const units=["B","KiB","MiB","GiB","TiB"];
+  let index=0;
+  while(size>=1024&&index<units.length-1){size/=1024;index++;}
+  return size.toFixed(index&&size<10?1:0)+" "+units[index];
+}
+function makeFileRow(entry){
+  const row=document.createElement("li");
+  row.className="file";
+  const details=document.createElement("div");
+  details.className="file-name";
+  const name=document.createElement("strong");
+  name.textContent=entry.name+(entry.directory?"/":"");
+  details.append(name);
+  if(!entry.directory){
+    const meta=document.createElement("span");
+    meta.className="file-meta";
+    meta.textContent=formatBytes(entry.size);
+    details.append(meta);
+  }
+  row.append(details);
+  if(entry.directory||entry.playable){
+    const button=document.createElement("button");
+    button.type="button";
+    if(entry.directory){
+      button.textContent="Open";
+      button.setAttribute("aria-label","Open folder "+entry.name);
+      button.onclick=()=>navigate(directoryUrl(entry.path));
+    }else{
+      button.dataset.trackPath=entry.path;
+      button.setAttribute("aria-label","Play "+entry.name);
+      button.onclick=()=>playSdTrack(entry);
+    }
+    row.append(button);
+  }
+  return row;
+}
+function updateSdRows(){
+  if(view!=="sd")return;
+  sdFiles.querySelectorAll("[data-track-path]").forEach(button=>{
+    const playing=Boolean(playerState.sdPlayback)&&button.dataset.trackPath===playerState.sdPlaybackPath;
+    button.parentElement.classList.toggle("is-playing",playing);
+    button.textContent=playing?"Playing":"Play";
+    button.disabled=controlPending||playing;
+  });
+}
+async function loadDirectory(path){
+  const version=++directoryVersion;
+  displayedDirectory=null;
+  sdFiles.replaceChildren();
+  sdCapacity.textContent="";
+  sdPath=path;
+  sdTab.href=directoryUrl(path);
+  document.querySelector("#sdPath").textContent=path;
+  sdUp.disabled=path==="/";
+  sdStatus.textContent="Loading directory…";
+  updateSelection();
+  try{
+    const result=await fetchDirectory(path);
+    if(version!==directoryVersion)return;
+    if(!result.mounted){
+      sdStatus.textContent="SD card is not mounted.";
+      return;
+    }
+    displayedDirectory=result;
+    sdCapacity.textContent=formatBytes(result.freeBytes)+" free of "+formatBytes(result.filesystemBytes);
+    sdFiles.replaceChildren(...result.entries.map(makeFileRow));
+    sdStatus.textContent=!result.entries.length?"This folder is empty.":
+      result.truncated?"Showing the first 128 entries.":"";
+  }catch(error){
+    if(version===directoryVersion)sdStatus.textContent=error.message;
+  }finally{
+    if(version===directoryVersion){
+      updateSelection();
+      loadPlayingDirectory();
+    }
+  }
+}
+function updateView(){
+  view=location.pathname==="/sd"?"sd":"radio";
+  radioPanel.hidden=view!=="radio";
+  sdPanel.hidden=view!=="sd";
+  for(const [tab,section] of [[radioTab,"radio"],[sdTab,"sd"]]){
+    if(view===section)tab.setAttribute("aria-current","page");
+    else tab.removeAttribute("aria-current");
+  }
+  if(view==="sd"){
+    const path=new URLSearchParams(location.search).get("path")||"/";
+    if(displayedDirectory?.path!==path)loadDirectory(path);
+    loadPlayingDirectory();
+  }else{
+    loadStations();
+  }
+  updateSelection();
+}
+function navigate(url){
+  if(url===location.pathname+location.search)return;
+  history.pushState(null,"",url);
+  updateView();
+}
+for(const tab of [radioTab,sdTab]){
+  tab.onclick=event=>{
+    if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    event.preventDefault();
+    navigate(tab.getAttribute("href"));
+  };
+}
+window.addEventListener("popstate",updateView);
+sdUp.onclick=()=>navigate(directoryUrl(parentDirectory(sdPath)));
+document.querySelector("#sdRefresh").onclick=()=>loadDirectory(sdPath);
+playButton.onclick=()=>{
+  if(view==="radio")sendControl({action:"play"});
+  else playSdTrack(sdStartTrack());
+};
+stopButton.onclick=()=>sendControl({action:"stop"});
+muteButton.onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
+previousButton.onclick=()=>playSdTrack(adjacentSdTrack(-1));
+nextButton.onclick=()=>playSdTrack(adjacentSdTrack(1));
 volume.onpointerdown=()=>{draggingVolume=true;};
 window.addEventListener("pointerup",()=>{draggingVolume=false;});
 window.addEventListener("pointercancel",()=>{
-  if(draggingVolume){draggingVolume=false;updateSelection();}
+  if(draggingVolume){draggingVolume=false;updateVolumeControl();}
 });
-volume.oninput=()=>{volumeLevel.value=volume.value+" / "+volume.max;};
-volume.onchange=()=>sendControl({action:"volume",volume:Number(volume.value)});
+volume.oninput=()=>{
+  volumeLevel.value=volume.value+" / "+volume.max;
+  paintRange(volume);
+};
+volume.onchange=()=>changeVolume(Number(volume.value));
 trackPosition.onpointerdown=event=>{
   trackPointerId=event.pointerId;
   seekingTrackId=playerState.sdPlaybackId;
@@ -402,7 +701,10 @@ window.addEventListener("pointercancel",event=>{
   seekingTrackId=null;
   updateTrackProgress();
 });
-trackPosition.oninput=()=>showTrackPosition(Number(trackPosition.value));
+trackPosition.oninput=()=>{
+  showTrackPosition(Number(trackPosition.value));
+  paintRange(trackPosition);
+};
 function seekToTrackPosition(position,sdPlaybackId){
   if(playerState.sdPlayback&&sdPlaybackId===playerState.sdPlaybackId&&playerState.seekable){
     const seconds=Math.max(0,Math.min(playerState.durationSeconds-1,Math.round(position)));
@@ -423,6 +725,7 @@ trackPosition.onchange=()=>{
   seekingTrackId=null;
   seekToTrackPosition(Number(trackPosition.value),sdPlaybackId);
 };
+updateView();
 refreshPlayer();
 </script>
 </body>

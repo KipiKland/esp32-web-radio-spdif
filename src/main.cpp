@@ -2561,11 +2561,6 @@ void handleGetSdListing() {
         constexpr size_t MAX_SD_DIRECTORY_ENTRIES = 128;
         size_t count = 0;
         while (File entry = directory.openNextFile()) {
-            if (count >= MAX_SD_DIRECTORY_ENTRIES) {
-                entry.close();
-                document["truncated"] = true;
-                break;
-            }
             const bool isDirectory = entry.isDirectory();
             const size_t fileSize = isDirectory ? 0 : entry.size();
             String name = entry.name();
@@ -2573,6 +2568,8 @@ void handleGetSdListing() {
             const int slash = name.lastIndexOf('/');
             if (slash >= 0) name = name.substring(slash + 1);
             if (name.isEmpty()) continue;
+            if (isDirectory ? strcasecmp(name.c_str(), "System Volume Information") == 0
+                            : !isSupportedSdAudioFile(name)) continue;
 
             char childPath[SD_PATH_MAX];
             const int pathLength = snprintf(
@@ -2583,13 +2580,17 @@ void handleGetSdListing() {
                 document["truncated"] = true;
                 continue;
             }
+            if (count >= MAX_SD_DIRECTORY_ENTRIES) {
+                document["truncated"] = true;
+                break;
+            }
 
             JsonObject item = entries.add<JsonObject>();
             item["name"] = name;
             item["path"] = childPath;
             item["directory"] = isDirectory;
             item["size"] = fileSize;
-            item["playable"] = !isDirectory && isSupportedSdAudioFile(name);
+            item["playable"] = !isDirectory;
             item["playing"] = sdPlaybackActive &&
                               strcmp(childPath, sdPlaybackPath) == 0;
             ++count;
@@ -2704,6 +2705,10 @@ void sendPlayerState() {
             ? radioStations[requestedStationIndex].id
             : 0U;
     document["stationName"] = mainStationName();
+    if (!sdPlaybackActive && requestedStationIndex < radioStationCount &&
+        radioStations[requestedStationIndex].iconExtension) {
+        document["stationIconVersion"] = radioStations[requestedStationIndex].iconVersion;
+    }
     document["artist"] = trackArtist;
     document["album"] = sdPlaybackActive ? trackAlbum : "";
     document["title"] = trackTitle;
@@ -2713,6 +2718,7 @@ void sendPlayerState() {
     document["playing"] = radioIsPlaying();
     document["sdPlayback"] = sdPlaybackActive;
     if (sdPlaybackActive) {
+        document["sdPlaybackPath"] = sdPlaybackPath;
         document["sdPlaybackId"] = sdPlaybackId;
         document["durationSeconds"] = sdTrackDuration();
         document["elapsedSeconds"] = sdPlaybackOffset + playbackState.elapsed;
@@ -3746,7 +3752,7 @@ void startRadioWebServer() {
             sendRadioWebPage(radioWebServer, RadioWebPage::WiFiSetup);
             return;
         }
-        sendRadioWebPage(radioWebServer, RadioWebPage::SdBrowser);
+        sendRadioWebPage(radioWebServer, RadioWebPage::Player);
     });
     radioWebServer.on("/api/wifi/status", HTTP_GET,
                       handleWiFiProvisioningStatus);
