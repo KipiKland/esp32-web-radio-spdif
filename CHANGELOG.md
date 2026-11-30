@@ -4,6 +4,28 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-30
+
+### Web interface
+
+- Add a charcoal-and-coral design with responsive Radio, SD Card, and Settings tabs. Radio and SD Card share one player, so switching tabs keeps the current track and timeline visible.
+- Use icons for Play, Stop, and Mute. Previous and Next navigate playable files in the current track's folder from the SD Card tab.
+- Animate elapsed time between device updates and apply volume changes in place.
+- Hide unsupported file types and `System Volume Information` in the SD browser. Show track information when metadata is available.
+
+### Playback and display
+
+- Run audio feeding, decoding, and I²S output on a dedicated ESP32 core while web requests and display work run on the other core.
+- Improve buffering and recovery after stalls. Reuse FLAC sample buffers, reduce decoding work, and handle frame boundaries more safely. Reduce processing during ALAC PCM conversion.
+- Preserve native FLAC and ALAC output up to 96 kHz/24-bit with the original WM8805 clock configuration.
+- Show Artist - Album when tags are available and display sample rate and bit depth for SD FLAC and ALAC. Web radio continues to display bitrate.
+- Clear SD metadata and return the touchscreen to the station list when a track stops or finishes. Acknowledge web Stop before audio cleanup.
+- Display supported embedded covers up to 256 KiB and support matching JPEG or PNG sidecar covers.
+
+### Diagnostics
+
+- Report matching FLAC and ALAC playback statistics. Optional SD diagnostics show input buffer usage and DMA recovery counts.
+
 ## [1.5.0] - 2026-11-29
 
 - Play SD FLAC and Apple Lossless at their native sample rates over optical S/PDIF.
