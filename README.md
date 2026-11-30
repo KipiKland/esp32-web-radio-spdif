@@ -11,18 +11,18 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 
 ### Radio and touchscreen
 
-- Plays compatible MP3,AAC,OGG internet-radio streams over Wi-Fi using the ESP32-audioI2S library. Radio streams use 48 kHz I2S output.
-- With the Micro SD-Card module, also play high-res ALAC and FLAC, Max 96Khz/24 using their native sample rate through the WM8805 output.
+- Plays compatible MP3, AAC, and Ogg internet-radio streams over Wi-Fi at 48 kHz I²S output.
+- Plays SD FLAC and ALAC at their native sample rates up to 96 kHz/24-bit through the WM8805 optical output.
 - Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
 - Browse and select stations on the touchscreen. Playback status and volume are also available there.
 - A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
 
 ### Browser interface
 
-Open the radio's IP address in a browser to use the player. Select **+Manage Radio/Settings** for configuration.
+Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Settings** tabs work on desktop and phone browsers. Radio and SD Card share a player, so you can switch tabs while the current station or track keeps playing.
 
-- **Player:** select a station, view stream metadata and artwork, and use Play, Stop, Mute and Volume controls. The web and touchscreen volume controls use the same 0-21 range; each station's volume is remembered separately, with a default level of 15.
-- **SD card browser:** navigate card folders, view card and filesystem capacity/usage, and play supported local audio files. Available cover art appears on the radio screen and web player.
+- **Radio:** choose a station and see its artwork, available track metadata, and stream bitrate. The web and touchscreen volume controls share a 0–21 range. Each station remembers its volume and starts at 15 by default.
+- **SD Card:** browse folders, check free space, and play supported audio files. Use Previous and Next within the playing track's folder or seek with the timeline when the track supports it. The player shows sample rate and bit depth for FLAC and ALAC, plus artist, album, and cover art when available.
 - **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Reorder by dragging a row or using its Up/Down controls.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
@@ -35,10 +35,13 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 ### Screenshots
 
 <p>
-  <img src="docs/WEb_interface_main.png" alt="Web radio player" width="420">
-  <img src="docs/WEb_interface_settings_1.png" alt="Web settings page" width="420">
+  <img src="docs/web-radio-v1.6.png" alt="Desktop Radio tab with the current station, playback controls, and station grid" width="900">
 </p>
-<p><em>Player and device settings pages.</em></p>
+<p>
+  <img src="docs/web-sd-v1.6.png" alt="SD Card tab on a phone-sized screen with album artwork, track progress, playback controls, and the file list" width="320">
+  <img src="docs/web-settings-v1.6.png" alt="Desktop Settings tab showing hostname, firmware updates, and diagnostics" width="540">
+</p>
+<p><em>v1.6.0 web interface with sample station and track data.</em></p>
 
 ### Touchscreen controls
 
@@ -139,7 +142,7 @@ For Apple Lossless, select the file in the web SD browser. The player reads mono
 1. Power the radio over USB-C. If no Wi-Fi credentials are saved, it starts the open **ESP32-Radio-Setup** access point.
 2. Connect a phone or computer to that access point and open [http://192.168.4.1/](http://192.168.4.1/).
 3. Select a scanned network or enter a hidden network name, then save the password. After connecting, open the radio's IP address in a browser.
-4. Use the player at `/`. Open **+Manage Radio/Settings** (at `/settings`) to edit stations, time settings, device name, diagnostics and firmware updates.
+4. Use **Radio** at `/` or **SD Card** at `/sd`. Open **Settings** at `/settings` to edit stations, time settings, device name, diagnostics, and firmware updates.
 
 ## Build and upload
 
