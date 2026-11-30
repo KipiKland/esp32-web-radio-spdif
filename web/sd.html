@@ -70,6 +70,10 @@ const fileList=document.querySelector("#files");
 const upButton=document.querySelector("#up");
 const stopButton=document.querySelector("#stop");
 let currentPath="/";
+let playingPath="";
+let playbackPending=false;
+let playbackVersion=0;
+let directoryVersion=0;
 function formatBytes(value){
   if(!Number.isFinite(value)||value<0)return "Unknown";
   if(value<1024)return value+" B";
@@ -115,8 +119,7 @@ function makeFileEntry(entry){
     action.setAttribute("aria-label","Open folder "+entry.name);
     action.onclick=()=>navigate(entry.path);
   }else if(entry.playable){
-    action.textContent=entry.playing?"Playing":"Play";
-    action.disabled=entry.playing;
+    action.dataset.playPath=entry.path;
     action.setAttribute("aria-label","Play "+entry.name);
     action.onclick=()=>playFile(entry.path,entry.name);
   }else{
@@ -127,15 +130,26 @@ function makeFileEntry(entry){
   row.append(action);
   return row;
 }
+function updatePlaybackButtons(){
+  stopButton.disabled=playbackPending||!playingPath;
+  fileList.querySelectorAll("[data-play-path]").forEach(button=>{
+    const playing=button.dataset.playPath===playingPath;
+    button.textContent=playing?"Playing":"Play";
+    button.disabled=playbackPending||playing;
+  });
+}
 async function loadDirectory(path){
+  const version=++directoryVersion;
+  const playbackAtRequest=playbackVersion;
   setLocation(path,false);
   pathLabel.textContent=currentPath;
   upButton.disabled=currentPath==="/";
   status.textContent="Loading directory…";
   fileList.replaceChildren();
   try{
-    const query=new URLSearchParams({path:currentPath});
+    const query=new URLSearchParams({path});
     const result=await requestJson("/api/sd/list?"+query.toString());
+    if(version!==directoryVersion)return;
     if(!result.mounted){
       capacity.textContent="SD card is not mounted. Check the card and SPI wiring, then restart the radio.";
       status.textContent="";
@@ -146,14 +160,16 @@ async function loadDirectory(path){
       " · FAT volume: "+formatBytes(result.filesystemBytes)+
       " · Used: "+formatBytes(result.usedBytes)+
       " · Free: "+formatBytes(result.freeBytes);
-    stopButton.disabled=!result.playingPath;
+    if(playbackAtRequest===playbackVersion)playingPath=result.playingPath||"";
     fileList.replaceChildren(...(result.entries||[])
       .sort((a,b)=>Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name))
       .map(makeFileEntry));
+    updatePlaybackButtons();
     if(!result.entries?.length)status.textContent="This folder is empty.";
     else if(result.truncated)status.textContent="Showing the first 128 entries.";
-    else status.textContent=result.playingPath?"Playing: "+result.playingPath:"";
+    else if(!playbackPending)status.textContent=playingPath?"Playing: "+playingPath:"";
   }catch(error){
+    if(version!==directoryVersion)return;
     capacity.textContent="Could not read SD card information.";
     status.textContent=error.message;
     stopButton.disabled=true;
@@ -164,16 +180,27 @@ function navigate(path){
   loadDirectory(path);
 }
 async function playFile(path,name){
-  status.textContent="Opening "+name+"…";
+  await changePlayback("/api/sd/play",{path},path,"Opening "+name+"…");
+}
+async function changePlayback(endpoint,control,nextPath,pendingMessage){
+  if(playbackPending)return;
+  playbackPending=true;
+  updatePlaybackButtons();
+  status.textContent=pendingMessage;
   try{
-    const result=await requestJson("/api/sd/play",{
+    const result=await requestJson(endpoint,{
       method:"POST",
       headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({path})
+      body:JSON.stringify(control)
     });
-    status.textContent=result.status||("Playing "+name);
-    await loadDirectory(currentPath);
+    playbackVersion++;
+    playingPath=nextPath;
+    status.textContent=result.status||(nextPath?"Playing: "+nextPath:"Playback stopped");
   }catch(error){status.textContent=error.message;}
+  finally{
+    playbackPending=false;
+    updatePlaybackButtons();
+  }
 }
 document.querySelector("#up").onclick=()=>{
   if(currentPath==="/")return;
@@ -181,18 +208,7 @@ document.querySelector("#up").onclick=()=>{
   navigate(parent);
 };
 document.querySelector("#refresh").onclick=()=>loadDirectory(currentPath);
-document.querySelector("#stop").onclick=async()=>{
-  status.textContent="Stopping playback…";
-  try{
-    const result=await requestJson("/api/player",{
-      method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({action:"stop"})
-    });
-    status.textContent=result.status||"Playback stopped";
-    await loadDirectory(currentPath);
-  }catch(error){status.textContent=error.message;}
-};
+stopButton.onclick=()=>changePlayback("/api/player",{action:"stop"},"","Stopping playback…");
 window.addEventListener("popstate",()=>{
   loadDirectory(new URLSearchParams(location.search).get("path")||"/");
 });

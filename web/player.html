@@ -88,7 +88,7 @@ button:disabled{opacity:.5;cursor:default}
       </div>
     </div>
     <div id="trackProgress" class="track-progress" hidden>
-      <input id="trackPosition" type="range" min="0" max="1" step="1" value="0" aria-label="SD track position" disabled>
+      <input id="trackPosition" type="range" min="0" max="1" step="any" value="0" aria-label="SD track position" disabled>
       <span id="trackElapsed">0:00</span><span id="trackDuration">--:--</span>
     </div>
     <div class="controls">
@@ -118,6 +118,8 @@ const trackElapsed=document.querySelector("#trackElapsed");
 const trackDuration=document.querySelector("#trackDuration");
 let trackPointerId=null;
 let seekingTrackId=null;
+let trackClock=null;
+let progressFrame=null;
 let draggingVolume=false;
 let controlPending=false;
 let controlVersion=0;
@@ -126,29 +128,73 @@ let stations=[];
 let stationListVersion=null;
 let initialSelectionApplied=false;
 function formatTrackTime(seconds){
+  seconds=Math.max(0,Math.floor(seconds));
   const minutes=Math.floor(seconds/60);
   const remainder=String(seconds%60).padStart(2,"0");
   return minutes+":"+remainder;
 }
 function showTrackPosition(seconds){
-  trackElapsed.textContent=formatTrackTime(seconds);
-  trackPosition.setAttribute("aria-valuetext",trackElapsed.textContent);
+  const text=formatTrackTime(seconds);
+  if(trackElapsed.textContent!==text){
+    trackElapsed.textContent=text;
+    trackPosition.setAttribute("aria-valuetext",text);
+  }
+}
+function estimatedTrackPosition(now){
+  if(!trackClock)return 0;
+  // Let the browser cover a delayed poll, then hold if the radio disappears.
+  const elapsed=trackClock.playing
+    ?Math.max(0,Math.min(now,trackClock.confirmedAt+6000)-trackClock.anchorAt)/1000
+    :0;
+  const position=trackClock.seconds+elapsed;
+  return playerState.durationSeconds>0?Math.min(playerState.durationSeconds,position):position;
+}
+function syncTrackClock(state,seekSeconds){
+  if(!state.sdPlayback){
+    trackClock=null;
+    return;
+  }
+  const now=performance.now();
+  const seconds=seekSeconds??state.elapsedSeconds??0;
+  const predicted=estimatedTrackPosition(now);
+  const durationChanged=playerState.durationSeconds!==state.durationSeconds;
+  // The ESP reports whole seconds. Keep the local clock across normal
+  // rounding and network jitter, and re-anchor after a discontinuity.
+  if(!trackClock||trackClock.id!==state.sdPlaybackId||trackClock.playing!==state.playing||
+     durationChanged||seekSeconds!==undefined||Math.abs(predicted-seconds)>1.25){
+    trackClock={id:state.sdPlaybackId,playing:state.playing,seconds,anchorAt:now,confirmedAt:now};
+  }else{
+    trackClock.confirmedAt=now;
+  }
+}
+function drawTrackProgress(now){
+  if(!trackClock||controlPending||seekingTrackId===playerState.sdPlaybackId)return;
+  const position=estimatedTrackPosition(now);
+  const sliderValue=Math.min(Number(trackPosition.max),position).toFixed(2);
+  if(Number(trackPosition.value)!==Number(sliderValue))trackPosition.value=sliderValue;
+  showTrackPosition(position);
+}
+function animateTrackProgress(now){
+  progressFrame=null;
+  drawTrackProgress(now);
+  if(trackClock?.playing)progressFrame=requestAnimationFrame(animateTrackProgress);
 }
 function updateTrackProgress(){
   trackProgress.hidden=!playerState.sdPlayback;
   if(!playerState.sdPlayback){
     seekingTrackId=null;
+    if(progressFrame!==null){
+      cancelAnimationFrame(progressFrame);
+      progressFrame=null;
+    }
     return;
   }
   const duration=playerState.durationSeconds||0;
-  const elapsed=playerState.elapsedSeconds||0;
   trackDuration.textContent=duration?formatTrackTime(duration):"--:--";
   trackPosition.disabled=controlPending||!playerState.seekable;
-  if(seekingTrackId===playerState.sdPlaybackId&&!trackPosition.disabled)return;
-  const max=playerState.seekable?duration-1:duration;
-  trackPosition.max=Math.max(1,max);
-  trackPosition.value=Math.min(max,elapsed);
-  showTrackPosition(elapsed);
+  trackPosition.max=Math.max(1,duration);
+  drawTrackProgress(performance.now());
+  if(trackClock?.playing&&progressFrame===null)progressFrame=requestAnimationFrame(animateTrackProgress);
 }
 const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
   entries.forEach(entry=>{
@@ -215,8 +261,8 @@ function updateSelection(){
   document.querySelector("#stationName").textContent=name;
   const currentArt=document.querySelector("#currentArt");
   const useSdArtwork=playerState.sdPlayback&&playerState.sdArtworkAvailable;
-  const artKey=useSdArtwork
-    ?"sd:"+playerState.sdArtworkVersion
+  const artKey=playerState.sdPlayback
+    ?(useSdArtwork?"sd:"+playerState.sdArtworkVersion:"sd-placeholder:"+name)
     :[station?.id,station?.iconVersion,name].join(":");
   if(currentArt.dataset.key!==artKey){
     let updatedArt;
@@ -237,7 +283,8 @@ function updateSelection(){
     currentArt.replaceWith(updatedArt);
   }
   document.querySelector("#trackTitle").textContent=playerState.sdPlayback
-    ?(playerState.artist||""):(playerState.title||"Waiting for track information");
+    ?[playerState.artist,playerState.album].filter(Boolean).join(" - ")
+    :(playerState.title||"Waiting for track information");
   document.querySelector("#artist").textContent=playerState.sdPlayback?"":(playerState.artist||"");
   document.querySelector("#playStatus").textContent=playerState.status||"";
   updateTrackProgress();
@@ -264,8 +311,10 @@ function updateSelection(){
     volume.value=playerState.volume;
     volumeLevel.value=volume.value+" / "+volume.max;
   }
-  document.querySelector("#play").disabled=!stations.length||playerState.playing;
-  document.querySelector("#stop").disabled=!playerState.playing;
+  const playbackRequested=!playerState.stopped&&
+    (playerState.playing||playerState.sdPlayback||playerState.stationId);
+  document.querySelector("#play").disabled=controlPending||!stations.length||Boolean(playbackRequested);
+  document.querySelector("#stop").disabled=controlPending||!playbackRequested;
   if(!initialSelectionApplied&&station){
     const selected=stationList.querySelector(".selected");
     stationList.scrollTop=Math.max(0,selected.offsetTop+selected.offsetHeight-stationList.clientHeight);
@@ -284,6 +333,7 @@ async function refreshPlayer(){
     const version=controlVersion;
     const state=await requestJson("/api/player");
     if(version!==controlVersion)return;
+    syncTrackClock(state);
     Object.assign(playerState,state);
     updateSelection();
     if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
@@ -310,9 +360,9 @@ async function sendControl(control){
   message.textContent="Updating radio…";
   try{
     const state=await requestJson("/api/player",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(control)});
-    if(control.action==="seek"&&state.sdPlaybackId===control.sdPlaybackId){
-      state.elapsedSeconds=control.seconds;
-    }
+    const seekSeconds=control.action==="seek"&&state.sdPlaybackId===control.sdPlaybackId
+      ?control.seconds:undefined;
+    syncTrackClock(state,seekSeconds);
     Object.assign(playerState,state);
     updateSelection();
     message.textContent=playerState.status||"";
@@ -353,14 +403,25 @@ window.addEventListener("pointercancel",event=>{
   updateTrackProgress();
 });
 trackPosition.oninput=()=>showTrackPosition(Number(trackPosition.value));
-trackPosition.onchange=()=>{
-  const sdPlaybackId=seekingTrackId??playerState.sdPlaybackId;
-  seekingTrackId=null;
-  if(playerState.sdPlayback&&sdPlaybackId===playerState.sdPlaybackId){
-    sendControl({action:"seek",seconds:Number(trackPosition.value),sdPlaybackId});
+function seekToTrackPosition(position,sdPlaybackId){
+  if(playerState.sdPlayback&&sdPlaybackId===playerState.sdPlaybackId&&playerState.seekable){
+    const seconds=Math.max(0,Math.min(playerState.durationSeconds-1,Math.round(position)));
+    sendControl({action:"seek",seconds,sdPlaybackId});
   }else{
     updateTrackProgress();
   }
+}
+trackPosition.onkeydown=event=>{
+  // A fractional slider keeps the thumb smooth. Keep arrow seeks at one second.
+  if(!["ArrowLeft","ArrowDown","ArrowRight","ArrowUp"].includes(event.key))return;
+  event.preventDefault();
+  const direction=event.key==="ArrowLeft"||event.key==="ArrowDown"?-1:1;
+  seekToTrackPosition(Math.floor(Number(trackPosition.value))+direction,playerState.sdPlaybackId);
+};
+trackPosition.onchange=()=>{
+  const sdPlaybackId=seekingTrackId??playerState.sdPlaybackId;
+  seekingTrackId=null;
+  seekToTrackPosition(Number(trackPosition.value),sdPlaybackId);
 };
 refreshPlayer();
 </script>

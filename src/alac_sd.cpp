@@ -12,6 +12,7 @@ constexpr char pcmPath[] = "/decoded-alac.wav";
 bool readFailed;
 uint32_t trackDuration;
 bool trackCanSeek;
+SdPcmFormat trackPcmFormat;
 
 uint32_t be32(const uint8_t *p) {
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
@@ -268,6 +269,7 @@ public:
 
     uint32_t fullDuration() const { return duration; }
     bool canSeek() const { return seekable; }
+    SdPcmFormat pcmFormat() const { return {format.sample_rate, format.bits_per_sample}; }
 
     size_t read(uint8_t *dst, size_t n) override {
         size_t written = 0;
@@ -350,6 +352,7 @@ bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
         readFailed = false;
         trackDuration = file->fullDuration();
         trackCanSeek = file->canSeek();
+        trackPcmFormat = file->pcmFormat();
         return true;
     }
     error = "Could not start ALAC output";
@@ -359,3 +362,4 @@ bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
 bool alacSdReadFailed() { return readFailed; }
 uint32_t alacSdDuration() { return trackDuration; }
 bool alacSdCanSeek() { return trackCanSeek; }
+SdPcmFormat alacSdPcmFormat() { return trackPcmFormat; }

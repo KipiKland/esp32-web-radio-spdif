@@ -28,6 +28,7 @@
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
+#include "audio_playback.h"
 #include <mbedtls/base64.h>
 
 // ==========================================
@@ -184,7 +185,6 @@ LilyGo_T_Display_S3 display;
 LGFX_Sprite mainTextSprite(&display);
 LGFX_Sprite wifiTopBarSprite(&display);
 TouchDrvCSTXXX touch;
-Audio radioAudio(I2S_NUM_1);
 bool mainTextSpriteReady = false;
 bool wifiTopBarSpriteReady = false;
 
@@ -211,12 +211,17 @@ constexpr size_t SD_PATH_MAX = 256;
 // RADIO / AUDIO STATE
 // ==========================================
 bool audioInitialized = false;
+AudioPlaybackState playbackState;
 bool sdCardReady = false;
+uint64_t sdCardBytes = 0;
+uint64_t sdTotalBytes = 0;
+uint64_t sdUsedBytes = 0;
 bool sdPlaybackActive = false;
 bool sdAlacPlayback = false;
 uint32_t sdPlaybackStartedAt = 0;
 uint32_t sdPlaybackId = 0;
 uint32_t sdPlaybackOffset = 0;
+uint32_t sdDmaBacklogStart = 0;
 char sdPlaybackPath[SD_PATH_MAX] = "";
 char sdPlaybackName[128] = "";
 bool sdArtworkAvailable = false;
@@ -229,6 +234,7 @@ size_t requestedStationIndex = NO_STATION;
 int selectedStationIndex = -1;
 bool radioPlaybackStopped = false;
 bool radioPlaybackScreenPending = false;
+bool webPlaybackStopPending = false;
 uint32_t lastRadioAttempt = 0;
 uint32_t lastAudioInfoDraw = 0;
 uint32_t lastAudioBufferBarUpdate = 0;
@@ -237,10 +243,12 @@ constexpr uint32_t AUDIO_BUFFER_BAR_UPDATE_MS = 250;
 
 char streamStationName[64] = "";
 char trackArtist[64] = "";
+char trackAlbum[96] = "";
 char trackTitle[96] = "";
 char radioStatus[48] = "Waiting for WiFi";
 char headerClockText[24] = "NTP...";
-char codecBadgeText[20] = "WAIT";
+char codecBadgeText[24] = "WAIT";
+SdPcmFormat sdPcmFormat = {};
 uint16_t codecBadgeColor = 0x4208;
 bool codecBadgeLocked = false;
 bool codecBadgeDirty = true;
@@ -284,6 +292,7 @@ char pendingStationName[64] = "";
 char pendingStreamTitle[128] = "";
 char pendingSdTitle[sizeof(trackTitle)] = "";
 char pendingSdArtist[sizeof(trackArtist)] = "";
+char pendingSdAlbum[sizeof(trackAlbum)] = "";
 bool pendingStationNameUpdate = false;
 bool pendingStreamTitleUpdate = false;
 
@@ -381,7 +390,7 @@ constexpr uint32_t MARQUEE_STEP_MS = 40;
 constexpr int MENU_SWIPE_THRESHOLD = 30;
 
 struct MarqueeLine {
-    char text[128] = "";
+    char text[sizeof(trackArtist) + sizeof(" - ") + sizeof(trackAlbum) - 2] = "";
     int32_t textWidth = 0;
     int32_t offset = 0;
     uint32_t nextStep = 0;
@@ -648,23 +657,35 @@ void drawMenuScreen();
 void invalidateMenuTileCache();
 void drawMenuCarousel();
 
-void setRadioStatus(const char* message) {
+template <typename Command>
+void runPlayerCommand(Command command) {
+    if (!audioInitialized) return;
+    runAudioCommand(command);
+    playbackState = audioPlaybackState();
+}
+
+void stopPlayerAudio() {
+    runPlayerCommand([](Audio& audio) { audio.stopSong(); });
+}
+
+void setRadioStatus(const char* message, bool redraw = true) {
     snprintf(radioStatus, sizeof(radioStatus), "%s", message);
 
-    if (currentScreen == SCREEN_MAIN) {
+    if (redraw && currentScreen == SCREEN_MAIN) {
         showStatus(radioStatus, TFT_YELLOW);
     }
 }
 
-void finishSdPlayback(const char* status) {
+void finishSdPlayback(const char* status, bool redraw = true) {
     sdPlaybackActive = false;
     sdAlacPlayback = false;
     radioPlaybackStopped = true;
     trackTitle[0] = '\0';
     trackArtist[0] = '\0';
+    trackAlbum[0] = '\0';
     resetCodecBadge();
-    setRadioStatus(status);
-    if (currentScreen == SCREEN_MAIN) drawMenuScreen();
+    setRadioStatus(status, false);
+    if (redraw && currentScreen == SCREEN_MAIN) drawMenuScreen();
 }
 
 void onAudioInfo(Audio::msg_t message) {
@@ -676,13 +697,18 @@ void onAudioInfo(Audio::msg_t message) {
                             strncasecmp(tag, "artist:", 7) == 0 ||
                             strncasecmp(tag, "author=", 7) == 0 ||
                             strncasecmp(tag, "author:", 7) == 0;
-        if (!title && !artist) return;
+        const bool album = strncasecmp(tag, "album=", 6) == 0 ||
+                           strncasecmp(tag, "album:", 6) == 0 ||
+                           strncasecmp(tag, "album/movie/show title:", 23) == 0;
+        if (!title && !artist && !album) return;
         const char* value = tag + (title ? 6 : 7);
+        if (album) value = tag + (tag[5] == '/' ? 23 : 6);
         while (*value == ' ' || *value == '\t') ++value;
         if (!*value) return;
         portENTER_CRITICAL(&audioInfoMux);
         if (title) strlcpy(pendingSdTitle, value, sizeof(pendingSdTitle));
-        else strlcpy(pendingSdArtist, value, sizeof(pendingSdArtist));
+        else if (artist) strlcpy(pendingSdArtist, value, sizeof(pendingSdArtist));
+        else strlcpy(pendingSdAlbum, value, sizeof(pendingSdAlbum));
         portEXIT_CRITICAL(&audioInfoMux);
     } else if (message.e == Audio::evt_name && message.msg) {
         char stationName[sizeof(pendingStationName)] = {};
@@ -728,9 +754,11 @@ void updateAudioMetadata() {
     if (sdPlaybackActive) {
         if (pendingSdTitle[0]) strlcpy(trackTitle, pendingSdTitle, sizeof(trackTitle));
         if (pendingSdArtist[0]) strlcpy(trackArtist, pendingSdArtist, sizeof(trackArtist));
+        if (pendingSdAlbum[0]) strlcpy(trackAlbum, pendingSdAlbum, sizeof(trackAlbum));
     }
     pendingSdTitle[0] = '\0';
     pendingSdArtist[0] = '\0';
+    pendingSdAlbum[0] = '\0';
     portEXIT_CRITICAL(&audioInfoMux);
 
     if (sdPlaybackActive) return;
@@ -781,14 +809,14 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
     const bool shouldShow =
         selectedStationIndex >= 0 &&
         codecBadgeIcon != CodecBadgeIcon::NONE;
-    const uint32_t capacity = radioAudio.getInBufferSize();
+    const uint32_t capacity = playbackState.bufferCapacity;
     if (!shouldShow || capacity == 0) {
         audioBufferSmoothedBitrate = 0;
         clearAudioBufferBar(forceRedraw);
         return;
     }
 
-    const uint32_t reportedBitrate = radioAudio.getBitRate();
+    const uint32_t reportedBitrate = playbackState.bitrate;
     if (reportedBitrate > 0) {
         audioBufferSmoothedBitrate = audioBufferSmoothedBitrate == 0
             ? reportedBitrate
@@ -802,7 +830,7 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
         return;
     }
 
-    const uint32_t filled = min(radioAudio.inBufferFilled(), capacity);
+    const uint32_t filled = min(playbackState.bufferFilled, capacity);
     const float bufferedSeconds =
         (static_cast<float>(filled) * 8.0f) /
         static_cast<float>(audioBufferSmoothedBitrate);
@@ -845,7 +873,7 @@ void drawAudioInfo() {
     if ((!codecBadgeLocked || sdPlaybackActive) &&
         (selectedStationIndex >= 0 || sdPlaybackActive)) {
         const char* codec = sdPlaybackActive && sdAlacPlayback
-            ? "ALAC" : radioAudio.getCodecname();
+            ? "ALAC" : playbackState.codec;
         if (codec && codec[0] && strcmp(codec, "unknown") != 0) {
             uint16_t color = 0x4208;
             CodecBadgeIcon icon = CodecBadgeIcon::NONE;
@@ -871,7 +899,7 @@ void drawAudioInfo() {
 
             char updatedText[sizeof(codecBadgeText)];
             const uint32_t bitrate =
-                static_cast<uint32_t>(radioAudio.getBitRate() / 1000);
+                static_cast<uint32_t>(playbackState.bitrate / 1000);
             uint16_t shownBitrate = 0;
             if (!sdPlaybackActive && bitrate > 0) {
                 uint32_t nearestDistance = UINT32_MAX;
@@ -887,12 +915,12 @@ void drawAudioInfo() {
             }
 
             if (sdPlaybackActive) {
-                if (sdAlacPlayback) {
-                    const uint32_t rate = radioAudio.getSampleRate();
-                    if (rate) {
-                        snprintf(updatedText, sizeof(updatedText), "%g kHz", rate / 1000.0);
+                if (icon == CodecBadgeIcon::FLAC || icon == CodecBadgeIcon::ALAC) {
+                    if (sdPcmFormat.sampleRate && sdPcmFormat.bitDepth) {
+                        snprintf(updatedText, sizeof(updatedText), "%g kHz / %u-bit",
+                                 sdPcmFormat.sampleRate / 1000.0, unsigned(sdPcmFormat.bitDepth));
                     } else {
-                        snprintf(updatedText, sizeof(updatedText), "-- kHz");
+                        snprintf(updatedText, sizeof(updatedText), "-- kHz / -- bit");
                     }
                 } else if (icon == CodecBadgeIcon::NONE) {
                     snprintf(updatedText, sizeof(updatedText), "%s", codec);
@@ -935,7 +963,24 @@ void drawAudioInfo() {
         display.pushImage(10, 104 + (34 - icon.height) / 2,
                           icon.width, icon.height, icon.lcd);
         display.setTextColor(TFT_WHITE, TFT_BLACK);
-        display.drawString(codecBadgeText, 100, 113);
+        if (sdPlaybackActive &&
+            (codecBadgeIcon == CodecBadgeIcon::FLAC || codecBadgeIcon == CodecBadgeIcon::ALAC)) {
+            char sampleRate[16];
+            char bitDepth[10];
+            if (sdPcmFormat.sampleRate && sdPcmFormat.bitDepth) {
+                snprintf(sampleRate, sizeof(sampleRate), "%g kHz", sdPcmFormat.sampleRate / 1000.0);
+                snprintf(bitDepth, sizeof(bitDepth), "%u-bit", unsigned(sdPcmFormat.bitDepth));
+            } else {
+                snprintf(sampleRate, sizeof(sampleRate), "-- kHz");
+                snprintf(bitDepth, sizeof(bitDepth), "-- bit");
+            }
+            display.setFont(&lgfx::fonts::Font0);
+            display.drawString(sampleRate, 100, 106);
+            display.drawString(bitDepth, 100, 117);
+            display.setFont(&lgfx::fonts::Font2);
+        } else {
+            display.drawString(codecBadgeText, 100, 113);
+        }
     } else {
         display.fillRect(10, 106, 100, 28, TFT_BLACK);
         display.fillRoundRect(10, 110, 78, 20, 4, codecBadgeColor);
@@ -1020,7 +1065,7 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
 }
 
 bool radioIsPlaying() {
-    if (!audioInitialized || !radioAudio.isRunning()) return false;
+    if (!audioInitialized || !playbackState.running) return false;
     if (sdPlaybackActive) return true;
     return wifiConnected &&
            selectedStationIndex >= 0 &&
@@ -1036,11 +1081,18 @@ const char* mainStationName() {
     return radioStationCount ? "No station selected" : "No radio configured";
 }
 
+void formatTrackCredit(char (&credit)[sizeof(artistMarquee.text)]) {
+    const char* artist = trackArtist[0] || sdPlaybackActive ? trackArtist : "Unknown";
+    const char* album = sdPlaybackActive ? trackAlbum : "";
+    snprintf(credit, sizeof(credit), "%s%s%s", artist, *artist && *album ? " - " : "", album);
+}
+
 void updateMainTextMarquees(uint32_t now) {
     if (currentScreen != SCREEN_MAIN) return;
 
     const char* stationName = mainStationName();
-    const char* artist = trackArtist[0] ? trackArtist : (sdPlaybackActive ? "" : "Unknown");
+    char artist[sizeof(artistMarquee.text)];
+    formatTrackCredit(artist);
     const char* title = sdPlaybackActive ? "" :
         trackTitle[0] ? trackTitle : "Waiting for track info";
 
@@ -1071,11 +1123,11 @@ void drawVolumeButton() {
 
 void drawVolumeLevel() {
     if (currentScreen != SCREEN_MAIN || !volumePanelOpen) return;
-    const int level = radioAudio.getVolume();
-    const int limit = radioAudio.getVolumeSteps();
+    const int level = playbackState.volume;
+    const int limit = playbackState.volumeSteps;
     const int knobX = VOLUME_TRACK_LEFT + level * (VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT) / limit;
     char label[24];
-    snprintf(label, sizeof(label), "%d / %d%s", level, limit, radioAudio.getMute() ? " (muted)" : "");
+    snprintf(label, sizeof(label), "%d / %d%s", level, limit, playbackState.muted ? " (muted)" : "");
     display.fillRect(VOLUME_TRACK_LEFT - 7, VOLUME_TRACK_Y - 30,
                      VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 15, 40, 0x1929);
     display.setTextColor(TFT_WHITE, 0x1929);
@@ -1089,8 +1141,8 @@ void drawVolumeLevel() {
 void saveStationVolumesIfDue(uint32_t now);
 
 void setPlayerVolume(uint8_t level) {
-    if (level == radioAudio.getVolume()) return;
-    radioAudio.setVolume(level);
+    if (level == playbackState.volume) return;
+    runPlayerCommand([level](Audio& audio) { audio.setVolume(level); });
     if (!sdPlaybackActive && requestedStationIndex < radioStationCount) {
         radioStations[requestedStationIndex].volume = level;
         stationVolumesDirty = true;
@@ -1115,7 +1167,8 @@ void drawMainScreen() {
     display.setTextColor(TFT_WHITE, TFT_BLACK);
 
     const char* stationName = mainStationName();
-    const char* artist = trackArtist[0] ? trackArtist : (sdPlaybackActive ? "" : "Unknown");
+    char artist[sizeof(artistMarquee.text)];
+    formatTrackCredit(artist);
     const char* title = sdPlaybackActive ? "" :
         trackTitle[0] ? trackTitle : "Waiting for track info";
     const uint32_t now = millis();
@@ -1533,6 +1586,37 @@ uint32_t readLittleEndian32(const uint8_t* data) {
            (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
 }
 
+SdPcmFormat readFlacPcmFormat(const char* path) {
+    File file = SD.open(path, FILE_READ);
+    // The first metadata block is STREAMINFO. Its packed audio fields start
+    // ten bytes into the block payload.
+    uint8_t header[26];
+    if (!file || !readSdBytes(file, 0, header, sizeof(header))) return {};
+    if (memcmp(header, "ID3", 3) == 0) {
+        uint32_t tagSize;
+        if (!readSynchsafe32(header + 6, tagSize) ||
+            !readSdBytes(file, 10 + tagSize, header, sizeof(header))) return {};
+    }
+    if (memcmp(header, "fLaC", 4) != 0 || (readBigEndian32(header + 4) & 0x7fffffff) != 34) {
+        return {};
+    }
+    const uint32_t fields = readBigEndian32(header + 18);
+    const uint32_t sampleRate = fields >> 12;
+    const unsigned channels = ((fields >> 9) & 7) + 1;
+    const uint8_t bitDepth = ((fields >> 4) & 31) + 1;
+    const uint64_t samples = (uint64_t(fields & 15) << 32) | readBigEndian32(header + 22);
+    if (samples) {
+        // Count decoded PCM in 32-bit words, matching the ALAC adapter.
+        Serial.printf("[FLAC] %lu Hz %u-bit, %u ch, %llu PCM bytes\n",
+                      static_cast<unsigned long>(sampleRate), unsigned(bitDepth), channels,
+                      static_cast<unsigned long long>(samples * channels * sizeof(int32_t)));
+    } else {
+        Serial.printf("[FLAC] %lu Hz %u-bit, %u ch, PCM byte count unavailable\n",
+                      static_cast<unsigned long>(sampleRate), unsigned(bitDepth), channels);
+    }
+    return {sampleRate, bitDepth};
+}
+
 bool findFlacArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size) {
     uint32_t pos = 4;
     while (end - pos >= 4) {
@@ -1785,6 +1869,51 @@ bool findWaveArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size)
     return false;
 }
 
+bool readCafText(File& file, uint32_t end, char* text, size_t capacity) {
+    size_t length = 0;
+    while (file.position() < end) {
+        const int c = file.read();
+        if (c < 0) break;
+        if (!c) {
+            text[length] = '\0';
+            return true;
+        }
+        if (length + 1 < capacity) text[length++] = static_cast<char>(c);
+    }
+    return false;
+}
+
+void readCafTrackTags(File& file, uint32_t end) {
+    uint32_t pos = 8;
+    while (end - pos >= 12) {
+        uint8_t chunk[12];
+        if (!readSdBytes(file, pos, chunk, sizeof(chunk))) return;
+        pos += sizeof(chunk);
+        const uint32_t size = readBigEndian32(chunk + 8);
+        if (readBigEndian32(chunk + 4) || size > end - pos) return;
+        const uint32_t limit = pos + size;
+        if (memcmp(chunk, "info", 4) == 0 && size >= 4) {
+            uint8_t count[4];
+            if (file.read(count, sizeof(count)) != sizeof(count)) return;
+            const uint32_t entries = readBigEndian32(count);
+            for (uint32_t i = 0; i < entries; ++i) {
+                char key[16];
+                char value[sizeof(trackAlbum)];
+                if (!readCafText(file, limit, key, sizeof(key)) ||
+                    !readCafText(file, limit, value, sizeof(value))) return;
+                if (strcasecmp(key, "album") == 0) strlcpy(trackAlbum, value, sizeof(trackAlbum));
+                else if (strcasecmp(key, "artist") == 0 || strcasecmp(key, "author") == 0) {
+                    strlcpy(trackArtist, value, sizeof(trackArtist));
+                } else if (strcasecmp(key, "title") == 0) {
+                    strlcpy(trackTitle, value, sizeof(trackTitle));
+                }
+            }
+            return;
+        }
+        pos = limit;
+    }
+}
+
 bool prepareSdArtwork(const char* path) {
     sdArtworkAvailable = false;
     sdArtworkPath[0] = '\0';
@@ -1805,6 +1934,9 @@ bool prepareSdArtwork(const char* path) {
         readMp4TrackText(audioFile, end, "\xA9" "ART", trackArtist, sizeof(trackArtist));
         if (!trackArtist[0])
             readMp4TrackText(audioFile, end, "\xA9" "art", trackArtist, sizeof(trackArtist));
+        readMp4TrackText(audioFile, end, "\xA9" "alb", trackAlbum, sizeof(trackAlbum));
+    } else if (sdAlacPlayback && memcmp(header, "caff", 4) == 0) {
+        readCafTrackTags(audioFile, end);
     }
     if (!radioIconCacheReady) return false;
 
@@ -2408,9 +2540,9 @@ void handleGetSdListing() {
     JsonDocument document;
     document["mounted"] = sdCardReady;
     document["path"] = path;
-    document["cardBytes"] = sdCardReady ? SD.cardSize() : 0;
-    const uint64_t totalBytes = sdCardReady ? SD.totalBytes() : 0;
-    const uint64_t usedBytes = sdCardReady ? SD.usedBytes() : 0;
+    document["cardBytes"] = sdCardBytes;
+    const uint64_t totalBytes = sdTotalBytes;
+    const uint64_t usedBytes = sdUsedBytes;
     document["filesystemBytes"] = totalBytes;
     document["usedBytes"] = usedBytes;
     document["freeBytes"] = totalBytes > usedBytes ? totalBytes - usedBytes : 0;
@@ -2515,6 +2647,27 @@ void handlePlaySdFile() {
     sendPlayerState();
 }
 
+void sendPlaybackArtwork(File& file, const char* contentType) {
+    constexpr size_t blockSize = 16 * 1024;
+    std::unique_ptr<uint8_t, decltype(&free)> block(static_cast<uint8_t*>(ps_malloc(blockSize)), &free);
+    if (!block) {
+        radioWebServer.streamFile(file, contentType);
+        return;
+    }
+
+    size_t remaining = file.size();
+    radioWebServer.setContentLength(remaining);
+    radioWebServer.send(200, contentType, "");
+    auto& client = radioWebServer.client();
+    while (remaining) {
+        const size_t requested = std::min(remaining, blockSize);
+        const size_t count = file.read(block.get(), requested);
+        if (count != requested || client.write(block.get(), count) != count) break;
+        remaining -= count;
+    }
+    if (remaining) client.stop();
+}
+
 void handleGetSdArtwork() {
     if (!sdPlaybackActive || !sdArtworkAvailable || !sdArtworkPath[0]) {
         sendJsonError(404, "No SD track artwork is available");
@@ -2530,18 +2683,17 @@ void handleGetSdArtwork() {
     const char* contentType = strstr(sdArtworkPath, ".jpg")
         ? "image/jpeg" : "image/png";
     radioWebServer.sendHeader("Cache-Control", "no-store");
-    radioWebServer.streamFile(file, contentType);
-    file.close();
+    sendPlaybackArtwork(file, contentType);
 }
 
 uint32_t sdTrackDuration() {
-    return sdAlacPlayback ? alacSdDuration() : radioAudio.getAudioFileDuration();
+    return sdAlacPlayback ? playbackState.alacDuration : playbackState.duration;
 }
 
 bool sdTrackCanSeek() {
-    return sdPlaybackActive && radioAudio.isRunning() && sdTrackDuration() > 1 &&
-           (sdAlacPlayback ? alacSdCanSeek() :
-            radioAudio.getBitRate() > 0 && radioAudio.getAudioFilePosition() > 0);
+    return sdPlaybackActive && playbackState.running && sdTrackDuration() > 1 &&
+           (sdAlacPlayback ? playbackState.alacCanSeek :
+            playbackState.bitrate > 0 && playbackState.filePosition > 0);
 }
 
 void sendPlayerState() {
@@ -2553,6 +2705,7 @@ void sendPlayerState() {
             : 0U;
     document["stationName"] = mainStationName();
     document["artist"] = trackArtist;
+    document["album"] = sdPlaybackActive ? trackAlbum : "";
     document["title"] = trackTitle;
     document["status"] = radioStatus;
     document["codec"] = codecBadgeText;
@@ -2562,17 +2715,17 @@ void sendPlayerState() {
     if (sdPlaybackActive) {
         document["sdPlaybackId"] = sdPlaybackId;
         document["durationSeconds"] = sdTrackDuration();
-        document["elapsedSeconds"] = sdPlaybackOffset + radioAudio.getAudioCurrentTime();
+        document["elapsedSeconds"] = sdPlaybackOffset + playbackState.elapsed;
         document["seekable"] = sdTrackCanSeek();
-        document["sampleRate"] = radioAudio.getSampleRate();
+        document["sampleRate"] = playbackState.sampleRate;
     }
     document["sdArtworkAvailable"] =
         sdPlaybackActive && sdArtworkAvailable;
     document["sdArtworkVersion"] = sdArtworkVersion;
     document["stopped"] = radioPlaybackStopped;
-    document["muted"] = radioAudio.getMute();
-    document["volume"] = radioAudio.getVolume();
-    document["volumeMax"] = radioAudio.getVolumeSteps();
+    document["muted"] = playbackState.muted;
+    document["volume"] = playbackState.volume;
+    document["volumeMax"] = playbackState.volumeSteps;
     document["wifiConnected"] = wifiConnected;
     String response;
     serializeJson(document, response);
@@ -2626,17 +2779,12 @@ void handlePlayerControl() {
         radioPlaybackStopped = false;
         selectRadio(stationIndex);
     } else if (strcmp(action, "stop") == 0) {
-        const bool wasPlayingFromSd = sdPlaybackActive;
-        radioPlaybackStopped = true;
         selectedStationIndex = -1;
+        radioPlaybackScreenPending = false;
         lastRadioAttempt = millis();
-        if (audioInitialized) radioAudio.stopSong();
-        if (wasPlayingFromSd) {
-            finishSdPlayback("Playback stopped");
-        } else {
-            resetCodecBadge();
-            setRadioStatus("Playback stopped");
-        }
+        streamStationName[0] = '\0';
+        finishSdPlayback("Playback stopped", false);
+        webPlaybackStopPending = true;
     } else if (strcmp(action, "seek") == 0) {
         if (!document["seconds"].is<uint32_t>() ||
             !document["sdPlaybackId"].is<uint32_t>()) {
@@ -2655,7 +2803,11 @@ void handlePlayerControl() {
         }
         if (sdAlacPlayback) {
             const char* error = nullptr;
-            if (!connectAlacSd(radioAudio, sdPlaybackPath, false, error, seconds)) {
+            bool accepted = false;
+            runPlayerCommand([&](Audio& audio) {
+                accepted = connectAlacSd(audio, sdPlaybackPath, false, error, seconds);
+            });
+            if (!accepted) {
                 sendJsonError(409, error ? error : "Could not seek in the ALAC track");
                 return;
             }
@@ -2663,10 +2815,13 @@ void handlePlayerControl() {
             sdPlaybackStartedAt = millis();
         } else {
             // The library multiplies its bitrate and seconds as 32-bit values.
-            const uint32_t bitrate = radioAudio.getBitRate();
-            const bool accepted = seconds <= UINT16_MAX && uint64_t(bitrate) * seconds <= UINT32_MAX
-                ? radioAudio.setAudioPlayTime(seconds)
-                : radioAudio.setAudioFilePosition(uint64_t(radioAudio.getFileSize()) * seconds / duration);
+            const uint32_t bitrate = playbackState.bitrate;
+            bool accepted = false;
+            runPlayerCommand([&](Audio& audio) {
+                accepted = seconds <= UINT16_MAX && uint64_t(bitrate) * seconds <= UINT32_MAX
+                    ? audio.setAudioPlayTime(seconds)
+                    : audio.setAudioFilePosition(uint64_t(audio.getFileSize()) * seconds / duration);
+            });
             if (!accepted) {
                 sendJsonError(409, "Could not seek in this SD track");
                 return;
@@ -2677,11 +2832,12 @@ void handlePlayerControl() {
             sendJsonError(400, "Expected a muted boolean");
             return;
         }
-        radioAudio.setMute(document["muted"].as<bool>());
+        const bool muted = document["muted"].as<bool>();
+        runPlayerCommand([muted](Audio& audio) { audio.setMute(muted); });
         drawVolumeLevel();
     } else if (strcmp(action, "volume") == 0) {
         if (!document["volume"].is<uint8_t>() ||
-            document["volume"].as<uint8_t>() > radioAudio.getVolumeSteps()) {
+            document["volume"].as<uint8_t>() > playbackState.volumeSteps) {
             sendJsonError(400, "Volume must be an integer within the player range");
             return;
         }
@@ -2816,7 +2972,7 @@ void handleSaveRadioStations() {
         strcmp(oldSelectedUrl, radioStations[selectedIndex].url) != 0) {
         resetCodecBadge();
         if (audioInitialized && selectedStationIndex >= 0) {
-            radioAudio.stopSong();
+            stopPlayerAudio();
         }
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
@@ -2874,26 +3030,7 @@ void handleGetStationIcon() {
     radioWebServer.sendHeader("Cache-Control", currentVersion
         ? "private, max-age=31536000, immutable" : "no-store");
 
-    // The framework streams files in 1360-byte writes. Batch flash reads and
-    // socket writes for large existing uploads without buffering an entire file.
-    constexpr size_t blockSize = 16 * 1024;
-    std::unique_ptr<uint8_t, decltype(&free)> block(static_cast<uint8_t*>(ps_malloc(blockSize)), &free);
-    if (!block) {
-        radioWebServer.streamFile(file, contentType);
-        return;
-    }
-    size_t remaining = file.size();
-    radioWebServer.setContentLength(remaining);
-    radioWebServer.send(200, contentType, "");
-    while (remaining) {
-        const size_t requested = std::min(remaining, blockSize);
-        const size_t n = file.read(block.get(), requested);
-        if (!n || n > requested || radioWebServer.client().write(block.get(), n) != n) {
-            radioWebServer.client().stop();
-            return;
-        }
-        remaining -= n;
-    }
+    sendPlaybackArtwork(file, contentType);
 }
 
 void setIconUploadError(const char* message) {
@@ -3310,7 +3447,7 @@ bool startWiFiProvisioning() {
     pendingStationNameUpdate = false;
     pendingStreamTitleUpdate = false;
     portEXIT_CRITICAL(&audioInfoMux);
-    if (audioInitialized) radioAudio.stopSong();
+    if (audioInitialized) stopPlayerAudio();
     setRadioStatus("Wi-Fi setup mode");
 
     DIAGNOSTICS_LOG(Serial.printf("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID));
@@ -4157,7 +4294,8 @@ void selectRadio(size_t stationIndex) {
         return;
     }
     if (audioInitialized) {
-        radioAudio.setVolume(radioStations[stationIndex].volume);
+        const uint8_t volume = radioStations[stationIndex].volume;
+        runPlayerCommand([volume](Audio& audio) { audio.setVolume(volume); });
         drawVolumeLevel();
     }
 
@@ -4177,7 +4315,7 @@ void selectRadio(size_t stationIndex) {
 
     // Closing the previous stream can block. Show the selection first,
     // then discard any metadata the old stream delivered during the switch.
-    if (audioInitialized) radioAudio.stopSong();
+    if (audioInitialized) stopPlayerAudio();
     portENTER_CRITICAL(&audioInfoMux);
     pendingStationNameUpdate = false;
     pendingStreamTitleUpdate = false;
@@ -4343,7 +4481,7 @@ void updateTouch() {
             volumeDragging = true;
             const int width = VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT;
             const int offset = constrain(static_cast<int>(x) - VOLUME_TRACK_LEFT, 0, width);
-            setPlayerVolume((offset * radioAudio.getVolumeSteps() + width / 2) / width);
+            setPlayerVolume((offset * playbackState.volumeSteps + width / 2) / width);
         } else {
             menuIgnoreTouchUntilRelease = true;
         }
@@ -4653,17 +4791,17 @@ void updateWiFi() {
             if (!wifiAPActive) {
                 startNetworkClock();
                 lastRadioAttempt = 0;
-                if (requestedStationIndex == NO_STATION && audioInitialized) {
+                if (!sdPlaybackActive && requestedStationIndex == NO_STATION && audioInitialized) {
                     setRadioStatus(radioStationCount ? "Select a station" : "No radios configured");
                 }
             }
 
-        } else {
+        } else if (!sdPlaybackActive) {
             DIAGNOSTICS_LOG(Serial.println("[WiFi] Connection lost"));
             DIAGNOSTICS_LOG(Serial.println("[NTP] Waiting for Wi-Fi to reconnect"));
             lastRadioAttempt = 0;
             if (audioInitialized) {
-                radioAudio.stopSong();
+                stopPlayerAudio();
             }
             selectedStationIndex = -1;
             radioPlaybackScreenPending = true;
@@ -4703,24 +4841,29 @@ void updateWiFi() {
 // AUDIO INITIALIZATION
 // ==========================================
 bool initAudio() {
-    Audio::audio_info_callback = onAudioInfo;
-    // No tone controls are configured. Skip the flat EQ on the PCM output path.
-    radioAudio.settings.IIR_FILTER = false;
-    // Give native-rate playback more time to absorb a FLAC decode burst.
-    radioAudio.settings.DMA_FRAME_NUM = 384;
-    audioInitialized = radioAudio.setPinout(
-        PIN_BCLK,
-        PIN_LRCK,
-        PIN_SDATA,
-        PIN_MCLK
-    );
+    if (!startAudioPlaybackTask()) {
+        Serial.println("[Audio] Could not start playback task");
+        setRadioStatus("Audio task initialization failed");
+        return false;
+    }
+    bool initialized = false;
+    runAudioCommand([&initialized](Audio& audio) {
+        Audio::audio_info_callback = onAudioInfo;
+        audio.settings.IIR_FILTER = false;
+        // 480 stereo frames fit in one DMA descriptor at 32 bits per slot.
+        // Sixteen descriptors give native 96 kHz playback about 80 ms.
+        audio.settings.DMA_FRAME_NUM = 480;
+        initialized = audio.setPinout(PIN_BCLK, PIN_LRCK, PIN_SDATA, PIN_MCLK);
+        if (initialized) {
+            audio.setAudioTaskCore(1);
+            audio.setOutputSampleRate(Audio::SR_48000);
+            audio.setVolume(15);
+        }
+    });
+    audioInitialized = initialized;
+    playbackState = audioPlaybackState();
 
     if (audioInitialized) {
-        // The high-priority Wi-Fi tasks run on core 0. The audio task can
-        // preempt the lower-priority Arduino loop on core 1.
-        radioAudio.setAudioTaskCore(1);
-        radioAudio.setOutputSampleRate(Audio::SR_48000);
-        radioAudio.setVolume(15);
         DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialized"));
         setRadioStatus("I2S ready; waiting for WiFi");
 
@@ -4740,9 +4883,14 @@ void initSdCard() {
     for (const uint32_t frequency : {20000000u, 10000000u, 4000000u}) {
         if (!SD.begin(PIN_SD_CS, SPI, frequency)) continue;
         sdCardReady = true;
+        // The firmware only reads this card. Cache the FAT free-space scan
+        // before playback so directory requests never hold up SD refills.
+        sdCardBytes = SD.cardSize();
+        sdTotalBytes = SD.totalBytes();
+        sdUsedBytes = SD.usedBytes();
         Serial.printf("[SD] Mounted at %lu MHz; card capacity is %llu MiB\n",
                       static_cast<unsigned long>(frequency / 1000000),
-                      static_cast<unsigned long long>(SD.cardSize() / (1024 * 1024)));
+                      static_cast<unsigned long long>(sdCardBytes / (1024 * 1024)));
         return;
     }
     Serial.println("[SD] Mount failed; check the card and SPI wiring");
@@ -4761,6 +4909,7 @@ bool playSdFile(const char* path) {
     resetCodecBadge();
     streamStationName[0] = '\0';
     trackArtist[0] = '\0';
+    trackAlbum[0] = '\0';
     trackTitle[0] = '\0';
     portENTER_CRITICAL(&audioInfoMux);
     pendingStationNameUpdate = false;
@@ -4768,27 +4917,37 @@ bool playSdFile(const char* path) {
     portEXIT_CRITICAL(&audioInfoMux);
     setRadioStatus("Opening SD audio file");
 
-    radioAudio.stopSong();
+    stopPlayerAudio();
     portENTER_CRITICAL(&audioInfoMux);
     pendingSdTitle[0] = '\0';
     pendingSdArtist[0] = '\0';
+    pendingSdAlbum[0] = '\0';
     portEXIT_CRITICAL(&audioInfoMux);
     String suffix(path);
     suffix.toLowerCase();
+    const bool flac = suffix.endsWith(".flac");
     const bool m4a = suffix.endsWith(".m4a");
     const bool mayBeAlac = m4a || suffix.endsWith(".alac") || suffix.endsWith(".caf");
     const char *error = nullptr;
-    sdAlacPlayback = mayBeAlac && connectAlacSd(radioAudio, path, m4a, error);
-    if (!sdAlacPlayback) {
-        radioAudio.setOutputSampleRate(suffix.endsWith(".flac") ? Audio::SR_ORIGIN : Audio::SR_48000);
-        if (!error && !radioAudio.connecttoFS(SD, path)) error = "Could not open SD audio file";
-    }
+    bool openedAlac = false;
+    runPlayerCommand([&](Audio& audio) {
+        openedAlac = mayBeAlac && connectAlacSd(audio, path, m4a, error);
+        if (!openedAlac && !error) {
+            audio.setOutputSampleRate(flac ? Audio::SR_ORIGIN : Audio::SR_48000);
+            if (!audio.connecttoFS(SD, path)) error = "Could not open SD audio file";
+        }
+        // Metadata and cover staging can read SD and write flash. Finish
+        // those startup operations before feeding the new track.
+        if (!error) setAudioFeeding(false);
+    });
+    sdAlacPlayback = openedAlac;
     if (error) {
-        radioPlaybackStopped = true;
-        setRadioStatus(error);
-        drawMainScreen();
+        finishSdPlayback(error);
         return false;
     }
+    sdPcmFormat = {};
+    if (sdAlacPlayback) sdPcmFormat = playbackState.alacFormat;
+    else if (flac) sdPcmFormat = readFlacPcmFormat(path);
     strlcpy(sdPlaybackPath, path, sizeof(sdPlaybackPath));
     const char* fileName = strrchr(path, '/');
     strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
@@ -4796,12 +4955,14 @@ bool playSdFile(const char* path) {
     prepareSdArtwork(path);
     ++sdPlaybackId;
     sdPlaybackOffset = 0;
+    sdDmaBacklogStart = playbackState.dmaBacklogRecoveries;
     sdPlaybackActive = true;
     radioPlaybackScreenPending = false;
     setRadioStatus("Playing from SD card");
     drawMainScreen();
 
     sdPlaybackStartedAt = millis();
+    runPlayerCommand([](Audio&) { setAudioFeeding(true); });
     return true;
 }
 
@@ -4809,18 +4970,17 @@ void updateRadio() {
     saveStationVolumesIfDue(millis());
     if (!audioInitialized) return;
 
-    radioAudio.loop();
-    if (sdPlaybackActive && sdAlacPlayback && alacSdReadFailed()) {
-        radioAudio.stopSong();
+    if (sdPlaybackActive && sdAlacPlayback && playbackState.alacReadFailed) {
+        stopPlayerAudio();
         finishSdPlayback("ALAC packet read or decode failed");
     }
     updateAudioMetadata();
     const uint32_t now = millis();
-    if (sdPlaybackActive && !radioAudio.isRunning() &&
+    if (sdPlaybackActive && !playbackState.running &&
         now - sdPlaybackStartedAt >= 2000) {
         finishSdPlayback("SD playback finished");
     }
-    if (wifiConnected && selectedStationIndex >= 0 && !radioAudio.isRunning()) {
+    if (wifiConnected && selectedStationIndex >= 0 && !playbackState.running) {
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
         lastRadioAttempt = now;
@@ -4840,9 +5000,14 @@ void updateRadio() {
         lastRadioAttempt = now;
         setRadioStatus("Connecting to radio");
 
-        radioAudio.setOutputSampleRate(Audio::SR_48000);
         sdAlacPlayback = false;
-        if (radioAudio.connecttohost(radioStations[requestedStationIndex].url)) {
+        const char* url = radioStations[requestedStationIndex].url;
+        bool connected = false;
+        runPlayerCommand([&](Audio& audio) {
+            audio.setOutputSampleRate(Audio::SR_48000);
+            connected = audio.connecttohost(url);
+        });
+        if (connected) {
             selectedStationIndex = requestedStationIndex;
             DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",
                           radioStations[requestedStationIndex].name));
@@ -4989,6 +5154,7 @@ void printFlashUsage() {
 void loop() {
 
     uint32_t now = millis();
+    playbackState = audioPlaybackState();
 
     // Touch: cycle through the available screens
     updateTouch();
@@ -5003,6 +5169,15 @@ void loop() {
         wifiDnsServer.processNextRequest();
     }
     radioWebServer.handleClient();
+    if (webPlaybackStopPending) {
+        webPlaybackStopPending = false;
+        if (audioInitialized) stopPlayerAudio();
+        portENTER_CRITICAL(&audioInfoMux);
+        pendingStationNameUpdate = false;
+        pendingStreamTitleUpdate = false;
+        portEXIT_CRITICAL(&audioInfoMux);
+        if (currentScreen == SCREEN_MAIN) drawMenuScreen();
+    }
     refreshFirmwareUpdateDisplay();
     if (deviceHostnameRestartAt &&
         static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
@@ -5040,6 +5215,14 @@ void loop() {
                          ESP.getMinFreePsram(), ESP.getMaxAllocPsram());
         Serial.println();
         printFlashUsage();
+
+        if (sdPlaybackActive) {
+            Serial.printf("[Audio SD] %lu Hz, input %lu/%lu KiB, DMA backlog recoveries %lu\n",
+                          static_cast<unsigned long>(playbackState.sampleRate),
+                          static_cast<unsigned long>(playbackState.bufferFilled / 1024),
+                          static_cast<unsigned long>(playbackState.bufferCapacity / 1024),
+                          static_cast<unsigned long>(playbackState.dmaBacklogRecoveries - sdDmaBacklogStart));
+        }
 
         if (wifiConnected) {
             Serial.printf(
