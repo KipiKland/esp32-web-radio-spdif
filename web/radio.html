@@ -39,6 +39,10 @@ button:disabled{opacity:.6}
 #status{min-height:1.5em;color:var(--coral)}
 #hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:var(--coral)}
 #serialDiagnostics{width:auto;min-height:0}
+dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
+dialog.update-modal::backdrop{background:#000b}
+dialog.update-modal h2{margin-bottom:.75rem}
+dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 /* shared-tabs */
 @media(max-width:800px){
   body{padding:max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
@@ -91,6 +95,7 @@ button:disabled{opacity:.6}
     <button id="checkUpdates" class="secondary" type="button">Check for updates</button>
     <button id="installUpdate" type="button" hidden>Install update</button>
   </div>
+  <p id="currentFirmware" role="status">Installed firmware: loading…</p>
   <div id="updateStatus" role="status" aria-live="polite">Checking update status…</div>
 </div>
 <div class="panel">
@@ -120,21 +125,37 @@ button:disabled{opacity:.6}
 <h2>Radios</h2>
 <p>Manage up to 64 radios. Choose a JPEG or PNG icon (up to 256 KiB). Large images are resized to fit 192 × 192 pixels when that reduces the upload.</p>
 <p>Drag a row by its handle or use the Up and Down buttons. Select Save radios to apply the order on the radio.</p>
+<p>Export or restore a complete radio backup (.bak), including station names, stream URLs, volume, and JPEG/PNG artwork. This versioned radio backup can be restored here; older station-only JSON backups are also supported.</p>
 <fieldset id="stationEditor" aria-label="Radio stations" disabled>
 <div id="stations"></div>
 <div class="actions">
   <button id="add" class="secondary" type="button">Add radio</button>
   <button id="save" type="button">Save radios and upload icons</button>
   <button id="optimizeIcons" class="secondary" type="button" aria-describedby="optimizeHint">Optimize saved icons</button>
+  <button id="exportStations" class="secondary" type="button" disabled>Export radio backup (.bak)</button>
+  <button id="importStations" class="secondary" type="button" disabled>Restore radio backup</button>
+  <input id="stationBackupFile" type="file" accept=".bak,.json,application/octet-stream,application/json" hidden>
 </div>
 <p id="optimizeHint">Optimize replaces oversized icons already on the radio with smaller copies. Keep the originals on your computer if you need them.</p>
 </fieldset>
 <button id="retryStations" class="secondary" type="button" hidden>Reload station list</button>
-<div id="status" role="status">Loading stations…</div>
+<div id="status" role="status">Station controls load when you scroll to them.</div>
+<dialog id="firmwareUpdateModal" class="update-modal" aria-labelledby="firmwareModalTitle">
+  <h2 id="firmwareModalTitle">Firmware update in progress</h2>
+  <p id="firmwareModalMessage">Playback is stopped. Keep the radio powered on.</p>
+  <progress id="firmwareProgress" max="100" value="0"></progress>
+  <p id="firmwareProgressText">Preparing update…</p>
+</dialog>
 <script>
 const list=document.querySelector("#stations"),status=document.querySelector("#status");
 const stationEditor=document.querySelector("#stationEditor");
 const retryStations=document.querySelector("#retryStations");
+const exportStationsButton=document.querySelector("#exportStations");
+const importStationsButton=document.querySelector("#importStations");
+const stationBackupFile=document.querySelector("#stationBackupFile");
+const RADIO_BACKUP_MAGIC="ERADBAK1";
+const MAX_RADIO_BACKUP_BYTES=6*1024*1024;
+const MAX_STATION_ICON_BYTES=256*1024;
 const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
   entries.forEach(entry=>{
     if(!entry.isIntersecting)return;
@@ -145,21 +166,41 @@ const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new Int
   });
 },{rootMargin:"120px 0px"});
 let savedStationsJson;
+let loadedStations=[];
+let updatePollTimer=null;
+let firmwareUpdateActive=false;
 const hostnameInput=document.querySelector("#deviceHostname");
 const hostnameStatus=document.querySelector("#hostnameStatus");
 const checkUpdatesButton=document.querySelector("#checkUpdates");
 const installUpdateButton=document.querySelector("#installUpdate");
 const updateStatus=document.querySelector("#updateStatus");
+const currentFirmware=document.querySelector("#currentFirmware");
+const firmwareUpdateModal=document.querySelector("#firmwareUpdateModal");
+const firmwareModalMessage=document.querySelector("#firmwareModalMessage");
+const firmwareProgress=document.querySelector("#firmwareProgress");
+const firmwareProgressText=document.querySelector("#firmwareProgressText");
 const diagnosticsToggle=document.querySelector("#serialDiagnostics");
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const timeStatus=document.querySelector("#timeStatus");
 function renderFirmwareUpdate(result){
+  firmwareUpdateActive=result.state==="installing"||result.state==="checking";
+  currentFirmware.textContent=`Installed firmware: ${result.currentVersion} (released ${result.currentReleaseDate}).`;
   checkUpdatesButton.disabled=result.state==="checking"||result.state==="installing";
   installUpdateButton.hidden=!result.updateAvailable;
   installUpdateButton.disabled=result.state==="installing";
   updateStatus.textContent=result.state==="available"
-    ?`Version ${result.latestVersion} is available. Install it to flash and restart the radio.`
-    :result.message;
+    ?`Version ${result.latestVersion}${result.latestReleaseDate?` (released ${result.latestReleaseDate})`:""} is available. Install it to flash and restart the radio.`
+    :result.state==="upToDate"
+      ?`Firmware is up to date (${result.latestVersion}, released ${result.latestReleaseDate}).`
+      :result.message;
+  if(result.state==="installing"){
+    firmwareModalMessage.textContent="Playback is stopped. Keep the radio powered on; controls are disabled until the update finishes.";
+    firmwareProgress.value=result.progress||0;
+    firmwareProgressText.textContent=`Downloading and writing firmware: ${result.progress||0}%`;
+    if(!firmwareUpdateModal.open)firmwareUpdateModal.showModal();
+  }else if(firmwareUpdateModal.open){
+    firmwareUpdateModal.close();
+  }
 }
 async function loadFirmwareUpdate(){
   const response=await fetch("/api/updates",{cache:"no-store"});
@@ -175,6 +216,7 @@ checkUpdatesButton.onclick=async()=>{
     const result=await response.json();
     if(!response.ok)throw new Error(result.error||"Could not check for updates");
     await loadFirmwareUpdate();
+    scheduleFirmwarePoll(1000);
   }catch(error){
     updateStatus.textContent=error.message;
     checkUpdatesButton.disabled=false;
@@ -184,21 +226,45 @@ installUpdateButton.onclick=async()=>{
   if(!window.confirm("Install this firmware update and restart the radio?"))return;
   installUpdateButton.disabled=true;
   checkUpdatesButton.disabled=true;
-  updateStatus.textContent="Starting firmware update…";
+  firmwareUpdateActive=true;
+  let requestAccepted=false;
+  firmwareModalMessage.textContent="Stopping playback and starting the update. Keep the radio powered on.";
+  firmwareProgress.value=0;
+  firmwareProgressText.textContent="Preparing update…";
+  if(!firmwareUpdateModal.open)firmwareUpdateModal.showModal();
   try{
     const response=await fetch("/api/updates/install",{method:"POST"});
     const result=await response.json();
     if(!response.ok)throw new Error(result.error||"Could not start firmware update");
+    requestAccepted=true;
     await loadFirmwareUpdate();
+    scheduleFirmwarePoll(1000);
   }catch(error){
     updateStatus.textContent=error.message;
-    installUpdateButton.disabled=false;
-    checkUpdatesButton.disabled=false;
+    if(!requestAccepted){
+      firmwareUpdateActive=false;
+      installUpdateButton.disabled=false;
+      checkUpdatesButton.disabled=false;
+      if(firmwareUpdateModal.open)firmwareUpdateModal.close();
+    }else{
+      scheduleFirmwarePoll(1000);
+    }
   }
 };
-setInterval(()=>{
-  loadFirmwareUpdate().catch(error=>{updateStatus.textContent=error.message;});
-},15000);
+firmwareUpdateModal.addEventListener("cancel",event=>event.preventDefault());
+function scheduleFirmwarePoll(delay){
+  clearTimeout(updatePollTimer);
+  updatePollTimer=setTimeout(async()=>{
+    if(!document.hidden){
+      try{await loadFirmwareUpdate();}
+      catch(error){updateStatus.textContent=error.message;}
+    }
+    scheduleFirmwarePoll(firmwareUpdateActive?1000:30000);
+  },delay);
+}
+document.addEventListener("visibilitychange",()=>{
+  if(!document.hidden)scheduleFirmwarePoll(100);
+});
 function makeInput(className,value,placeholder){
   const input=document.createElement("input");
   input.className=className;
@@ -304,6 +370,7 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   const row=document.createElement("section");
   row.className="station-row";
   row.dataset.id=station.id||0;
+  row.dataset.volume=Number.isInteger(station.volume)?String(station.volume):"";
   const number=document.createElement("span");
   number.className="station-number";
   number.textContent=String(list.children.length+1);
@@ -334,6 +401,8 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
 }
 async function loadStations(){
   stationEditor.disabled=true;
+  exportStationsButton.disabled=true;
+  importStationsButton.disabled=true;
   retryStations.hidden=true;
   status.textContent="Loading stations…";
   try{
@@ -344,8 +413,11 @@ async function loadStations(){
     stationIconObserver?.disconnect();
     list.replaceChildren();
     data.stations.forEach(addRow);
-    savedStationsJson=JSON.stringify(data.stations.map(({id,name,url})=>({id,name,url})));
+    loadedStations=data.stations;
+    savedStationsJson=JSON.stringify(data.stations.map(({id,name,url,volume})=>({id,name,url,volume})));
     stationEditor.disabled=false;
+    exportStationsButton.disabled=false;
+    importStationsButton.disabled=false;
     status.textContent="";
   }catch(error){
     status.textContent=error.message;
@@ -353,6 +425,23 @@ async function loadStations(){
   }
 }
 retryStations.onclick=loadStations;
+let stationLoadStarted=false;
+function ensureStationsLoaded(){
+  if(stationLoadStarted)return;
+  stationLoadStarted=true;
+  loadStations();
+}
+if(typeof IntersectionObserver==="undefined"){
+  ensureStationsLoaded();
+}else{
+  const stationLoadObserver=new IntersectionObserver(entries=>{
+    if(entries.some(entry=>entry.isIntersecting)){
+      stationLoadObserver.disconnect();
+      ensureStationsLoaded();
+    }
+  },{rootMargin:"300px 0px"});
+  stationLoadObserver.observe(stationEditor);
+}
 async function loadDiagnostics(){
   const response=await fetch("/api/diagnostics",{cache:"no-store"});
   const result=await response.json();
@@ -474,8 +563,232 @@ async function uploadStationIcon(row,blob,filename,expectedVersion){
   const result=await response.json();
   if(!response.ok)throw new Error(result.error||"Icon upload failed");
   showStationIcon(row.querySelector(".station-icon"),row.dataset.id,result.iconVersion);
+  const savedStation=loadedStations.find(station=>station.id===Number(row.dataset.id));
+  if(savedStation){
+    savedStation.hasIcon=true;
+    savedStation.iconVersion=result.iconVersion;
+  }
   observeStationIcon(row);
 }
+async function createRadioBackup(){
+  const stations=[],artwork=[];
+  for(const station of loadedStations){
+    let icon=null;
+    if(station.hasIcon){
+      status.textContent="Backing up artwork for "+station.name+"…";
+      const response=await fetch(stationIconUrl(station.id,station.iconVersion));
+      if(!response.ok)throw new Error("Could not read artwork for "+station.name+".");
+      const blob=await response.blob();
+      const type=response.headers.get("Content-Type")||blob.type;
+      if(blob.size<1||blob.size>MAX_STATION_ICON_BYTES||
+         (type!=="image/jpeg"&&type!=="image/png")){
+        throw new Error("Artwork for "+station.name+" is not a supported JPEG or PNG.");
+      }
+      icon={type,length:blob.size};
+      artwork.push(blob);
+    }
+    stations.push({
+      name:station.name,
+      url:station.url,
+      volume:Number.isInteger(station.volume)?station.volume:15,
+      artwork:icon
+    });
+  }
+  const manifest=new TextEncoder().encode(JSON.stringify({
+    format:"esp32-web-radio-backup",
+    version:1,
+    stations
+  }));
+  const header=new Uint8Array(12);
+  header.set(new TextEncoder().encode(RADIO_BACKUP_MAGIC),0);
+  new DataView(header.buffer).setUint32(8,manifest.length,true);
+  return new Blob([header,manifest,...artwork],{type:"application/octet-stream"});
+}
+exportStationsButton.onclick=async()=>{
+  if(stationEditor.disabled)return;
+  stationEditor.disabled=true;
+  exportStationsButton.disabled=true;
+  importStationsButton.disabled=true;
+  try{
+    const blob=await createRadioBackup();
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement("a");
+    link.href=url;
+    link.download="esp32-radio-backup-"+new Date().toISOString().slice(0,10)+".bak";
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    status.textContent="Radio backup downloaded.";
+  }catch(error){
+    status.textContent=error.message;
+  }finally{
+    stationEditor.disabled=false;
+    exportStationsButton.disabled=false;
+    importStationsButton.disabled=false;
+  }
+};
+importStationsButton.onclick=()=>{
+  stationBackupFile.value="";
+  stationBackupFile.click();
+};
+function validateBackupStations(stations){
+  if(!Array.isArray(stations)||stations.length>64){
+    throw new Error("A backup can contain at most 64 stations.");
+  }
+  return stations.map(item=>{
+    if(!item||typeof item.name!=="string"||typeof item.url!=="string"){
+      throw new Error("Each backup station needs a name and stream URL.");
+    }
+    const name=item.name.trim(),url=item.url.trim();
+    const volume=item.volume===undefined?15:item.volume;
+    if(!name||name.length>47||url.length>=256||
+       !/^https?:\/\/.+/i.test(url)||!Number.isInteger(volume)||volume<0||volume>21){
+      throw new Error("A backup station has an invalid name, URL, or volume.");
+    }
+    return {name,url,volume,artwork:item.artwork||null};
+  });
+}
+async function parseRadioBackup(file){
+  if(file.size>MAX_RADIO_BACKUP_BYTES){
+    throw new Error("Radio backup exceeds the 6 MiB safety limit.");
+  }
+  const prefix=new Uint8Array(await file.slice(0,12).arrayBuffer());
+  const isBinary=prefix.length===12&&
+    RADIO_BACKUP_MAGIC.split("").every((character,index)=>prefix[index]===character.charCodeAt(0));
+  if(!isBinary){
+    if(file.size>32768)throw new Error("Station-only JSON backups must be 32 KiB or smaller.");
+    const legacy=JSON.parse(await file.text());
+    if(legacy.format!=="esp32-web-radio-stations"||legacy.version!==1){
+      throw new Error("Unsupported radio backup format.");
+    }
+    return {includesArtwork:false,stations:validateBackupStations(legacy.stations)};
+  }
+
+  const manifestLength=new DataView(prefix.buffer).getUint32(8,true);
+  const manifestEnd=12+manifestLength;
+  if(!manifestLength||manifestLength>65536||manifestEnd>file.size){
+    throw new Error("Invalid radio backup manifest length.");
+  }
+  let manifest;
+  try{
+    const manifestText=new TextDecoder("utf-8",{fatal:true})
+      .decode(await file.slice(12,manifestEnd).arrayBuffer());
+    manifest=JSON.parse(manifestText);
+  }catch(error){
+    throw new Error("Radio backup manifest is invalid.");
+  }
+  if(manifest.format!=="esp32-web-radio-backup"||manifest.version!==1){
+    throw new Error("Unsupported radio backup format.");
+  }
+  let offset=manifestEnd;
+  const stations=validateBackupStations(manifest.stations);
+  for(let index=0;index<stations.length;index++){
+    const station=stations[index];
+    const entry=manifest.stations[index];
+    if(entry.artwork===null)continue;
+    if(!entry.artwork||typeof entry.artwork!=="object"||Array.isArray(entry.artwork)){
+      throw new Error("Artwork data in the radio backup is invalid.");
+    }
+    const type=entry.artwork.type,length=entry.artwork.length;
+    if((type!=="image/jpeg"&&type!=="image/png")||
+       !Number.isInteger(length)||length<1||length>MAX_STATION_ICON_BYTES||
+       offset+length>file.size){
+      throw new Error("Artwork data in the radio backup is invalid.");
+    }
+    const blob=file.slice(offset,offset+length,type);
+    const signature=new Uint8Array(await blob.slice(0,8).arrayBuffer());
+    const validJpeg=type==="image/jpeg"&&signature.length>=3&&
+      signature[0]===0xFF&&signature[1]===0xD8&&signature[2]===0xFF;
+    const validPng=type==="image/png"&&signature.length===8&&
+      signature[0]===0x89&&signature[1]===0x50&&signature[2]===0x4E&&
+      signature[3]===0x47&&signature[4]===0x0D&&signature[5]===0x0A&&
+      signature[6]===0x1A&&signature[7]===0x0A;
+    if(!validJpeg&&!validPng)throw new Error("Artwork in the radio backup is not a valid image.");
+    offset+=length;
+    station.artwork=blob;
+    station.artworkType=type;
+  }
+  if(offset!==file.size)throw new Error("Radio backup contains unexpected trailing data.");
+  return {includesArtwork:true,stations};
+}
+stationBackupFile.onchange=async()=>{
+  const file=stationBackupFile.files[0];
+  if(!file)return;
+  stationEditor.disabled=true;
+  exportStationsButton.disabled=true;
+  importStationsButton.disabled=true;
+  status.textContent="Validating radio backup…";
+  let needsReload=false;
+  try{
+    const backup=await parseRadioBackup(file);
+    const usedIds=new Set();
+    const stations=backup.stations.map(item=>{
+      const existing=loadedStations.find(station=>
+        !usedIds.has(station.id)&&station.name===item.name&&station.url===item.url);
+      if(existing)usedIds.add(existing.id);
+      return {id:existing?existing.id:0,name:item.name,url:item.url,volume:item.volume};
+    });
+    if(!window.confirm("Replace the saved station list"+(backup.includesArtwork?" and artwork":"")+"? Playback may stop if its station is removed or changed.")){
+      status.textContent="Restore cancelled.";
+      return;
+    }
+    needsReload=true;
+    status.textContent="Restoring stations…";
+    const response=await fetch("/api/stations",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({stations})});
+    const result=await response.json();
+    if(!response.ok){
+      needsReload=false;
+      throw new Error(result.error||"Could not restore station list.");
+    }
+    if(!Array.isArray(result.stations)||result.stations.length!==stations.length){
+      throw new Error("Invalid station restore response.");
+    }
+    stationIconObserver?.disconnect();
+    list.replaceChildren();
+    result.stations.forEach(addRow);
+    loadedStations=result.stations;
+    savedStationsJson=JSON.stringify(result.stations.map(({id,name,url,volume})=>({id,name,url,volume})));
+    if(backup.includesArtwork){
+      for(let index=0;index<backup.stations.length;index++){
+        const item=backup.stations[index],station=loadedStations[index];
+        const row=list.children[index];
+        const icon=row.querySelector(".station-icon");
+        if(item.artwork){
+          status.textContent="Restoring artwork for "+item.name+"…";
+          const expectedVersion=icon.dataset.version||"";
+          await uploadStationIcon(row,item.artwork,
+            item.artworkType==="image/jpeg"?"artwork.jpg":"artwork.png",
+            expectedVersion);
+          station.hasIcon=true;
+          station.iconVersion=Number(icon.dataset.version)||0;
+        }else if(station.hasIcon){
+          status.textContent="Removing artwork for "+item.name+"…";
+          const deleteResponse=await fetch("/api/icon?id="+station.id,{method:"DELETE"});
+          const deleteResult=await deleteResponse.json();
+          if(!deleteResponse.ok)throw new Error(deleteResult.error||"Could not remove artwork for "+item.name+".");
+          const fileInput=icon.querySelector('input[type="file"]');
+          icon.replaceChildren(fileInput);
+          delete icon.dataset.version;
+          station.hasIcon=false;
+          station.iconVersion=0;
+        }
+      }
+    }
+    needsReload=false;
+    status.textContent=`Restored ${result.stations.length} station(s)${backup.includesArtwork?" and artwork":""}.`;
+  }catch(error){
+    status.textContent=needsReload
+      ?"Restore incomplete; some station or artwork changes may already be applied. Reload the station list before editing. "+error.message
+      :error instanceof SyntaxError?"The selected file is not valid JSON.":error.message;
+  }finally{
+    stationEditor.disabled=needsReload;
+    retryStations.hidden=!needsReload;
+    exportStationsButton.disabled=needsReload;
+    importStationsButton.disabled=needsReload;
+    stationBackupFile.value="";
+  }
+};
 document.querySelector("#optimizeIcons").onclick=async()=>{
   if(stationEditor.disabled)return;
   stationEditor.disabled=true;
@@ -510,7 +823,14 @@ document.querySelector("#save").onclick=async()=>{
   let needsReload=false;
   try{
     const rows=[...list.querySelectorAll(".station-row")];
-    const stations=rows.map(row=>({id:Number(row.dataset.id)||0,name:row.querySelector(".name").value.trim(),url:row.querySelector(".url").value.trim()}));
+    const stations=rows.map(row=>{
+      const station={id:Number(row.dataset.id)||0,name:row.querySelector(".name").value.trim(),url:row.querySelector(".url").value.trim()};
+      if(row.dataset.volume!==""){
+        const volume=Number(row.dataset.volume);
+        if(Number.isInteger(volume))station.volume=volume;
+      }
+      return station;
+    });
     if(JSON.stringify(stations)!==savedStationsJson){
       needsReload=true;
       const response=await fetch("/api/stations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({stations})});
@@ -524,9 +844,12 @@ document.querySelector("#save").onclick=async()=>{
       }
       rows.forEach((row,i)=>{
         stations[i].id=result.stations[i].id;
+        stations[i].volume=result.stations[i].volume;
         row.dataset.id=stations[i].id;
+        row.dataset.volume=String(stations[i].volume);
       });
       savedStationsJson=JSON.stringify(stations);
+      loadedStations=result.stations;
       needsReload=false;
     }
     for(const row of rows){
@@ -544,9 +867,11 @@ document.querySelector("#save").onclick=async()=>{
     retryStations.hidden=!needsReload;
   }
 };
-loadStations();
 loadHostname().catch(error=>{hostnameStatus.textContent=error.message;});
-loadFirmwareUpdate().catch(error=>{updateStatus.textContent=error.message;});
+loadFirmwareUpdate().then(()=>scheduleFirmwarePoll(1000)).catch(error=>{
+  updateStatus.textContent=error.message;
+  scheduleFirmwarePoll(30000);
+});
 loadDiagnostics().catch(error=>{diagnosticsStatus.textContent=error.message;});
 loadTimeSettings().catch(error=>{timeStatus.textContent=error.message;});
 </script>

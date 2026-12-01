@@ -23,12 +23,12 @@ Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Sett
 
 - **Radio:** choose a station and see its artwork, available track metadata, and stream bitrate. The web and touchscreen volume controls share a 0–21 range. Each station remembers its volume and starts at 15 by default.
 - **SD Card:** browse folders, check free space, and play supported audio files. Use Previous and Next within the playing track's folder or seek with the timeline when the track supports it. The player shows sample rate and bit depth for FLAC and ALAC, plus artist, album, and cover art when available.
-- **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Reorder by dragging a row or using its Up/Down controls.
+- **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Export or restore station names, stream URLs, and per-station volume as a JSON file; artwork is not included.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
 - **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
 - **Diagnostics:** enable optional serial diagnostics, including system, memory, flash and filesystem information.
-- **Firmware updates:** check the latest stable GitHub release automatically about once an hour and on demand. An available update is only installed after an explicit confirmation; installation restarts the radio.
+- **Firmware updates:** view the installed firmware version and release date, and check the latest stable GitHub release automatically about once an hour or on demand. Installation requires confirmation, stops playback, and displays a progress modal on the touchscreen and web interface until the radio restarts.
 
 The browser pages are embedded in firmware and gzip-compressed at build time. They are served compressed when supported by the browser and uncompressed otherwise.
 
@@ -161,6 +161,7 @@ For an already-running radio, the latest stable public GitHub release is checked
 ## Storage and notes
 
 - Station settings (including each station's volume) and artwork are stored in LittleFS; Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
+- Settings exports a complete `.bak` file with a versioned manifest and original JPEG/PNG artwork bytes. The browser builds the archive and restores artwork one image at a time; backups are not stored on the radio, avoiding duplicate LittleFS use. The radio-specific `.bak` format can be restored from Settings; older station-only JSON backups remain restorable.
 - The custom partition table reserves two application slots for OTA and a separate filesystem partition for radio data.
 - The radio needs an internet connection and a synchronized clock for verified HTTPS access to GitHub releases.
 - The repository and releases are public so the device can check/download firmware without storing GitHub credentials.

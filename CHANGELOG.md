@@ -4,6 +4,10 @@ Notable user-facing changes are recorded here. Versions follow Semantic Versioni
 
 ## [Unreleased]
 
+- Show the installed firmware version and release date, and display update progress in blocking touchscreen and web modals while playback is stopped.
+- Export and restore complete `.bak` backups with station settings and original radio artwork; continue to accept older station-only JSON backups.
+- Cache the embedded web pages briefly and defer building the station editor until it is near view to improve settings-page navigation.
+
 ## [1.6.0] - 2026-11-30
 
 ### Web interface

@@ -38,6 +38,7 @@ constexpr char DEFAULT_DEVICE_HOSTNAME[] = "esp32s3-webradio";
 char deviceHostname[32] = "esp32s3-webradio";
 constexpr char WIFI_SETUP_SSID[] = "ESP32-Radio-Setup";
 constexpr char FIRMWARE_VERSION[] = "1.6.0";
+constexpr char FIRMWARE_RELEASE_DATE[] = "2026-11-30";
 constexpr char LATEST_RELEASE_API[] =
     "https://api.github.com/repos/KipiKland/esp32-web-radio-spdif/releases/latest";
 constexpr char RELEASE_ASSET_PREFIX[] =
@@ -58,6 +59,8 @@ struct FirmwareUpdateSnapshot {
     FirmwareUpdateState state;
     char latestVersion[32];
     char message[96];
+    char latestReleaseDate[11];
+    uint8_t progress;
 };
 
 FirmwareUpdateSnapshot firmwareUpdate = {
@@ -312,6 +315,7 @@ const char* wifiProvisioningError = nullptr;
 uint32_t deviceHostnameRestartAt = 0;
 bool wifiResetConfirmationVisible = false;
 bool wifiResetFailed = false;
+bool firmwareInstallConfirmationVisible = false;
 char configuredWiFiSSID[33] = "";
 char configuredWiFiPassword[65] = "";
 char pendingWiFiSSID[33] = "";
@@ -2037,6 +2041,14 @@ FirmwareUpdateSnapshot getFirmwareUpdateSnapshot() {
     return snapshot;
 }
 
+bool rejectDuringFirmwareInstall() {
+    if (getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Installing) {
+        return false;
+    }
+    sendJsonError(409, "This action is unavailable during firmware installation");
+    return true;
+}
+
 void setFirmwareUpdateStatus(FirmwareUpdateState state, const char* message) {
     portENTER_CRITICAL(&firmwareUpdateMux);
     firmwareUpdate.state = state;
@@ -2046,11 +2058,15 @@ void setFirmwareUpdateStatus(FirmwareUpdateState state, const char* message) {
 }
 
 void setFirmwareUpdateResult(FirmwareUpdateState state, const char* version,
-                             const char* assetUrl, const char* message) {
+                             const char* releaseDate, const char* assetUrl,
+                             const char* message) {
     portENTER_CRITICAL(&firmwareUpdateMux);
     firmwareUpdate.state = state;
     snprintf(firmwareUpdate.latestVersion, sizeof(firmwareUpdate.latestVersion),
              "%s", version ? version : "");
+    snprintf(firmwareUpdate.latestReleaseDate,
+             sizeof(firmwareUpdate.latestReleaseDate), "%s",
+             releaseDate ? releaseDate : "");
     snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message), "%s",
              message);
     snprintf(firmwareAssetUrl, sizeof(firmwareAssetUrl), "%s",
@@ -2096,6 +2112,7 @@ bool isFirmwareVersionNewer(const char* candidate, const char* current) {
 }
 
 bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
+                              char* releaseDate, size_t releaseDateCapacity,
                               char* assetUrl, size_t assetUrlCapacity,
                               char* error, size_t errorCapacity) {
     WiFiClientSecure secureClient;
@@ -2127,6 +2144,7 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
 
     JsonDocument filter;
     filter["tag_name"] = true;
+    filter["published_at"] = true;
     filter["draft"] = true;
     filter["prerelease"] = true;
     filter["assets"] = true;
@@ -2149,6 +2167,18 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
     if (strlen(tag) >= versionCapacity) {
         snprintf(error, errorCapacity, "GitHub release version is too long");
         return false;
+    }
+    const char* publishedAt = document["published_at"] | "";
+    if (releaseDateCapacity < 11 || strlen(publishedAt) < 10) {
+        snprintf(error, errorCapacity, "GitHub release date is missing");
+        return false;
+    }
+    for (size_t i = 0; i < 10; ++i) {
+        if ((i == 4 || i == 7) ? publishedAt[i] != '-' :
+            (publishedAt[i] < '0' || publishedAt[i] > '9')) {
+            snprintf(error, errorCapacity, "GitHub returned an invalid release date");
+            return false;
+        }
     }
 
     const char* binaryUrl = nullptr;
@@ -2177,6 +2207,8 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
     }
 
     snprintf(version, versionCapacity, "%s", tag);
+    memcpy(releaseDate, publishedAt, 10);
+    releaseDate[10] = '\0';
     snprintf(assetUrl, assetUrlCapacity, "%s", binaryUrl);
     return true;
 }
@@ -2196,6 +2228,8 @@ bool queueFirmwareUpdateCheck() {
     }
     firmwareUpdate.state = FirmwareUpdateState::Checking;
     firmwareUpdate.latestVersion[0] = '\0';
+    firmwareUpdate.latestReleaseDate[0] = '\0';
+    firmwareUpdate.progress = 0;
     snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
              "Checking GitHub for updates...");
     firmwareAssetUrl[0] = '\0';
@@ -2218,20 +2252,32 @@ bool queueFirmwareUpdateInstall() {
         return false;
     }
     firmwareUpdate.state = FirmwareUpdateState::Installing;
+    firmwareUpdate.progress = 0;
     snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
-             "Installing firmware; the radio will restart...");
+             "Stopping playback before firmware installation...");
     firmwareUpdateOperation = 2;
     portEXIT_CRITICAL(&firmwareUpdateMux);
 
+    radioPlaybackStopped = true;
+    sdPlaybackActive = false;
+    sdAlacPlayback = false;
+    selectedStationIndex = -1;
+    requestedStationIndex = NO_STATION;
+    trackArtist[0] = '\0';
+    trackAlbum[0] = '\0';
+    trackTitle[0] = '\0';
+    if (audioInitialized) stopPlayerAudio();
     xTaskNotifyGive(firmwareUpdateTaskHandle);
     return true;
 }
 
 void checkForFirmwareUpdate() {
     char version[32];
+    char releaseDate[11];
     char assetUrl[sizeof(firmwareAssetUrl)];
     char error[sizeof(firmwareUpdate.message)];
-    if (!getLatestFirmwareRelease(version, sizeof(version), assetUrl,
+    if (!getLatestFirmwareRelease(version, sizeof(version), releaseDate,
+                                  sizeof(releaseDate), assetUrl,
                                   sizeof(assetUrl), error, sizeof(error))) {
         setFirmwareUpdateStatus(FirmwareUpdateState::Failed, error);
         DIAGNOSTICS_LOG(Serial.printf("[OTA] %s\n", error));
@@ -2244,14 +2290,16 @@ void checkForFirmwareUpdate() {
         return;
     }
     if (!isFirmwareVersionNewer(version, FIRMWARE_VERSION)) {
-        setFirmwareUpdateResult(FirmwareUpdateState::UpToDate, version, nullptr,
+        setFirmwareUpdateResult(FirmwareUpdateState::UpToDate, version,
+                                releaseDate, nullptr,
                                 "Firmware is up to date");
         DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware is up to date (%s)\n",
                                       version));
         return;
     }
 
-    setFirmwareUpdateResult(FirmwareUpdateState::Available, version, assetUrl,
+    setFirmwareUpdateResult(FirmwareUpdateState::Available, version,
+                            releaseDate, assetUrl,
                             "A firmware update is available");
     DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware update available: %s\n",
                                   version));
@@ -2314,7 +2362,36 @@ void installFirmwareUpdate() {
         return;
     }
 
-    const size_t written = Update.writeStream(*http.getStreamPtr());
+    uint8_t buffer[4096];
+    size_t written = 0;
+    auto* stream = http.getStreamPtr();
+    if (!stream) {
+        http.end();
+        Update.abort();
+        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+                                "Firmware download stream is unavailable");
+        return;
+    }
+    while (written < static_cast<size_t>(contentLength)) {
+        const int available = stream->available();
+        if (available <= 0) {
+            if (!http.connected()) break;
+            vTaskDelay(1);
+            continue;
+        }
+        const size_t requested = min(
+            min(static_cast<size_t>(available), sizeof(buffer)),
+            static_cast<size_t>(contentLength) - written);
+        const size_t received = stream->readBytes(buffer, requested);
+        if (!received) break;
+        const size_t stored = Update.write(buffer, received);
+        if (stored != received) break;
+        written += stored;
+        portENTER_CRITICAL(&firmwareUpdateMux);
+        firmwareUpdate.progress = static_cast<uint8_t>(
+            written * 100 / static_cast<size_t>(contentLength));
+        portEXIT_CRITICAL(&firmwareUpdateMux);
+    }
     http.end();
     if (written != static_cast<size_t>(contentLength)) {
         Update.abort();
@@ -2333,6 +2410,9 @@ void installFirmwareUpdate() {
 
     setFirmwareUpdateStatus(FirmwareUpdateState::Installing,
                             "Firmware installed; restarting...");
+    portENTER_CRITICAL(&firmwareUpdateMux);
+    firmwareUpdate.progress = 100;
+    portEXIT_CRITICAL(&firmwareUpdateMux);
     delay(500);
     ESP.restart();
 }
@@ -2376,7 +2456,10 @@ void handleFirmwareUpdateStatus() {
     JsonDocument document;
     document["state"] = state;
     document["currentVersion"] = FIRMWARE_VERSION;
+    document["currentReleaseDate"] = FIRMWARE_RELEASE_DATE;
     document["latestVersion"] = snapshot.latestVersion;
+    document["latestReleaseDate"] = snapshot.latestReleaseDate;
+    document["progress"] = snapshot.progress;
     document["message"] = snapshot.message;
     document["updateAvailable"] =
         snapshot.state == FirmwareUpdateState::Available;
@@ -2449,6 +2532,7 @@ void sendRadioStationList() {
     station["id"] = 0U;
     station["name"] = "";
     station["url"] = "";
+    station["volume"] = 0;
     station["hasIcon"] = false;
     station["iconVersion"] = 0U;
     if (station.overflowed()) {
@@ -2463,6 +2547,7 @@ void sendRadioStationList() {
         station["id"] = radioStations[i].id;
         station["name"] = JsonString(radioStations[i].name, true);
         station["url"] = JsonString(radioStations[i].url, true);
+        station["volume"] = radioStations[i].volume;
         station["hasIcon"] = radioStations[i].iconExtension != nullptr;
         station["iconVersion"] = radioStations[i].iconVersion;
         if (i) writer.write(',');
@@ -2608,6 +2693,7 @@ void handleGetSdListing() {
 }
 
 void handlePlaySdFile() {
+    if (rejectDuringFirmwareInstall()) return;
     if (wifiAPActive || !wifiCredentialsConfigured) {
         sendJsonError(409, "SD playback is unavailable during Wi-Fi setup");
         return;
@@ -2699,6 +2785,7 @@ bool sdTrackCanSeek() {
 
 void sendPlayerState() {
     JsonDocument document;
+    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
     document["stationListVersion"] = stationListVersion;
     document["stationId"] =
         !sdPlaybackActive && requestedStationIndex < radioStationCount
@@ -2733,6 +2820,11 @@ void sendPlayerState() {
     document["volume"] = playbackState.volume;
     document["volumeMax"] = playbackState.volumeSteps;
     document["wifiConnected"] = wifiConnected;
+    document["firmwareUpdateState"] =
+        update.state == FirmwareUpdateState::Installing ? "installing" :
+        update.state == FirmwareUpdateState::Failed ? "failed" : "idle";
+    document["firmwareUpdateProgress"] = update.progress;
+    document["firmwareUpdateMessage"] = update.message;
     String response;
     serializeJson(document, response);
     radioWebServer.send(200, "application/json", response);
@@ -2752,6 +2844,7 @@ void handleGetCodecIcon() {
 }
 
 void handlePlayerControl() {
+    if (rejectDuringFirmwareInstall()) return;
     if (wifiAPActive || !wifiCredentialsConfigured) {
         sendJsonError(409, "Player controls are unavailable during Wi-Fi setup");
         return;
@@ -2856,21 +2949,23 @@ void handlePlayerControl() {
     sendPlayerState();
 }
 
-void deleteStationIcon(uint32_t stationId) {
+bool deleteStationIcon(uint32_t stationId) {
     char path[32];
     makeStationIconPath(stationId, "jpg", path, sizeof(path));
-    LittleFS.remove(path);
+    if (LittleFS.exists(path) && !LittleFS.remove(path)) return false;
     makeStationIconPath(stationId, "png", path, sizeof(path));
-    LittleFS.remove(path);
+    if (LittleFS.exists(path) && !LittleFS.remove(path)) return false;
     const int index = findStationIndex(stationId);
     if (index >= 0) {
         radioStations[index].iconExtension = nullptr;
         radioStations[index].iconVersion = 0;
         stationListVersion = nextRadioRevision();
     }
+    return true;
 }
 
 void handleSaveRadioStations() {
+    if (rejectDuringFirmwareInstall()) return;
     JsonDocument document;
     const DeserializationError error =
         deserializeJson(document, radioWebServer.arg("plain"));
@@ -2895,6 +2990,13 @@ void handleSaveRadioStations() {
         const char* name = item["name"] | "";
         const char* url = item["url"] | "";
         uint32_t id = item["id"] | 0U;
+        const JsonVariantConst volumeValue = item["volume"];
+        if (!volumeValue.isNull() &&
+            (!volumeValue.is<uint8_t>() ||
+             volumeValue.as<uint8_t>() > MAX_STATION_VOLUME)) {
+            sendJsonError(400, "Station volume must be an integer within the player range");
+            return;
+        }
         if (!name[0] || strlen(name) >= sizeof(stagedRadioStations[0].name)) {
             sendJsonError(400, "Station names must be 1-47 characters");
             return;
@@ -2929,6 +3031,9 @@ void handleSaveRadioStations() {
                 radioStations[existingIndex].volume;
             stagedRadioStations[stagedCount].iconExtension = radioStations[existingIndex].iconExtension;
             stagedRadioStations[stagedCount].iconVersion = radioStations[existingIndex].iconVersion;
+        }
+        if (!volumeValue.isNull()) {
+            stagedRadioStations[stagedCount].volume = volumeValue.as<uint8_t>();
         }
         ++stagedCount;
     }
@@ -3037,6 +3142,32 @@ void handleGetStationIcon() {
         ? "private, max-age=31536000, immutable" : "no-store");
 
     sendPlaybackArtwork(file, contentType);
+}
+
+void handleDeleteStationIcon() {
+    if (rejectDuringFirmwareInstall()) return;
+    const long idValue = radioWebServer.arg("id").toInt();
+    if (idValue <= 0) {
+        sendJsonError(400, "Invalid station ID");
+        return;
+    }
+    const uint32_t stationId = static_cast<uint32_t>(idValue);
+    const int index = findStationIndex(stationId);
+    if (index < 0) {
+        sendJsonError(404, "Station not found");
+        return;
+    }
+    if (!deleteStationIcon(stationId)) {
+        sendJsonError(500, "Could not remove station artwork from flash");
+        return;
+    }
+    const size_t slot = static_cast<size_t>(index) % MENU_TILE_CACHE_SIZE;
+    if (currentScreen == SCREEN_MENU &&
+        (!menuTileCacheReady || menuTileStationIndices[slot] == index)) {
+        menuTileStationIndices[slot] = -1;
+        drawMenuCarousel();
+    }
+    radioWebServer.send(200, "application/json", "{\"ok\":true}");
 }
 
 void setIconUploadError(const char* message) {
@@ -3524,6 +3655,7 @@ void handleWiFiScan() {
 }
 
 void handleSaveWiFiCredentials() {
+    if (rejectDuringFirmwareInstall()) return;
     if (!wifiAPActive) {
         sendJsonError(409, "Wi-Fi setup mode is not active");
         return;
@@ -3571,6 +3703,7 @@ void sendDeviceHostname() {
 }
 
 void handleSaveDeviceHostname() {
+    if (rejectDuringFirmwareInstall()) return;
     if (wifiAPActive) {
         sendJsonError(409, "Hostname changes are available in normal mode");
         return;
@@ -3630,6 +3763,7 @@ void sendTimeSettings() {
 }
 
 void handleSaveTimeSettings() {
+    if (rejectDuringFirmwareInstall()) return;
     if (wifiAPActive) {
         sendJsonError(409, "Time settings are available in normal mode");
         return;
@@ -3713,6 +3847,7 @@ void sendSerialDiagnosticsSetting() {
 }
 
 void handleSaveSerialDiagnosticsSetting() {
+    if (rejectDuringFirmwareInstall()) return;
     JsonDocument document;
     if (deserializeJson(document, radioWebServer.arg("plain")) ||
         !document["enabled"].is<bool>()) {
@@ -3776,6 +3911,7 @@ void startRadioWebServer() {
     radioWebServer.on("/api/sd/artwork", HTTP_GET, handleGetSdArtwork);
     radioWebServer.on("/api/codec-icon", HTTP_GET, handleGetCodecIcon);
     radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
+    radioWebServer.on("/api/icon", HTTP_DELETE, handleDeleteStationIcon);
     radioWebServer.on("/api/icon", HTTP_POST,
                       handleRadioIconUploadComplete, handleRadioIconUpload);
     radioWebServer.onNotFound([]() {
@@ -4071,6 +4207,48 @@ void drawWiFiResetConfirmation() {
     display.setTextDatum(top_left);
 }
 
+void drawFirmwareInstallConfirmation() {
+    display.fillRoundRect(16, 49, 288, 108, 8, 0x2104);
+    display.drawRoundRect(16, 49, 288, 108, 8, TFT_ORANGE);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextDatum(middle_center);
+    display.setTextColor(TFT_WHITE, 0x2104);
+    display.drawString("Install firmware update?", 160, 68);
+    display.drawString("Playback will stop and the radio", 160, 87);
+    display.drawString("will restart after installation.", 160, 101);
+    display.fillRoundRect(35, 119, 112, 31, 5, 0x4208);
+    display.drawRoundRect(35, 119, 112, 31, 5, TFT_LIGHTGREY);
+    display.fillRoundRect(173, 119, 112, 31, 5, 0x1830);
+    display.drawRoundRect(173, 119, 112, 31, 5, TFT_GREEN);
+    display.drawString("Cancel", 91, 135);
+    display.drawString("Install", 229, 135);
+    display.setTextDatum(top_left);
+}
+
+void drawFirmwareUpdateModal() {
+    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+    display.fillRect(0, 31, 320, 139, TFT_BLACK);
+    display.fillRoundRect(16, 48, 288, 112, 8, 0x2104);
+    display.drawRoundRect(16, 48, 288, 112, 8, TFT_ORANGE);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.setTextDatum(middle_center);
+    display.setTextColor(TFT_WHITE, 0x2104);
+    display.drawString("Installing firmware", 160, 70);
+    char progress[24];
+    snprintf(progress, sizeof(progress), "%u%% complete",
+             static_cast<unsigned>(update.progress));
+    display.drawString(progress, 160, 94);
+    display.drawRoundRect(34, 112, 252, 12, 4, TFT_LIGHTGREY);
+    const int fillWidth = static_cast<int>(update.progress) * 248 / 100;
+    if (fillWidth > 0) {
+        display.fillRoundRect(36, 114, fillWidth, 8, 3, TFT_GREEN);
+    }
+    display.drawString("Keep the radio powered on", 160, 143);
+    display.setTextDatum(top_left);
+}
+
 void drawWiFiSetupScreen() {
     setScreenMode(SCREEN_WIFI_SETUP);
     display.fillRect(0, 31, 320, 139, TFT_BLACK);
@@ -4171,6 +4349,8 @@ void drawWiFiSetupScreen() {
 
     if (wifiResetConfirmationVisible) {
         drawWiFiResetConfirmation();
+    } else if (firmwareInstallConfirmationVisible) {
+        drawFirmwareInstallConfirmation();
     }
 }
 
@@ -4362,6 +4542,26 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         return;
     }
 
+    if (firmwareInstallConfirmationVisible) {
+        if (screenY >= 112 && screenY < 157 &&
+            screenX >= 28 && screenX < 154) {
+            firmwareInstallConfirmationVisible = false;
+            drawWiFiSetupScreen();
+        } else if (screenY >= 112 && screenY < 157 &&
+                   screenX >= 166 && screenX < 292) {
+            firmwareInstallConfirmationVisible = false;
+            if (!queueFirmwareUpdateInstall()) {
+                snprintf(firmwareUpdateTouchMessage,
+                         sizeof(firmwareUpdateTouchMessage),
+                         "Could not start firmware installation");
+                drawWiFiSetupScreen();
+            } else {
+                drawFirmwareUpdateModal();
+            }
+        }
+        return;
+    }
+
     if (screenX >= WIFI_RESET_BUTTON_X &&
         screenX < WIFI_RESET_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
@@ -4377,11 +4577,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
         firmwareUpdateTouchMessage[0] = '\0';
         if (update.state == FirmwareUpdateState::Available) {
-            if (!queueFirmwareUpdateInstall()) {
-                snprintf(firmwareUpdateTouchMessage,
-                         sizeof(firmwareUpdateTouchMessage),
-                         "Could not start firmware installation");
-            }
+            firmwareInstallConfirmationVisible = true;
         } else if (update.state != FirmwareUpdateState::Checking &&
                    update.state != FirmwareUpdateState::Installing) {
             struct tm timeInfo;
@@ -4406,6 +4602,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
 void updateTouch() {
 
     if (!touchInitialized) return;
+    if (getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing) return;
 
     uint32_t now = millis();
 
@@ -4973,6 +5170,7 @@ bool playSdFile(const char* path) {
 }
 
 void updateRadio() {
+    if (getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing) return;
     saveStationVolumesIfDue(millis());
     if (!audioInitialized) return;
 
@@ -5161,6 +5359,27 @@ void loop() {
 
     uint32_t now = millis();
     playbackState = audioPlaybackState();
+    static bool firmwareModalVisible = false;
+    static uint8_t lastFirmwareProgress = 101;
+    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+    if (update.state == FirmwareUpdateState::Installing) {
+        if (!firmwareModalVisible || update.progress != lastFirmwareProgress) {
+            drawFirmwareUpdateModal();
+            firmwareModalVisible = true;
+            lastFirmwareProgress = update.progress;
+        }
+        radioWebServer.handleClient();
+        delay(1);
+        return;
+    }
+
+    if (firmwareModalVisible) {
+        firmwareModalVisible = false;
+        lastFirmwareProgress = 101;
+        if (currentScreen == SCREEN_MAIN) drawMainScreen();
+        else if (currentScreen == SCREEN_MENU) drawMenuScreen();
+        else drawWiFiSetupScreen();
+    }
 
     // Touch: cycle through the available screens
     updateTouch();

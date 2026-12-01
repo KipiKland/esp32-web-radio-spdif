@@ -110,6 +110,10 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(
  .station-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
  .station{padding:.3rem;font-size:.875rem}
 }
+dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
+dialog.update-modal::backdrop{background:#000b}
+dialog.update-modal h2{margin-bottom:.75rem}
+dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 </style>
 </head>
 <body>
@@ -121,6 +125,12 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(
     <a href="/settings">Settings</a>
   </nav>
 </header>
+<dialog id="firmwareUpdateModal" class="update-modal" aria-labelledby="firmwareModalTitle">
+  <h2 id="firmwareModalTitle">Firmware update in progress</h2>
+  <p id="firmwareModalMessage">Playback is stopped. Keep the radio powered on.</p>
+  <progress id="firmwareProgress" max="100" value="0"></progress>
+  <p id="firmwareProgressText">Preparing update…</p>
+</dialog>
 <main>
   <section class="panel player-panel" aria-labelledby="nowHeading">
     <h2 id="nowHeading">Now playing</h2>
@@ -196,6 +206,10 @@ const stopButton=document.querySelector("#stop");
 const muteButton=document.querySelector("#mute");
 const previousButton=document.querySelector("#previous");
 const nextButton=document.querySelector("#next");
+const firmwareUpdateModal=document.querySelector("#firmwareUpdateModal");
+const firmwareModalMessage=document.querySelector("#firmwareModalMessage");
+const firmwareProgress=document.querySelector("#firmwareProgress");
+const firmwareProgressText=document.querySelector("#firmwareProgressText");
 let trackPointerId=null;
 let seekingTrackId=null;
 let trackClock=null;
@@ -217,6 +231,18 @@ let directoryVersion=0;
 let displayedDirectory=null;
 let playingDirectory=null;
 let playingDirectoryRequest=null;
+firmwareUpdateModal.addEventListener("cancel",event=>event.preventDefault());
+function renderFirmwareUpdateState(state){
+  if(state.firmwareUpdateState==="installing"){
+    const progress=Number(state.firmwareUpdateProgress)||0;
+    firmwareModalMessage.textContent="Playback is stopped. Keep the radio powered on; controls are disabled until the update finishes.";
+    firmwareProgress.value=progress;
+    firmwareProgressText.textContent=`Downloading and writing firmware: ${progress}%`;
+    if(!firmwareUpdateModal.open)firmwareUpdateModal.showModal();
+  }else if(firmwareUpdateModal.open){
+    firmwareUpdateModal.close();
+  }
+}
 function formatTrackTime(seconds){
   seconds=Math.max(0,Math.floor(seconds));
   const minutes=Math.floor(seconds/60);
@@ -468,6 +494,7 @@ function changeVolume(value){
 function applyPlayerState(state,seekSeconds){
   syncTrackClock(state,seekSeconds);
   playerState=state;
+  renderFirmwareUpdateState(state);
   updateSelection();
   loadPlayingDirectory();
 }
@@ -491,6 +518,9 @@ async function refreshPlayer(){
     applyPlayerState(state);
     if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
     else message.textContent="";
+    if(state.firmwareUpdateState==="failed"){
+      message.textContent="Firmware update failed: "+state.firmwareUpdateMessage;
+    }
     loadStations();
   }catch(error){message.textContent=error.message;}
   finally{window.setTimeout(refreshPlayer,2000);}
