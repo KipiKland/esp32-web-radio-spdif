@@ -182,16 +182,22 @@ const firmwareProgressText=document.querySelector("#firmwareProgressText");
 const diagnosticsToggle=document.querySelector("#serialDiagnostics");
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const timeStatus=document.querySelector("#timeStatus");
+function formatFirmwareDate(date){
+  const parts=/^(\d{4})-(\d{2})-(\d{2})$/.exec(date||"");
+  return parts?`${parts[3]}.${parts[2]}.${parts[1].slice(2)}`:"";
+}
 function renderFirmwareUpdate(result){
   firmwareUpdateActive=result.state==="installing"||result.state==="checking";
-  currentFirmware.textContent=`Installed firmware: ${result.currentVersion} (released ${result.currentReleaseDate}).`;
+  const installedDate=formatFirmwareDate(result.currentReleaseDate);
+  const latestDate=formatFirmwareDate(result.latestReleaseDate);
+  currentFirmware.textContent=`Installed firmware: ${result.currentVersion}${installedDate?` (released ${installedDate})`:""}.`;
   checkUpdatesButton.disabled=result.state==="checking"||result.state==="installing";
   installUpdateButton.hidden=!result.updateAvailable;
   installUpdateButton.disabled=result.state==="installing";
   updateStatus.textContent=result.state==="available"
-    ?`Version ${result.latestVersion}${result.latestReleaseDate?` (released ${result.latestReleaseDate})`:""} is available. Install it to flash and restart the radio.`
+    ?`Version ${result.latestVersion}${latestDate?` (released ${latestDate})`:""} is available. Install it to flash and restart the radio.`
     :result.state==="upToDate"
-      ?`Firmware is up to date (${result.latestVersion}, released ${result.latestReleaseDate}).`
+      ?"Firmware is up to date."
       :result.message;
   if(result.state==="installing"){
     firmwareModalMessage.textContent="Playback is stopped. Keep the radio powered on; controls are disabled until the update finishes.";

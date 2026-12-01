@@ -12,6 +12,7 @@
 #include <strings.h>
 #include <memory>
 #include <new>
+#include <vector>
 #include <LittleFS.h>
 #include <WebServer.h>
 #include <HTTPClient.h>
@@ -325,6 +326,7 @@ char pendingWiFiPassword[65] = "";
 enum ScreenMode {
     SCREEN_MAIN,
     SCREEN_MENU,
+    SCREEN_SD_BROWSER,
     SCREEN_WIFI_SETUP
 };
 
@@ -352,10 +354,15 @@ constexpr int MENU_CARD_X = 16;
 constexpr int MENU_CARD_STRIDE = 96;
 constexpr int MENU_CARD_Y = 55;
 constexpr int MENU_CARD_SIZE = 82;
-constexpr int WIFI_RESET_BUTTON_X = 58;
-constexpr int FIRMWARE_UPDATE_BUTTON_X = 170;
-constexpr int WIFI_SETUP_BUTTON_Y = 38;
-constexpr int WIFI_SETUP_BUTTON_SIZE = 92;
+constexpr int WIFI_RESET_BUTTON_X = 12;
+constexpr int FIRMWARE_UPDATE_BUTTON_X = 164;
+constexpr int WIFI_SETUP_BUTTON_Y = 59;
+constexpr int SETTINGS_BUTTON_WIDTH = 144;
+constexpr int SETTINGS_BUTTON_HEIGHT = 69;
+constexpr uint16_t BROWSER_BACKGROUND = 0x2945;
+constexpr uint16_t BROWSER_PANEL = 0x18E3;
+constexpr uint16_t BROWSER_BORDER = 0x39E8;
+constexpr uint16_t BROWSER_CORAL = 0xFC92;
 constexpr int WIFI_RESET_DIALOG_X = 28;
 constexpr int WIFI_RESET_DIALOG_Y = 45;
 constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
@@ -658,6 +665,7 @@ void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
                         int x, int y, int size);
 void resetCodecBadge();
 void drawMenuScreen();
+void drawSdBrowserScreen();
 void invalidateMenuTileCache();
 void drawMenuCarousel();
 
@@ -690,6 +698,7 @@ void finishSdPlayback(const char* status, bool redraw = true) {
     resetCodecBadge();
     setRadioStatus(status, false);
     if (redraw && currentScreen == SCREEN_MAIN) drawMenuScreen();
+    else if (redraw && currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 }
 
 void onAudioInfo(Audio::msg_t message) {
@@ -1133,12 +1142,13 @@ void drawVolumeLevel() {
     char label[24];
     snprintf(label, sizeof(label), "%d / %d%s", level, limit, playbackState.muted ? " (muted)" : "");
     display.fillRect(VOLUME_TRACK_LEFT - 7, VOLUME_TRACK_Y - 30,
-                     VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 15, 40, 0x1929);
-    display.setTextColor(TFT_WHITE, 0x1929);
+                     VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 15, 40, BROWSER_PANEL);
+    display.setTextColor(TFT_WHITE, BROWSER_PANEL);
     display.drawString(label, VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 30);
     display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 2,
                      VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 1, 5, TFT_DARKGREY);
-    display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 2, knobX - VOLUME_TRACK_LEFT + 1, 5, TFT_CYAN);
+    display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 2,
+                     knobX - VOLUME_TRACK_LEFT + 1, 5, BROWSER_CORAL);
     display.fillCircle(knobX, VOLUME_TRACK_Y, 7, TFT_WHITE);
 }
 
@@ -1183,18 +1193,18 @@ void drawMainScreen() {
     drawMarqueeLine(titleMarquee, title, 85, now, true);
 
     display.fillRoundRect(
-        MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8, 0x1929);
+        MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8, BROWSER_PANEL);
     display.drawRoundRect(
         MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE, 8,
-        TFT_DARKGREY);
+        BROWSER_BORDER);
     if (volumePanelOpen) {
-        display.setTextColor(TFT_WHITE, 0x1929);
+        display.setTextColor(TFT_WHITE, BROWSER_PANEL);
         display.drawString("Volume", VOLUME_TRACK_LEFT, MAIN_ICON_Y + 12);
         drawVolumeLevel();
     } else if (sdPlaybackActive) {
         char initials[3];
         getStationInitials(sdPlaybackName, initials);
-        display.setTextColor(TFT_CYAN, 0x1929);
+        display.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
         display.drawString(
             initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
             MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
@@ -1204,7 +1214,7 @@ void drawMainScreen() {
         char initials[3];
         getStationInitials(
             radioStations[requestedStationIndex].name, initials);
-        display.setTextColor(TFT_CYAN, 0x1929);
+        display.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
         display.drawString(
             initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
             MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
@@ -4001,8 +4011,7 @@ void clampMenuScrollPosition() {
 void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
                           int x, int y) {
     const bool selected = stationIndex == requestedStationIndex;
-    const uint16_t background = selected ? 0x03E0 :
-        (stationIndex % 2 == 0 ? 0x1929 : 0x1106);
+    const uint16_t background = BROWSER_PANEL;
 
     target.setFont(&lgfx::fonts::Font2);
     target.setTextSize(1);
@@ -4010,11 +4019,11 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
         x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8, background);
     target.drawRoundRect(
         x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8,
-        selected ? TFT_CYAN : TFT_DARKGREY);
+        selected ? BROWSER_CORAL : BROWSER_BORDER);
 
     char initials[3];
     getStationInitials(radioStations[stationIndex].name, initials);
-    target.setTextColor(TFT_CYAN, background);
+    target.setTextColor(BROWSER_CORAL, background);
     target.drawString(initials, x + 30, y + 30);
 
     const int iconOffset = (MENU_CARD_SIZE - RADIO_ICON_SIZE) / 2;
@@ -4028,7 +4037,7 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
     snprintf(firstLine, sizeof(firstLine), "%.13s", name);
     snprintf(secondLine, sizeof(secondLine), "%s",
              strlen(name) > 13 ? name + 13 : "");
-    target.setTextColor(TFT_WHITE, TFT_BLACK);
+    target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
     target.drawString(firstLine, x, y + MENU_CARD_SIZE + 3);
     if (secondLine[0]) {
         target.drawString(secondLine, x, y + MENU_CARD_SIZE + 17);
@@ -4038,7 +4047,7 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
 void renderMenuTile(size_t stationIndex, size_t slot) {
     LGFX_Sprite& tile = menuTileSprites[slot];
     const bool selected = stationIndex == requestedStationIndex;
-    tile.fillSprite(TFT_BLACK);
+    tile.fillSprite(BROWSER_BACKGROUND);
     drawMenuTileContents(tile, stationIndex, 0, 0);
 
     menuTileStationIndices[slot] = static_cast<int>(stationIndex);
@@ -4050,10 +4059,10 @@ void drawMenuPageIndicator() {
     if (menuDisplayedPage == static_cast<int>(menuFirstStation)) return;
     menuDisplayedPage = static_cast<int>(menuFirstStation);
 
-    display.fillRect(248, 31, 72, 22, TFT_BLACK);
+    display.fillRect(248, 31, 72, 22, BROWSER_BACKGROUND);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
-    display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    display.setTextColor(TFT_LIGHTGREY, BROWSER_BACKGROUND);
 
     char page[24];
     if (radioStationCount == 0) {
@@ -4075,7 +4084,7 @@ void drawMenuCarousel() {
     clampMenuScrollPosition();
     const int scrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuCarouselFrameReady) {
-        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, TFT_BLACK);
+        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
         display.setClipRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT);
         const size_t firstTile =
             menuFirstStation > 0 ? menuFirstStation - 1 : 0;
@@ -4094,7 +4103,7 @@ void drawMenuCarousel() {
         return;
     }
 
-    menuCarouselFrame.fillSprite(TFT_BLACK);
+    menuCarouselFrame.fillSprite(BROWSER_BACKGROUND);
     const size_t firstTile =
         menuFirstStation > 0 ? menuFirstStation - 1 : 0;
     const size_t lastTile = min(
@@ -4151,6 +4160,126 @@ void initMenuCarousel() {
     }
 }
 
+namespace {
+constexpr size_t SD_CARDS_PER_PAGE = 3;
+struct SdBrowserEntry {
+    char path[SD_PATH_MAX];
+    bool directory;
+};
+
+std::vector<File> sdMusicSearch;
+bool sdMusicAvailable = false;
+File sdBrowserDirectory;
+char sdBrowserPath[SD_PATH_MAX] = "/";
+SdBrowserEntry sdBrowserEntries[SD_CARDS_PER_PAGE];
+SdBrowserEntry sdBrowserNextEntry;
+size_t sdBrowserOffset = 0;
+size_t sdBrowserSkipped = 0;
+size_t sdBrowserCount = 0;
+bool sdBrowserLoading = false;
+bool sdBrowserHasNext = false;
+const char* sdBrowserError = nullptr;
+
+const char* sdEntryName(const char* path) {
+    const char* slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+bool isVisibleSdEntry(const String& path, bool directory) {
+    if (path.length() >= SD_PATH_MAX) return false;
+    const char* name = sdEntryName(path.c_str());
+    if (!name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return false;
+    return directory ? strcasecmp(name, "System Volume Information") != 0
+                     : isSupportedSdAudioFile(path);
+}
+
+void drawBrowserHeading(const char* title) {
+    display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+    display.setTextDatum(top_left);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextSize(1);
+    display.fillCircle(17, 42, 5, BROWSER_CORAL);
+    display.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
+    display.drawString(title, 29, 34);
+}
+
+void resetSdBrowserPage(size_t offset) {
+    sdBrowserDirectory.close();
+    sdBrowserOffset = offset;
+    sdBrowserSkipped = 0;
+    sdBrowserCount = 0;
+    sdBrowserLoading = true;
+    sdBrowserHasNext = false;
+    sdBrowserError = nullptr;
+}
+
+void updateSdBrowser(uint32_t now) {
+    if (!sdCardReady || !wifiCredentialsConfigured) return;
+    if (sdMusicSearch.empty() &&
+        (currentScreen != SCREEN_SD_BROWSER || !sdBrowserLoading)) return;
+
+    // The audio task shares the SPI card. Give it priority when the input
+    // buffer is filling, and space directory reads further apart for SD audio.
+    if (sdPlaybackActive &&
+        (!playbackState.running || !playbackState.bufferCapacity ||
+         playbackState.bufferFilled < playbackState.bufferCapacity / 2)) return;
+
+    static uint32_t lastRead = 0;
+    if (sdPlaybackActive && now - lastRead < 80u) return;
+    lastRead = now;
+    bool directory = false;
+
+    if (!sdMusicSearch.empty()) {
+        const String path = sdMusicSearch.back().getNextFileName(&directory);
+        if (path.isEmpty()) {
+            sdMusicSearch.pop_back();
+        } else if (isVisibleSdEntry(path, directory)) {
+            File entry = SD.open(path.c_str(), FILE_READ);
+            if (entry && directory && entry.isDirectory()) {
+                sdMusicSearch.push_back(std::move(entry));
+            } else if (entry && !directory && entry.size() > 0) {
+                sdMusicAvailable = true;
+                sdMusicSearch.clear();
+            }
+        }
+        return;
+    }
+
+    if (!sdBrowserDirectory) {
+        sdBrowserDirectory = SD.open(sdBrowserPath, FILE_READ);
+        if (!sdBrowserDirectory || !sdBrowserDirectory.isDirectory()) {
+            sdBrowserDirectory.close();
+            sdBrowserError = "Could not open folder";
+            sdBrowserLoading = false;
+            drawSdBrowserScreen();
+        }
+        return;
+    }
+
+    const String path = sdBrowserDirectory.getNextFileName(&directory);
+    if (!path.isEmpty()) {
+        if (!isVisibleSdEntry(path, directory)) return;
+        if (sdBrowserSkipped < sdBrowserOffset) {
+            ++sdBrowserSkipped;
+            return;
+        }
+        if (sdBrowserCount < SD_CARDS_PER_PAGE) {
+            SdBrowserEntry& entry = sdBrowserEntries[sdBrowserCount++];
+            strlcpy(entry.path, path.c_str(), sizeof(entry.path));
+            entry.directory = directory;
+            return;
+        }
+        strlcpy(sdBrowserNextEntry.path, path.c_str(), sizeof(sdBrowserNextEntry.path));
+        sdBrowserNextEntry.directory = directory;
+        sdBrowserHasNext = true;
+    } else {
+        sdBrowserDirectory.close();
+    }
+    sdBrowserLoading = false;
+    drawSdBrowserScreen();
+}
+}
+
 void setScreenMode(ScreenMode mode) {
     if (mode == currentScreen) return;
     volumePanelOpen = false;
@@ -4162,6 +4291,7 @@ void setScreenMode(ScreenMode mode) {
         menuTileCacheReady = false;
         menuCarouselFrameReady = false;
     }
+    if (currentScreen == SCREEN_SD_BROWSER) sdBrowserDirectory.close();
     currentScreen = mode;
     if (mode == SCREEN_MENU) initMenuCarousel();
 }
@@ -4171,13 +4301,58 @@ void drawMenuScreen() {
     clampMenuScrollPosition();
     menuDisplayedPage = -1;
 
-    display.fillRect(0, 31, 320, 139, TFT_BLACK);
-    display.setFont(&lgfx::fonts::Font2);
-    display.setTextSize(1);
-    display.setTextColor(TFT_WHITE, TFT_BLACK);
-    display.drawString("Swipe to browse - tap to play", 10, 35);
+    drawBrowserHeading("Radios");
     invalidateMenuTileCache();
     drawMenuCarousel();
+}
+
+void drawSdBrowserScreen() {
+    if (currentScreen != SCREEN_SD_BROWSER) {
+        setScreenMode(SCREEN_SD_BROWSER);
+        resetSdBrowserPage(sdBrowserOffset);
+    }
+    drawBrowserHeading("SD card");
+    if (strcmp(sdBrowserPath, "/") != 0) {
+        display.setClipRect(83, 31, 159, 22);
+        display.drawString(sdEntryName(sdBrowserPath), 83, 34);
+        display.clearClipRect();
+        display.fillRoundRect(250, 32, 57, 22, 9, BROWSER_PANEL);
+        display.drawString("Up", 271, 35);
+    }
+    if (sdBrowserError) display.drawString(sdBrowserError, 20, 154);
+    else if (sdBrowserLoading) display.drawString("Loading folder...", 12, 143);
+    else if (!sdBrowserCount) display.drawString("This folder is empty", 12, 143);
+    if (sdBrowserLoading) return;
+
+    for (size_t i = 0; i < sdBrowserCount; ++i) {
+        const SdBrowserEntry& entry = sdBrowserEntries[i];
+        const int x = MENU_CARD_X + i * MENU_CARD_STRIDE;
+        const int y = MENU_CARD_Y;
+        const bool playing = sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0;
+        display.fillRoundRect(x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 10, BROWSER_PANEL);
+        display.drawRoundRect(x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 10,
+                              playing ? BROWSER_CORAL : BROWSER_BORDER);
+        if (entry.directory) {
+            display.fillRoundRect(x + 20, y + 29, 26, 12, 3, BROWSER_CORAL);
+            display.fillRoundRect(x + 20, y + 35, 42, 24, 4, BROWSER_CORAL);
+        } else {
+            display.fillCircle(x + 41, y + 41, 22, BROWSER_CORAL);
+            display.fillTriangle(x + 36, y + 31, x + 36, y + 51,
+                                 x + 51, y + 41, BROWSER_PANEL);
+        }
+        const char* name = sdEntryName(entry.path);
+        display.setClipRect(x, y + MENU_CARD_SIZE, MENU_CARD_SIZE + 4, 20);
+        display.drawString(name, x, y + MENU_CARD_SIZE + 2);
+        display.clearClipRect();
+    }
+    display.setTextColor(BROWSER_CORAL, BROWSER_BACKGROUND);
+    if (sdBrowserOffset) display.drawString("<", 5, 154);
+    if (sdBrowserHasNext) display.drawString(">", 304, 154);
+    if ((sdBrowserOffset || sdBrowserHasNext) && !sdBrowserError) {
+        display.setTextDatum(top_center);
+        display.drawString("Swipe to browse", 160, 154);
+        display.setTextDatum(top_left);
+    }
 }
 
 void drawWiFiResetConfirmation() {
@@ -4226,26 +4401,48 @@ void drawFirmwareInstallConfirmation() {
     display.setTextDatum(top_left);
 }
 
-void drawFirmwareUpdateModal() {
-    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
-    display.fillRect(0, 31, 320, 139, TFT_BLACK);
-    display.fillRoundRect(16, 48, 288, 112, 8, 0x2104);
-    display.drawRoundRect(16, 48, 288, 112, 8, TFT_ORANGE);
+void drawFirmwareUpdateProgress(uint8_t progress, bool opening, uint8_t previousProgress) {
+    if (opening) {
+        display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+        display.fillRoundRect(16, 48, 288, 112, 8, BROWSER_PANEL);
+        display.drawRoundRect(16, 48, 288, 112, 8, BROWSER_CORAL);
+        display.drawRoundRect(34, 112, 252, 12, 4, BROWSER_BORDER);
+    }
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextDatum(middle_center);
-    display.setTextColor(TFT_WHITE, 0x2104);
-    display.drawString("Installing firmware", 160, 70);
-    char progress[24];
-    snprintf(progress, sizeof(progress), "%u%% complete",
-             static_cast<unsigned>(update.progress));
-    display.drawString(progress, 160, 94);
-    display.drawRoundRect(34, 112, 252, 12, 4, TFT_LIGHTGREY);
-    const int fillWidth = static_cast<int>(update.progress) * 248 / 100;
-    if (fillWidth > 0) {
-        display.fillRoundRect(36, 114, fillWidth, 8, 3, TFT_GREEN);
+    display.setTextColor(TFT_WHITE, BROWSER_PANEL);
+    if (opening) {
+        display.drawString("Installing firmware", 160, 70);
+        display.drawString("Keep the radio powered on", 160, 143);
     }
-    display.drawString("Keep the radio powered on", 160, 143);
+    char label[24];
+    snprintf(label, sizeof(label), "%u%% complete", static_cast<unsigned>(progress));
+    display.setTextPadding(124);
+    display.drawString(label, 160, 94);
+    display.setTextPadding(0);
+    display.setTextDatum(top_left);
+
+    const int width = static_cast<int>(progress) * 248 / 100;
+    const int previousWidth = opening ? 0 : static_cast<int>(previousProgress) * 248 / 100;
+    if (width > previousWidth) {
+        display.fillRect(36 + previousWidth, 114, width - previousWidth, 8, BROWSER_CORAL);
+    } else if (width < previousWidth) {
+        display.fillRect(36 + width, 114, previousWidth - width, 8, BROWSER_PANEL);
+    }
+}
+
+void drawSettingsButton(int x, uint16_t fill, uint16_t text,
+                        const char* firstLine, const char* secondLine) {
+    display.fillRoundRect(x, WIFI_SETUP_BUTTON_Y, SETTINGS_BUTTON_WIDTH,
+                          SETTINGS_BUTTON_HEIGHT, 14, fill);
+    display.drawRoundRect(x, WIFI_SETUP_BUTTON_Y, SETTINGS_BUTTON_WIDTH,
+                          SETTINGS_BUTTON_HEIGHT, 14, BROWSER_BORDER);
+    display.setTextDatum(middle_center);
+    display.setTextColor(text, fill);
+    const int center = x + SETTINGS_BUTTON_WIDTH / 2;
+    display.drawString(firstLine, center, 82);
+    display.drawString(secondLine, center, 104);
     display.setTextDatum(top_left);
 }
 
@@ -4275,48 +4472,19 @@ void drawWiFiSetupScreen() {
         return;
     }
 
-    const uint16_t tileColor = 0x2638;
-    display.fillRoundRect(WIFI_RESET_BUTTON_X, WIFI_SETUP_BUTTON_Y,
-                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
-                          8, tileColor);
-    display.drawRoundRect(WIFI_RESET_BUTTON_X, WIFI_SETUP_BUTTON_Y,
-                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
-                          8, TFT_CYAN);
-    display.setTextDatum(middle_center);
-    display.setTextColor(TFT_WHITE, tileColor);
-    display.drawString("WiFi-", 104, 67);
-    display.drawString("Reset", 104, 93);
+    drawBrowserHeading("Settings");
+    drawSettingsButton(WIFI_RESET_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Wi-Fi", "reset");
+    const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
+    const bool checking = update.state == FirmwareUpdateState::Checking;
+    const bool available = update.state == FirmwareUpdateState::Available;
+    drawSettingsButton(FIRMWARE_UPDATE_BUTTON_X,
+                       checking ? BROWSER_PANEL : BROWSER_CORAL,
+                       checking ? TFT_LIGHTGREY : BROWSER_PANEL,
+                       checking ? "Checking" : available ? "Install" : "Check",
+                       available ? "update" : "updates");
 
-    FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
-    const uint16_t updateTileColor =
-        update.state == FirmwareUpdateState::Available ? 0x2638 : 0x1830;
-    display.fillRoundRect(FIRMWARE_UPDATE_BUTTON_X, WIFI_SETUP_BUTTON_Y,
-                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
-                          8, updateTileColor);
-    display.drawRoundRect(FIRMWARE_UPDATE_BUTTON_X, WIFI_SETUP_BUTTON_Y,
-                          WIFI_SETUP_BUTTON_SIZE, WIFI_SETUP_BUTTON_SIZE,
-                          8, update.state == FirmwareUpdateState::Available
-                                 ? TFT_GREEN : TFT_CYAN);
-    display.setTextDatum(middle_center);
-    display.setTextColor(TFT_WHITE, updateTileColor);
-    if (update.state == FirmwareUpdateState::Available) {
-        display.drawString("Install", 216, 67);
-        display.drawString("update", 216, 93);
-    } else if (update.state == FirmwareUpdateState::Checking) {
-        display.drawString("Checking", 216, 67);
-        display.drawString("updates", 216, 93);
-    } else if (update.state == FirmwareUpdateState::Installing) {
-        display.drawString("Installing", 216, 67);
-        display.drawString("update", 216, 93);
-    } else {
-        display.drawString("Check", 216, 67);
-        display.drawString("updates", 216, 93);
-    }
-
-    display.setTextDatum(top_left);
-    display.setTextColor(TFT_WHITE, TFT_BLACK);
-    display.setClipRect(10, 136, 300, 32);
-    display.drawString("Tap WiFi Reset to erase saved details", 10, 136);
+    display.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
+    display.setClipRect(12, 135, 296, 34);
     char updateMessage[64];
     if (firmwareUpdateTouchMessage[0]) {
         snprintf(updateMessage, sizeof(updateMessage), "%s",
@@ -4327,7 +4495,7 @@ void drawWiFiSetupScreen() {
             snprintf(updateMessage, sizeof(updateMessage), "Checking for updates...");
             break;
         case FirmwareUpdateState::Available:
-            snprintf(updateMessage, sizeof(updateMessage), "v%.40s available - tap Install",
+            snprintf(updateMessage, sizeof(updateMessage), "v%.24s available",
                      update.latestVersion);
             break;
         case FirmwareUpdateState::UpToDate:
@@ -4344,7 +4512,14 @@ void drawWiFiSetupScreen() {
             break;
         }
     }
-    display.drawString(updateMessage, 10, 152);
+    display.drawString(updateMessage, 12, 137);
+    if (available && update.latestReleaseDate[0] && !firmwareUpdateTouchMessage[0]) {
+        char date[26];
+        snprintf(date, sizeof(date), "Released %.2s.%.2s.%.2s",
+                 update.latestReleaseDate + 8, update.latestReleaseDate + 5,
+                 update.latestReleaseDate + 2);
+        display.drawString(date, 12, 152);
+    }
     display.clearClipRect();
 
     if (wifiResetConfirmationVisible) {
@@ -4391,15 +4566,16 @@ void toggleScreen() {
         DIAGNOSTICS_LOG(Serial.println("[Touch] Opening menu"));
         drawMenuScreen();
 
-    } else if (currentScreen == SCREEN_MENU) {
-
-        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi setup"));
+    } else if (currentScreen == SCREEN_MENU && sdMusicAvailable) {
+        drawSdBrowserScreen();
+    } else if (currentScreen == SCREEN_MENU || currentScreen == SCREEN_SD_BROWSER) {
         drawWiFiSetupScreen();
 
     } else {
 
         wifiResetConfirmationVisible = false;
         wifiResetFailed = false;
+        firmwareInstallConfirmationVisible = false;
         if (radioIsPlaying()) {
             DIAGNOSTICS_LOG(Serial.println("[Touch] Returning to radio"));
             drawMainScreen();
@@ -4555,25 +4731,23 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                          sizeof(firmwareUpdateTouchMessage),
                          "Could not start firmware installation");
                 drawWiFiSetupScreen();
-            } else {
-                drawFirmwareUpdateModal();
             }
         }
         return;
     }
 
     if (screenX >= WIFI_RESET_BUTTON_X &&
-        screenX < WIFI_RESET_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
+        screenX < WIFI_RESET_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
-        screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
+        screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
         DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi reset confirmation"));
         wifiResetConfirmationVisible = true;
         wifiResetFailed = false;
         drawWiFiSetupScreen();
     } else if (screenX >= FIRMWARE_UPDATE_BUTTON_X &&
-               screenX < FIRMWARE_UPDATE_BUTTON_X + WIFI_SETUP_BUTTON_SIZE &&
+               screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
                screenY >= WIFI_SETUP_BUTTON_Y &&
-               screenY < WIFI_SETUP_BUTTON_Y + WIFI_SETUP_BUTTON_SIZE) {
+               screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
         const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
         firmwareUpdateTouchMessage[0] = '\0';
         if (update.state == FirmwareUpdateState::Available) {
@@ -4597,6 +4771,53 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         }
         drawWiFiSetupScreen();
     }
+}
+
+void handleSdBrowserGesture(int x, int y, int deltaX) {
+    if (abs(deltaX) >= MENU_SWIPE_THRESHOLD) {
+        if (sdBrowserLoading) return;
+        if (deltaX < 0 && sdBrowserHasNext) {
+            sdBrowserOffset += SD_CARDS_PER_PAGE;
+            sdBrowserSkipped = sdBrowserOffset;
+            sdBrowserEntries[0] = sdBrowserNextEntry;
+            sdBrowserCount = 1;
+            sdBrowserLoading = true;
+            sdBrowserHasNext = false;
+            sdBrowserError = nullptr;
+        } else if (deltaX > 0 && sdBrowserOffset) {
+            resetSdBrowserPage(sdBrowserOffset - SD_CARDS_PER_PAGE);
+        } else {
+            return;
+        }
+    } else if (x >= 250 && x < 307 && y >= 31 && y < MENU_CARD_Y &&
+               strcmp(sdBrowserPath, "/") != 0) {
+        char* slash = strrchr(sdBrowserPath, '/');
+        if (slash == sdBrowserPath) ++slash;
+        *slash = '\0';
+        resetSdBrowserPage(0);
+    } else {
+        if (sdBrowserLoading || x < MENU_CARD_X || y < MENU_CARD_Y ||
+            y >= MENU_CARD_Y + MENU_CARD_SIZE + 24) return;
+        const int column = (x - MENU_CARD_X) / MENU_CARD_STRIDE;
+        if (static_cast<size_t>(column) >= sdBrowserCount ||
+            (x - MENU_CARD_X) % MENU_CARD_STRIDE >= MENU_CARD_SIZE) return;
+        const SdBrowserEntry& entry = sdBrowserEntries[column];
+        if (entry.directory) {
+            strlcpy(sdBrowserPath, entry.path, sizeof(sdBrowserPath));
+            resetSdBrowserPage(0);
+        } else {
+            if (sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0) {
+                drawMainScreen();
+                return;
+            }
+            File track = SD.open(entry.path, FILE_READ);
+            const bool playable = track && !track.isDirectory() && track.size() > 0;
+            track.close();
+            if (playable && playSdFile(entry.path)) return;
+            sdBrowserError = playable ? "Could not play this file" : "File missing or empty";
+        }
+    }
+    drawSdBrowserScreen();
 }
 
 void updateTouch() {
@@ -4687,6 +4908,24 @@ void updateTouch() {
             setPlayerVolume((offset * playbackState.volumeSteps + width / 2) / width);
         } else {
             menuIgnoreTouchUntilRelease = true;
+        }
+        return;
+    }
+
+    if (currentScreen == SCREEN_SD_BROWSER) {
+        if (points.hasPoints()) {
+            uint16_t x, y;
+            getScreenTouchPosition(points, x, y);
+            if (!menuTouchActive) {
+                menuTouchActive = true;
+                menuTouchStartX = x;
+                menuTouchStartY = y;
+            }
+            menuTouchLastX = x;
+        } else if (menuTouchActive) {
+            menuTouchActive = false;
+            handleSdBrowserGesture(menuTouchStartX, menuTouchStartY,
+                                   menuTouchLastX - menuTouchStartX);
         }
         return;
     }
@@ -5312,6 +5551,10 @@ void setup() {
     startRadioWebServer();
     initAudio();
     initSdCard();
+    if (sdCardReady) {
+        File root = SD.open("/", FILE_READ);
+        if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
+    }
     startFirmwareUpdateWorker();
 }
 
@@ -5364,7 +5607,8 @@ void loop() {
     const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
     if (update.state == FirmwareUpdateState::Installing) {
         if (!firmwareModalVisible || update.progress != lastFirmwareProgress) {
-            drawFirmwareUpdateModal();
+            drawFirmwareUpdateProgress(update.progress, !firmwareModalVisible,
+                                       lastFirmwareProgress);
             firmwareModalVisible = true;
             lastFirmwareProgress = update.progress;
         }
@@ -5378,6 +5622,7 @@ void loop() {
         lastFirmwareProgress = 101;
         if (currentScreen == SCREEN_MAIN) drawMainScreen();
         else if (currentScreen == SCREEN_MENU) drawMenuScreen();
+        else if (currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
         else drawWiFiSetupScreen();
     }
 
@@ -5388,6 +5633,7 @@ void loop() {
     // WiFi management
     updateWiFi();
     updateRadio();
+    updateSdBrowser(now);
     updateAudioBufferBar(millis());
     updateMainTextMarquees(now);
     if (wifiDnsActive) {
@@ -5402,6 +5648,7 @@ void loop() {
         pendingStreamTitleUpdate = false;
         portEXIT_CRITICAL(&audioInfoMux);
         if (currentScreen == SCREEN_MAIN) drawMenuScreen();
+        else if (currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
     }
     refreshFirmwareUpdateDisplay();
     if (deviceHostnameRestartAt &&
