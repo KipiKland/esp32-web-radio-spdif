@@ -2,7 +2,9 @@
 
 Notable user-facing changes are recorded here. Versions follow Semantic Versioning.
 
-## [Unreleased]
+## [1.7.0] - 2026-12-01
+
+### Web interface
 
 - Show the installed firmware version and release date, and display update progress in blocking touchscreen and web modals while playback is stopped.
 - Export and restore complete `.bak` backups with station settings and original radio artwork; continue to accept older station-only JSON backups.
