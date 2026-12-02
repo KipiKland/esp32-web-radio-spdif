@@ -12,7 +12,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 ### Radio and touchscreen
 
 - Plays compatible MP3, AAC, and Ogg internet-radio streams over Wi-Fi at 48 kHz I²S output.
-- Plays SD FLAC and ALAC at their native sample rates up to 96 kHz/24-bit through the WM8805 optical output.
+- Plays SD FLAC and ALAC at their native sample rates up to 96 kHz/24-bit through the WM8805 optical output. 192kHz even supported by WNM8805 requires a different MLCK and my DAC could not lock in, still to be investigated.
 - Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
 - Browse and select stations on the touchscreen. Playback status and volume are also available there.
 - A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
