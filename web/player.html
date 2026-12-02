@@ -28,6 +28,13 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .badge{padding:.3rem .55rem;border-radius:999px;background:var(--surface);color:var(--muted);font-size:.82rem}
 .codec-badge{display:inline-flex;align-items:center;gap:.4rem}
 .codec-icon{width:40px;height:18px;object-fit:contain}
+.pcm-badge{display:inline-grid;place-items:center;min-height:18px;padding:0 .28rem;border-radius:.18rem;background:#c4c2bf;color:#212226;font-weight:700;font-variant-numeric:tabular-nums}
+#pcmRate[data-value="44.1"]{background:#ff9390}
+#pcmRate[data-value="48"]{background:#f6bf82}
+#pcmRate[data-value="96"]{background:#cfb6ef}
+#pcmDepth[data-value="16"]{background:#f1a6af}
+#pcmDepth[data-value="24"]{background:#f4c49e}
+#pcmDepth[data-value="32"]{background:#ddc1e9}
 .track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:var(--muted);font-size:.85rem;font-variant-numeric:tabular-nums}
 .track-progress[hidden]{display:none}
 #trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
@@ -69,7 +76,7 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 #message:empty,#sdStatus:empty,.track:empty,.artist:empty,.eyebrow:empty{display:none}
 .directory-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.65rem;margin-bottom:.75rem}
 .directory-header h2{margin:0}
-.toolbar{display:flex;gap:.5rem}
+.toolbar{display:flex;gap:.5rem;flex-wrap:wrap}
 #sdCapacity{margin:.5rem 0;color:var(--muted);font-size:.875rem}
 #sdPath{margin:.65rem 0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
 #sdFiles{display:grid;gap:.4rem;margin:.7rem 0 0;padding:0;list-style:none}
@@ -79,7 +86,19 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .file-meta{display:block;color:var(--muted);font-size:.875rem}
 .file button{flex:none}
 .file.is-playing{border-color:var(--coral)}
-.file.is-playing button{opacity:1;color:var(--coral)}
+.file.is-playing [data-track-path]{opacity:1;color:var(--coral)}
+#sdFiles:hover .file.is-playing,#sdFiles:focus-within .file.is-playing{background:#472f34;border-color:var(--coral)}
+.file-actions{display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
+.file-actions button{padding-inline:.55rem}
+#sdWriteHint{margin:.5rem 0;color:var(--muted);font-size:.875rem}
+#sdTransferStatus{min-width:0;margin:0;overflow-wrap:anywhere}
+#sdTransferStatus:empty{display:none}
+.sd-transfer{display:flex;align-items:center;gap:.75rem;margin:.7rem 0}
+.sd-transfer-details{display:grid;gap:.35rem;flex:1;min-width:0}
+.sd-transfer progress{display:block;width:100%;height:.55rem;appearance:none;border:0;border-radius:999px;overflow:hidden;background:var(--line);accent-color:var(--coral)}
+.sd-transfer progress::-webkit-progress-bar{background:var(--line)}
+.sd-transfer progress::-webkit-progress-value{background:var(--gradient)}
+.sd-transfer progress::-moz-progress-bar{background:var(--gradient)}
 
 input[type=range]{appearance:none;-webkit-appearance:none;background:transparent;cursor:pointer}
 input[type=range]:disabled{opacity:.55;cursor:default}
@@ -143,7 +162,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
         <p id="artist" class="artist"></p>
         <div class="badges">
           <span id="playStatus" class="badge">Connecting…</span>
-          <span id="codec" class="badge codec-badge"><img id="codecIcon" class="codec-icon" alt="" hidden><span id="codecText">WAIT</span></span>
+          <span id="codec" class="badge codec-badge"><img id="codecIcon" class="codec-icon" alt="" hidden><span id="codecText">WAIT</span><span id="pcmRate" class="pcm-badge" role="img" hidden></span><span id="pcmDepth" class="pcm-badge" role="img" hidden></span></span>
         </div>
       </div>
     </div>
@@ -176,10 +195,20 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
       <div class="toolbar">
         <button id="sdUp" type="button" disabled>Up one level</button>
         <button id="sdRefresh" type="button">Refresh</button>
+        <button id="sdUpload" type="button" disabled>Upload songs</button>
+        <input id="sdUploadFiles" type="file" multiple accept=".aac,.mp3,.ogg,.wav,.flac,.opus,.m4a,.alac,.caf" hidden>
       </div>
     </div>
     <p id="sdCapacity"></p>
     <p id="sdPath">/</p>
+    <p id="sdWriteHint" hidden>Stop playback to upload or delete songs.</p>
+    <div class="sd-transfer">
+      <div class="sd-transfer-details">
+        <progress id="sdUploadProgress" max="100" value="0" aria-label="Upload queue progress" hidden></progress>
+        <p id="sdTransferStatus" role="status" aria-live="polite"></p>
+      </div>
+      <button id="sdDiscardUpload" type="button" hidden>Cancel upload</button>
+    </div>
     <p id="sdStatus" role="status" aria-live="polite"></p>
     <ul id="sdFiles"></ul>
   </section>
@@ -201,6 +230,12 @@ const sdFiles=document.querySelector("#sdFiles");
 const sdStatus=document.querySelector("#sdStatus");
 const sdCapacity=document.querySelector("#sdCapacity");
 const sdUp=document.querySelector("#sdUp");
+const sdUploadButton=document.querySelector("#sdUpload");
+const sdDiscardUpload=document.querySelector("#sdDiscardUpload");
+const sdUploadProgress=document.querySelector("#sdUploadProgress");
+const sdUploadFiles=document.querySelector("#sdUploadFiles");
+const sdWriteHint=document.querySelector("#sdWriteHint");
+const sdTransferStatus=document.querySelector("#sdTransferStatus");
 const playButton=document.querySelector("#play");
 const stopButton=document.querySelector("#stop");
 const muteButton=document.querySelector("#mute");
@@ -231,6 +266,17 @@ let directoryVersion=0;
 let displayedDirectory=null;
 let playingDirectory=null;
 let playingDirectoryRequest=null;
+let sdWritePending=false;
+let sdUploadQueue=null;
+let sdUploadController=null;
+let sdUploadCancelRequested=false;
+let resumeSdUpload=false;
+let sdPageSuspended=false;
+let sdQueueKey=Math.random().toString(36).slice(2);
+try{
+  sdQueueKey=sessionStorage.getItem("sdQueueKey")||sdQueueKey;
+  sessionStorage.setItem("sdQueueKey",sdQueueKey);
+}catch{}
 firmwareUpdateModal.addEventListener("cancel",event=>event.preventDefault());
 function renderFirmwareUpdateState(state){
   if(state.firmwareUpdateState==="installing"){
@@ -373,6 +419,13 @@ function renderStations(){
   });
   updateSelection();
 }
+function renderPcmBadge(selector,value,label,unit){
+  const badge=document.querySelector(selector);
+  badge.hidden=!value;
+  badge.dataset.value=value?String(value):"";
+  badge.textContent=badge.dataset.value;
+  badge.setAttribute("aria-label",value?`${label} ${value} ${unit}`:"");
+}
 function updateSelection(){
   const radioSelected=!playerState.sdPlayback&&!playerState.stopped&&Boolean(playerState.stationId);
   const hasSelection=playerState.sdPlayback||radioSelected;
@@ -418,9 +471,16 @@ function updateSelection(){
   document.querySelector("#playStatus").textContent=playerState.status||"";
   updateTrackProgress();
   document.querySelector("#codec").hidden=!hasSelection;
-  document.querySelector("#codecText").textContent=playerState.codec||"WAIT";
+  const codecText=document.querySelector("#codecText");
+  codecText.textContent=playerState.codec||"WAIT";
   const codecIcon=document.querySelector("#codecIcon");
   const iconType=playerState.codecIcon||"";
+  const hasPcm=playerState.sdPlayback&&(iconType==="flac"||iconType==="alac");
+  const sampleRate=hasPcm?playerState.sourceSampleRate:0;
+  const bitDepth=hasPcm?playerState.sourceBitDepth:0;
+  codecText.hidden=Boolean(sampleRate||bitDepth);
+  renderPcmBadge("#pcmRate",sampleRate?sampleRate/1000:0,"Sample rate","kHz");
+  renderPcmBadge("#pcmDepth",bitDepth,"Bit depth","bit");
   if(codecIcon.dataset.type!==iconType){
     codecIcon.dataset.type=iconType;
     codecIcon.hidden=!iconType;
@@ -518,9 +578,6 @@ async function refreshPlayer(){
     applyPlayerState(state);
     if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
     else message.textContent="";
-    if(state.firmwareUpdateState==="failed"){
-      message.textContent="Firmware update failed: "+state.firmwareUpdateMessage;
-    }
     loadStations();
   }catch(error){message.textContent=error.message;}
   finally{window.setTimeout(refreshPlayer,2000);}
@@ -606,6 +663,8 @@ function makeFileRow(entry){
   }
   row.append(details);
   if(entry.directory||entry.playable){
+    const actions=document.createElement("div");
+    actions.className="file-actions";
     const button=document.createElement("button");
     button.type="button";
     if(entry.directory){
@@ -617,18 +676,194 @@ function makeFileRow(entry){
       button.setAttribute("aria-label","Play "+entry.name);
       button.onclick=()=>playSdTrack(entry);
     }
-    row.append(button);
+    actions.append(button);
+    if(entry.playable&&!entry.directory){
+      const remove=document.createElement("button");
+      remove.type="button";
+      remove.textContent="Delete";
+      remove.dataset.deleteTrack="";
+      remove.setAttribute("aria-label","Delete "+entry.name);
+      remove.onclick=()=>deleteSdTrack(entry);
+      actions.append(remove);
+    }
+    row.append(actions);
   }
   return row;
 }
 function updateSdRows(){
   if(view!=="sd")return;
+  const canWrite=Boolean(displayedDirectory?.mounted&&playerState.sdWriteAvailable);
+  sdUploadButton.disabled=!canWrite||sdWritePending||controlPending;
+  sdUploadButton.textContent=sdUploadQueue&&!sdWritePending?"Resume upload":"Upload songs";
+  sdUploadProgress.hidden=!sdUploadQueue;
+  sdDiscardUpload.hidden=!sdUploadQueue;
+  sdDiscardUpload.disabled=sdUploadCancelRequested||(sdWritePending&&!sdUploadController);
+  if(canWrite&&resumeSdUpload&&sdUploadQueue&&!sdWritePending&&!controlPending&&!sdPageSuspended){
+    resumeSdUpload=false;
+    runSdUploadQueue();
+  }
+  sdWriteHint.hidden=!displayedDirectory?.mounted||canWrite;
+  sdFiles.querySelectorAll("[data-delete-track]").forEach(button=>{
+    button.disabled=!canWrite||sdWritePending||controlPending;
+  });
   sdFiles.querySelectorAll("[data-track-path]").forEach(button=>{
     const playing=Boolean(playerState.sdPlayback)&&button.dataset.trackPath===playerState.sdPlaybackPath;
-    button.parentElement.classList.toggle("is-playing",playing);
+    const row=button.closest(".file");
+    row.classList.toggle("is-playing",playing);
+    if(playing)row.setAttribute("aria-current","true");
+    else row.removeAttribute("aria-current");
     button.textContent=playing?"Playing":"Play";
     button.disabled=controlPending||playing;
   });
+}
+function sdWriteRequest(path,method,body,contentType,signal){
+  const headers={"X-SD-Write":"1"};
+  if(contentType)headers["Content-Type"]=contentType;
+  return requestJson(path,{method,headers,body,signal});
+}
+async function sdQueueStorage(mode,action){
+  const db=await new Promise((resolve,reject)=>{
+    const open=indexedDB.open("radio-sd-uploads",1);
+    open.onupgradeneeded=()=>open.result.createObjectStore("queues");
+    open.onsuccess=()=>resolve(open.result);
+    open.onerror=()=>reject(open.error);
+  });
+  try{
+    return await new Promise((resolve,reject)=>{
+      const tx=db.transaction("queues",mode);
+      const request=action(tx.objectStore("queues"));
+      tx.oncomplete=()=>resolve(request.result);
+      tx.onabort=()=>reject(tx.error);
+    });
+  }finally{
+    db.close();
+  }
+}
+async function uploadSdFile(file,path,token,signal,onProgress){
+  const {id,offset=0}=await sdWriteRequest("/api/sd/upload/start","POST",
+    JSON.stringify({path,name:file.name,size:file.size,token}),"application/json",signal);
+  onProgress(offset);
+  const chunkSize=64*1024;
+  for(let position=offset;position<file.size;position+=chunkSize){
+    if(sdUploadCancelRequested)return false;
+    const end=Math.min(position+chunkSize,file.size);
+    const form=new FormData();
+    form.append("chunk",file.slice(position,end),"chunk.bin");
+    await sdWriteRequest("/api/sd/upload/chunk?"+new URLSearchParams({id,offset:position}),
+      "POST",form,undefined,signal);
+    onProgress(end);
+  }
+  return true;
+}
+async function runSdUploadQueue(){
+  if(!sdUploadQueue||sdWritePending||sdPageSuspended)return;
+  const {files,path,key}=sdUploadQueue;
+  sdWritePending=true;
+  const controller=new AbortController();
+  sdUploadController=controller;
+  updateSdRows();
+  try{
+    const progress=JSON.parse(sessionStorage.getItem(key)||'{"index":0,"skipped":0}');
+    const totalBytes=files.reduce((sum,file)=>sum+file.size,0);
+    let previousBytes=files.slice(0,progress.index).reduce((sum,file)=>sum+file.size,0);
+    for(;progress.index<files.length&&!sdUploadCancelRequested;){
+      const file=files[progress.index];
+      sdTransferStatus.textContent=`Uploading ${file.name}…`;
+      try{
+        const complete=await uploadSdFile(file,path,`${key}-${progress.index}`,controller.signal,bytes=>{
+          sdUploadProgress.value=totalBytes?100*(previousBytes+bytes)/totalBytes:0;
+          if(!sdUploadCancelRequested){
+            sdTransferStatus.textContent=`Uploading ${file.name} (${progress.index+1}/${files.length}) · ${Math.floor(bytes*100/file.size)}%`;
+          }
+        });
+        if(!complete)break;
+      }catch(error){
+        if(error.message!=="A file with this name already exists")throw error;
+        progress.skipped++;
+      }
+      previousBytes+=file.size;
+      sdUploadProgress.value=totalBytes?100*previousBytes/totalBytes:0;
+      progress.index++;
+      sessionStorage.setItem(key,JSON.stringify(progress));
+    }
+    if(progress.index<files.length)return;
+    await sdQueueStorage("readwrite",store=>store.delete(sdQueueKey));
+    sessionStorage.removeItem(key);
+    sdUploadQueue=null;
+    if(view==="sd"&&sdPath===path)await loadDirectory(path);
+    const uploaded=files.length-progress.skipped;
+    sdTransferStatus.textContent=`Uploaded ${uploaded} of ${files.length} ${files.length===1?"song":"songs"}.`+
+      (progress.skipped?` Skipped ${progress.skipped} with an existing filename.`:"");
+  }catch(error){
+    if(!controller.signal.aborted&&!sdUploadCancelRequested)sdTransferStatus.textContent=`Upload paused. ${error.message}`;
+  }finally{
+    sdUploadController=null;
+    sdWritePending=false;
+    const cancel=sdUploadCancelRequested;
+    sdUploadCancelRequested=false;
+    if(cancel&&sdUploadQueue)await discardSdUploadQueue();
+    else updateSdRows();
+  }
+}
+async function uploadSdFiles(files){
+  if(!files.length||sdUploadButton.disabled||sdUploadQueue)return;
+  const queue={files,path:sdPath,key:"sd-upload-"+Date.now().toString(36)+Math.random().toString(36).slice(2)};
+  sdWritePending=true;
+  updateSdRows();
+  try{
+    await sdQueueStorage("readwrite",store=>store.put(queue,sdQueueKey));
+    sdUploadQueue=queue;
+    sdUploadProgress.value=0;
+  }catch(error){
+    sdTransferStatus.textContent=`Could not save the upload queue. ${error.message}`;
+  }finally{
+    sdWritePending=false;
+    updateSdRows();
+  }
+  await runSdUploadQueue();
+}
+async function discardSdUploadQueue(){
+  if(!sdUploadQueue||sdWritePending)return;
+  const {key,path}=sdUploadQueue;
+  sdWritePending=true;
+  resumeSdUpload=false;
+  updateSdRows();
+  try{
+    const {index}=JSON.parse(sessionStorage.getItem(key)||'{"index":0}');
+    const {cleanupPending}=await sdWriteRequest("/api/sd/upload?"+
+      new URLSearchParams({token:`${key}-${index}`}),"DELETE");
+    await sdQueueStorage("readwrite",store=>store.delete(sdQueueKey));
+    sessionStorage.removeItem(key);
+    sdUploadQueue=null;
+    if(view==="sd"&&sdPath===path)await loadDirectory(path);
+    sdTransferStatus.textContent=cleanupPending
+      ?"Upload cancelled. SD cleanup will retry while playback is idle."
+      :"Upload cancelled.";
+  }catch(error){
+    sdTransferStatus.textContent=error.message;
+  }finally{
+    sdWritePending=false;
+    updateSdRows();
+  }
+}
+async function deleteSdTrack(entry){
+  if(sdWritePending||controlPending||!playerState.sdWriteAvailable||
+    !window.confirm(`Permanently delete "${entry.name}" from the SD card?`))return;
+  const path=sdPath;
+  sdWritePending=true;
+  updateSdRows();
+  try{
+    await sdWriteRequest("/api/sd/file?"+new URLSearchParams({path:entry.path}),"DELETE");
+    if(lastSdTrack===entry.path)lastSdTrack="";
+    playingDirectory=null;
+    if(view==="sd"&&sdPath===path)await loadDirectory(path);
+    sdTransferStatus.textContent=`Deleted ${entry.name}.`;
+  }catch(error){
+    sdTransferStatus.textContent=error.message;
+  }finally{
+    sdWritePending=false;
+    updateSdRows();
+  }
 }
 async function loadDirectory(path){
   const version=++directoryVersion;
@@ -694,6 +929,41 @@ for(const tab of [radioTab,sdTab]){
 window.addEventListener("popstate",updateView);
 sdUp.onclick=()=>navigate(directoryUrl(parentDirectory(sdPath)));
 document.querySelector("#sdRefresh").onclick=()=>loadDirectory(sdPath);
+sdUploadButton.onclick=()=>sdUploadQueue?runSdUploadQueue():sdUploadFiles.click();
+sdDiscardUpload.onclick=()=>{
+  if(!sdUploadController){
+    discardSdUploadQueue();
+    return;
+  }
+  sdUploadCancelRequested=true;
+  resumeSdUpload=false;
+  sdTransferStatus.textContent="Cancelling upload…";
+  updateSdRows();
+};
+sdUploadFiles.onchange=()=>{
+  const files=Array.from(sdUploadFiles.files);
+  sdUploadFiles.value="";
+  uploadSdFiles(files);
+};
+window.addEventListener("pagehide",()=>{
+  sdPageSuspended=true;
+  sdUploadController?.abort();
+});
+window.addEventListener("pageshow",event=>{
+  sdPageSuspended=false;
+  if(event.persisted)restoreSdUploadQueue();
+});
+async function restoreSdUploadQueue(){
+  try{
+    sdUploadQueue=await sdQueueStorage("readonly",store=>store.get(sdQueueKey));
+    resumeSdUpload=Boolean(sdUploadQueue);
+    if(sdUploadQueue)sdTransferStatus.textContent="Upload queued. Waiting to resume…";
+    updateSdRows();
+  }catch(error){
+    if(view==="sd")sdTransferStatus.textContent=`Could not restore the upload queue. ${error.message}`;
+  }
+}
+restoreSdUploadQueue();
 playButton.onclick=()=>{
   if(view==="radio")sendControl({action:"play"});
   else playSdTrack(sdStartTrack());

@@ -6,6 +6,9 @@
 #include <SD.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <esp_ota_ops.h>
+#include <esp_timer.h>
+#include <cstdarg>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -26,10 +29,12 @@
 // Affichage et tactile avant Audio.h
 #include "radio_display.h"
 #include "codec_icons.h"
+#include "pcm_badge_digits.h"
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
 #include "audio_playback.h"
+#include "serial_diagnostics.h"
 #include <mbedtls/base64.h>
 
 // ==========================================
@@ -53,6 +58,7 @@ enum class FirmwareUpdateState : uint8_t {
     Available,
     UpToDate,
     Installing,
+    CheckUnavailable,
     Failed
 };
 
@@ -122,6 +128,7 @@ struct NtpSyncRecord {
     uint32_t count;
     time_t time;
     char server[NTP_SERVER_MAX_LENGTH + IPADDR_STRLEN_MAX + 4];
+    char peerIp[IPADDR_STRLEN_MAX];
 };
 NtpSyncRecord lastNtpSync = {};
 portMUX_TYPE ntpSyncMux = portMUX_INITIALIZER_UNLOCKED;
@@ -167,6 +174,8 @@ bool radioIconUploadStarted = false;
 uint32_t radioIconUploadStationId = 0;
 size_t radioIconUploadBytes = 0;
 bool radioIconUploadFailed = false;
+bool radioIconUploadBusy = false;
+bool stationImportPending = false;
 String radioIconUploadError;
 DNSServer wifiDnsServer;
 bool wifiDnsActive = false;
@@ -225,12 +234,12 @@ bool sdAlacPlayback = false;
 uint32_t sdPlaybackStartedAt = 0;
 uint32_t sdPlaybackId = 0;
 uint32_t sdPlaybackOffset = 0;
-uint32_t sdDmaBacklogStart = 0;
 char sdPlaybackPath[SD_PATH_MAX] = "";
 char sdPlaybackName[128] = "";
-bool sdArtworkAvailable = false;
+std::unique_ptr<uint8_t, decltype(&free)> sdArtwork(nullptr, &free);
+uint32_t sdArtworkSize = 0;
+bool sdArtworkIsJpeg = false;
 uint32_t sdArtworkVersion = 0;
-char sdArtworkPath[32] = "";
 bool stationVolumesDirty = false;
 uint32_t lastStationVolumeChange = 0;
 constexpr size_t NO_STATION = SIZE_MAX;
@@ -314,6 +323,7 @@ uint32_t wifiProvisioningConnectStartedAt = 0;
 uint32_t wifiProvisioningRestartAt = 0;
 const char* wifiProvisioningError = nullptr;
 uint32_t deviceHostnameRestartAt = 0;
+uint32_t maintenanceRestartAt = 0;
 bool wifiResetConfirmationVisible = false;
 bool wifiResetFailed = false;
 bool firmwareInstallConfirmationVisible = false;
@@ -327,7 +337,8 @@ enum ScreenMode {
     SCREEN_MAIN,
     SCREEN_MENU,
     SCREEN_SD_BROWSER,
-    SCREEN_WIFI_SETUP
+    SCREEN_WIFI_SETUP,
+    SCREEN_BOOT
 };
 
 ScreenMode currentScreen = SCREEN_MAIN;
@@ -339,12 +350,82 @@ uint32_t lastWifiCheck = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t lastWifiDraw = 0;
 uint32_t lastClockDraw = 0;
-uint32_t lastLog = 0;
 std::atomic<bool> serialDiagnosticsEnabled{false};
 constexpr char DIAGNOSTICS_NAMESPACE[] = "radio-diag";
 constexpr char DIAGNOSTICS_KEY[] = "serial";
 
-#define DIAGNOSTICS_LOG(call) do { if (serialDiagnosticsEnabled.load()) { call; } } while (false)
+namespace {
+portMUX_TYPE serialEventMux = portMUX_INITIALIZER_UNLOCKED;
+char serialEvent[128] = "";
+constexpr size_t M3U_URL_COLUMNS = 68;
+constexpr size_t M3U_URL_ROWS = 4;
+constexpr size_t M3U_DISPLAY_URL_LENGTH = M3U_URL_COLUMNS * M3U_URL_ROWS;
+struct M3uShortAttempt {
+    const char* result;
+    char url[41];
+    uint32_t number;
+};
+struct M3uDiagnostic {
+    const char* status = "--";
+    const char* result = "--";
+    char url[M3U_DISPLAY_URL_LENGTH + 1] = {};
+    char playlist[58] = {};
+    M3uShortAttempt earlier[2] = {};
+    uint32_t number = 0;
+};
+M3uDiagnostic m3uDiagnostic;
+
+}
+
+void recordSerialDiagnostic(const char* format, ...) {
+    if (!serialDiagnosticsEnabled.load(std::memory_order_relaxed)) return;
+    char message[sizeof(serialEvent)] = {};
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    portENTER_CRITICAL(&serialEventMux);
+    memcpy(serialEvent, message, sizeof(serialEvent));
+    portEXIT_CRITICAL(&serialEventMux);
+}
+
+void recordM3uDiagnostic(const char* status, const char* attemptedUrl) {
+    if (!serialDiagnosticsEnabled.load(std::memory_order_relaxed)) return;
+    char captured[M3U_DISPLAY_URL_LENGTH + 1] = {};
+    if (attemptedUrl && strlcpy(captured, attemptedUrl, sizeof(captured)) >= sizeof(captured)) {
+        memcpy(captured + sizeof(captured) - 4, "...", 3);
+    }
+
+    portENTER_CRITICAL(&serialEventMux);
+    if (attemptedUrl) {
+        if (m3uDiagnostic.number) {
+            m3uDiagnostic.earlier[1] = m3uDiagnostic.earlier[0];
+            auto& prior = m3uDiagnostic.earlier[0];
+            prior.number = m3uDiagnostic.number;
+            prior.result = m3uDiagnostic.result;
+            if (strlcpy(prior.url, m3uDiagnostic.url, sizeof(prior.url)) >= sizeof(prior.url)) {
+                memcpy(prior.url + sizeof(prior.url) - 4, "...", 3);
+            }
+        }
+        ++m3uDiagnostic.number;
+        memcpy(m3uDiagnostic.url, captured, sizeof(captured));
+    }
+    m3uDiagnostic.result = status;
+    m3uDiagnostic.status = status;
+    portEXIT_CRITICAL(&serialEventMux);
+}
+
+void recordM3uPlaylistPhase(const char* status, const char* playlistUrl) {
+    if (!serialDiagnosticsEnabled.load(std::memory_order_relaxed)) return;
+    portENTER_CRITICAL(&serialEventMux);
+    m3uDiagnostic.status = status;
+    if (playlistUrl && strlcpy(m3uDiagnostic.playlist, playlistUrl,
+                              sizeof(m3uDiagnostic.playlist)) >= sizeof(m3uDiagnostic.playlist)) {
+        memcpy(m3uDiagnostic.playlist + sizeof(m3uDiagnostic.playlist) - 4, "...", 3);
+    }
+    portEXIT_CRITICAL(&serialEventMux);
+}
+
 uint32_t lastTouchCheck = 0;
 
 constexpr uint32_t WIFI_RETRY_MS = 15000;
@@ -352,8 +433,10 @@ constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
 constexpr size_t MENU_VISIBLE_STATIONS = 3;
 constexpr int MENU_CARD_X = 16;
 constexpr int MENU_CARD_STRIDE = 96;
-constexpr int MENU_CARD_Y = 55;
+constexpr int MENU_CARD_Y = 38;
+constexpr int SD_FOLDER_CARD_Y = 55;
 constexpr int MENU_CARD_SIZE = 82;
+constexpr int RADIO_CARD_SIZE = 92;
 constexpr int WIFI_RESET_BUTTON_X = 12;
 constexpr int FIRMWARE_UPDATE_BUTTON_X = 164;
 constexpr int WIFI_SETUP_BUTTON_Y = 59;
@@ -370,7 +453,7 @@ constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
 constexpr int MENU_TILE_HEIGHT = 170 - MENU_CARD_Y;
 constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
 constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
-constexpr int RADIO_ICON_SIZE = 64;
+constexpr int RADIO_ICON_SIZE = 76;
 constexpr int MAIN_ICON_Y = 31;
 constexpr int MAIN_ICON_SIZE = 139;
 constexpr int MAIN_ICON_X = 320 - MAIN_ICON_SIZE;
@@ -419,7 +502,6 @@ uint32_t menuTileStationIds[MENU_TILE_CACHE_SIZE] = {};
 bool menuTileSelected[MENU_TILE_CACHE_SIZE] = {};
 bool menuTileCacheReady = false;
 bool menuCarouselFrameReady = false;
-int menuDisplayedPage = -1;
 
 // ==========================================
 // TOUCH HOME BUTTON
@@ -475,19 +557,19 @@ void onWifiEvent(WiFiEvent_t event,
 
         case ARDUINO_EVENT_WIFI_STA_START:
             wifiEventState = 1;
-            DIAGNOSTICS_LOG(Serial.println("[WiFi] Radio started"));
+            recordSerialDiagnostic("[WiFi] Radio started");
             break;
 
         case ARDUINO_EVENT_WIFI_STA_CONNECTED:
             wifiEventState = 2;
             wifiLastReason = 0;
-            DIAGNOSTICS_LOG(Serial.println("[WiFi] Associated"));
+            recordSerialDiagnostic("[WiFi] Associated");
             break;
 
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
             wifiEventState = 3;
             wifiLastReason = 0;
-            DIAGNOSTICS_LOG(Serial.println("[WiFi] Got IP"));
+            recordSerialDiagnostic("[WiFi] Got IP");
             break;
 
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
@@ -495,10 +577,10 @@ void onWifiEvent(WiFiEvent_t event,
             wifiLastReason =
                 info.wifi_sta_disconnected.reason;
 
-            DIAGNOSTICS_LOG(Serial.printf(
+            recordSerialDiagnostic(
                 "[WiFi] Disconnected: %u\n",
                 wifiLastReason
-            ));
+            );
             break;
 
         default:
@@ -523,9 +605,9 @@ int getWifiLevel(int rssi) {
 // ==========================================
 // WIFI INDICATOR
 // ==========================================
-enum TopBarInk : uint8_t { BarBlack, BarCyan, BarWhite, BarGreen, BarGrey };
+enum TopBarInk : uint8_t { BarBlack, BarCoral, BarGrey };
 constexpr uint16_t TOP_BAR_COLORS[] = {
-    TFT_BLACK, TFT_CYAN, TFT_WHITE, TFT_GREEN, TFT_DARKGREY
+    TFT_BLACK, BROWSER_CORAL, TFT_DARKGREY
 };
 
 void drawTopBar() {
@@ -551,7 +633,7 @@ void drawTopBar() {
         : &display;
     canvas->setFont(&lgfx::fonts::Font2);
     canvas->setTextSize(1);
-    canvas->setTextColor(ink(BarCyan), ink(BarBlack));
+    canvas->setTextColor(ink(BarCoral), ink(BarBlack));
     canvas->drawString(headerClockText, 10, 8);
 
     const bool connected = WiFi.status() == WL_CONNECTED;
@@ -570,12 +652,10 @@ void drawTopBar() {
             WIFI_BARS_X - canvas->textWidth(signalStrength) - 8;
         const int addressWidth = signalX - addressX - 8;
         if (addressWidth > 0) {
-            canvas->setTextColor(ink(BarWhite), ink(BarBlack));
             canvas->setClipRect(addressX, 0, addressWidth, 30);
             canvas->drawString(address, addressX, 8);
             canvas->clearClipRect();
         }
-        canvas->setTextColor(ink(BarGreen), ink(BarBlack));
         canvas->drawString(signalStrength, signalX, 8);
         level = getWifiLevel(rssi);
     }
@@ -583,7 +663,7 @@ void drawTopBar() {
     for (int i = 0; i < 5; ++i) {
         const int x = WIFI_BARS_X + i * WIFI_BAR_STRIDE;
         const int height = WIFI_BAR_HEIGHTS[i];
-        const uint16_t color = ink(i < level ? BarGreen : BarGrey);
+        const uint16_t color = ink(i < level ? BarCoral : BarGrey);
         canvas->fillRect(
             x, 26 - height, WIFI_BAR_WIDTH, height, color);
     }
@@ -659,12 +739,11 @@ bool playSdFile(const char* path);
 bool prepareSdArtwork(const char* path);
 void initSdCard();
 void getStationInitials(const char* name, char initials[3]);
-void drawStationArtwork(uint32_t stationId, int x, int y, int size);
-void drawSdArtwork(LovyanGFX& target, int x, int y, int size);
-void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
-                        int x, int y, int size);
+void drawPlaybackArtwork(const RadioStation* station, const char* initials);
+bool drawStationArtwork(LovyanGFX& target, uint32_t stationId,
+                        int x, int y, int size, bool removeInvalid = true);
 void resetCodecBadge();
-void drawMenuScreen();
+void drawMenuScreen(bool reusePreparedTiles = false);
 void drawSdBrowserScreen();
 void invalidateMenuTileCache();
 void drawMenuCarousel();
@@ -677,7 +756,10 @@ void runPlayerCommand(Command command) {
 }
 
 void stopPlayerAudio() {
-    runPlayerCommand([](Audio& audio) { audio.stopSong(); });
+    runPlayerCommand([](Audio& audio) {
+        audio.stopSong();
+        audio.clearM3uTrial();
+    });
 }
 
 void setRadioStatus(const char* message, bool redraw = true) {
@@ -690,6 +772,7 @@ void setRadioStatus(const char* message, bool redraw = true) {
 
 void finishSdPlayback(const char* status, bool redraw = true) {
     sdPlaybackActive = false;
+    sdArtwork.reset();
     sdAlacPlayback = false;
     radioPlaybackStopped = true;
     trackTitle[0] = '\0';
@@ -750,6 +833,7 @@ void updateAudioMetadata() {
     bool stationNameUpdated;
     bool streamTitleUpdated;
 
+    bool sdLabelsChanged = false;
     portENTER_CRITICAL(&audioInfoMux);
     stationNameUpdated = pendingStationNameUpdate;
     streamTitleUpdated = pendingStreamTitleUpdate;
@@ -765,6 +849,7 @@ void updateAudioMetadata() {
         pendingStreamTitleUpdate = false;
     }
     if (sdPlaybackActive) {
+        sdLabelsChanged = pendingSdTitle[0] || pendingSdArtist[0];
         if (pendingSdTitle[0]) strlcpy(trackTitle, pendingSdTitle, sizeof(trackTitle));
         if (pendingSdArtist[0]) strlcpy(trackArtist, pendingSdArtist, sizeof(trackArtist));
         if (pendingSdAlbum[0]) strlcpy(trackAlbum, pendingSdAlbum, sizeof(trackAlbum));
@@ -773,6 +858,7 @@ void updateAudioMetadata() {
     pendingSdArtist[0] = '\0';
     pendingSdAlbum[0] = '\0';
     portEXIT_CRITICAL(&audioInfoMux);
+    if (sdLabelsChanged && currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 
     if (sdPlaybackActive) return;
 
@@ -812,7 +898,7 @@ void clearAudioBufferBar(bool forceRedraw) {
 }
 
 void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
-    if (currentScreen != SCREEN_MAIN) return;
+    if (currentScreen != SCREEN_MAIN || sdPlaybackActive) return;
     if (!forceRedraw &&
         now - lastAudioBufferBarUpdate < AUDIO_BUFFER_BAR_UPDATE_MS) {
         return;
@@ -879,6 +965,107 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
     audioBufferBarFillWidth = fillWidth;
     audioBufferBarFillColor = fillColor;
     audioBufferBarVisible = true;
+}
+
+constexpr int PCM_BADGE_PADDING = 3;
+constexpr int PCM_BADGE_GAP = 3;
+constexpr int PCM_BADGE_X = 92;
+constexpr int PCM_BADGE_AREA_WIDTH = MAIN_ICON_X - PCM_BADGE_X - 1;
+
+int pcmDigitWidth(const char* value) {
+    int width = 0;
+    for (; *value; ++value) {
+        width += *value == '.' ? PCM_DECIMAL_WIDTH : PCM_GLYPH_WIDTH;
+    }
+    return width;
+}
+
+void drawPcmDigits(const char* value, int x, int y, uint16_t color) {
+    constexpr lgfx::rgb565_t ink(0x2104);
+    const lgfx::rgb565_t background(color);
+    lgfx::rgb565_t pixels[PCM_GLYPH_WIDTH * PCM_GLYPH_HEIGHT];
+    for (; *value; ++value) {
+        const bool decimal = *value == '.';
+        const int glyph = decimal ? 10 : *value - '0';
+        const int width = decimal ? PCM_DECIMAL_WIDTH : PCM_GLYPH_WIDTH;
+        for (int row = 0; row < PCM_GLYPH_HEIGHT; ++row) {
+            for (int column = 0; column < width; ++column) {
+                const unsigned alpha = PCM_GLYPH_COVERAGE[glyph][row][column];
+                const unsigned inverse = 255 - alpha;
+                pixels[row * width + column] = lgfx::rgb565_t(
+                    (ink.R8() * alpha + background.R8() * inverse + 127) / 255,
+                    (ink.G8() * alpha + background.G8() * inverse + 127) / 255,
+                    (ink.B8() * alpha + background.B8() * inverse + 127) / 255);
+            }
+        }
+        display.pushImage(x, y, width, PCM_GLYPH_HEIGHT, pixels);
+        x += width;
+    }
+}
+
+int drawPcmValueBadge(const char* value, int x, uint16_t color, bool smooth) {
+    constexpr int badgeY = 107;
+    constexpr int badgeHeight = 27;
+    constexpr uint16_t ink = 0x2104;
+    const int width = (smooth ? pcmDigitWidth(value) : display.textWidth(value)) +
+        2 * PCM_BADGE_PADDING;
+    display.fillRoundRect(x, badgeY, width, badgeHeight, 7, color);
+    if (smooth) {
+        drawPcmDigits(value, x + PCM_BADGE_PADDING,
+                      badgeY + (badgeHeight - PCM_GLYPH_HEIGHT) / 2, color);
+    } else {
+        display.setTextDatum(middle_center);
+        display.setTextColor(ink, color);
+        display.drawString(value, x + width / 2, badgeY + badgeHeight / 2);
+        display.setTextDatum(top_left);
+    }
+    return x + width + PCM_BADGE_GAP;
+}
+
+void drawSdPcmBadges(const SdPcmFormat& format) {
+    constexpr uint16_t neutral = 0xC638;
+    char rate[16] = "";
+    char depth[4] = "";
+    if (format.sampleRate) snprintf(rate, sizeof(rate), "%g", format.sampleRate / 1000.0);
+    if (format.bitDepth) snprintf(depth, sizeof(depth), "%u", unsigned(format.bitDepth));
+    const auto badgeWidth = [&] {
+        return (rate[0] ? display.textWidth(rate) + 2 * PCM_BADGE_PADDING : 0) +
+            (depth[0] ? display.textWidth(depth) + 2 * PCM_BADGE_PADDING : 0) +
+            (rate[0] && depth[0] ? PCM_BADGE_GAP : 0);
+    };
+    const int smoothWidth = pcmDigitWidth(rate) + pcmDigitWidth(depth) +
+        (rate[0] ? 2 * PCM_BADGE_PADDING : 0) +
+        (depth[0] ? 2 * PCM_BADGE_PADDING : 0) +
+        (rate[0] && depth[0] ? PCM_BADGE_GAP : 0);
+    const bool smooth = smoothWidth <= PCM_BADGE_AREA_WIDTH &&
+        rate[strspn(rate, "0123456789.")] == '\0';
+    if (!smooth) {
+        display.setFont(&lgfx::fonts::FreeSansBold9pt7b);
+        if (badgeWidth() > PCM_BADGE_AREA_WIDTH) display.setFont(&lgfx::fonts::Font0);
+    }
+    int x = PCM_BADGE_X;
+    display.startWrite();
+    if (format.sampleRate) {
+        uint16_t color = neutral;
+        switch (format.sampleRate) {
+        case 44100: color = BROWSER_CORAL; break;
+        case 48000: color = 0xF5F0; break; // amber
+        case 96000: color = 0xCDBD; break; // lavender
+        }
+        x = drawPcmValueBadge(rate, x, color, smooth);
+    }
+    if (format.bitDepth) {
+        uint16_t color = neutral;
+        switch (format.bitDepth) {
+        case 16: color = 0xF535; break; // rose
+        case 24: color = 0xF633; break; // peach
+        case 32: color = 0xDE1D; break; // lilac
+        }
+        drawPcmValueBadge(depth, x, color, smooth);
+    }
+    display.endWrite();
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+    display.setFont(&lgfx::fonts::Font2);
 }
 
 void drawAudioInfo() {
@@ -971,26 +1158,14 @@ void drawAudioInfo() {
     if (currentScreen != SCREEN_MAIN || !codecBadgeDirty) return;
 
     if (codecBadgeIcon != CodecBadgeIcon::NONE) {
-        display.fillRect(10, 103, 162, 36, TFT_BLACK);
+        display.fillRect(10, 103, MAIN_ICON_X - 10, 36, TFT_BLACK);
         const auto& icon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
         display.pushImage(10, 104 + (34 - icon.height) / 2,
                           icon.width, icon.height, icon.lcd);
         display.setTextColor(TFT_WHITE, TFT_BLACK);
         if (sdPlaybackActive &&
             (codecBadgeIcon == CodecBadgeIcon::FLAC || codecBadgeIcon == CodecBadgeIcon::ALAC)) {
-            char sampleRate[16];
-            char bitDepth[10];
-            if (sdPcmFormat.sampleRate && sdPcmFormat.bitDepth) {
-                snprintf(sampleRate, sizeof(sampleRate), "%g kHz", sdPcmFormat.sampleRate / 1000.0);
-                snprintf(bitDepth, sizeof(bitDepth), "%u-bit", unsigned(sdPcmFormat.bitDepth));
-            } else {
-                snprintf(sampleRate, sizeof(sampleRate), "-- kHz");
-                snprintf(bitDepth, sizeof(bitDepth), "-- bit");
-            }
-            display.setFont(&lgfx::fonts::Font0);
-            display.drawString(sampleRate, 100, 106);
-            display.drawString(bitDepth, 100, 117);
-            display.setFont(&lgfx::fonts::Font2);
+            drawSdPcmBadges(sdPcmFormat);
         } else {
             display.drawString(codecBadgeText, 100, 113);
         }
@@ -1120,17 +1295,20 @@ void updateMainTextMarquees(uint32_t now) {
 void setScreenMode(ScreenMode mode);
 
 void drawVolumeButton() {
-    constexpr int x = VOLUME_BUTTON_X + 6;
-    constexpr int y = VOLUME_BUTTON_Y + 7;
+    constexpr int x = VOLUME_BUTTON_X + VOLUME_BUTTON_WIDTH / 2;
+    constexpr int y = VOLUME_BUTTON_Y + VOLUME_BUTTON_HEIGHT / 2;
+    constexpr int radius = 10; // Keep the outline below the codec badge and buffer bar.
+    constexpr uint16_t glyph = BROWSER_CORAL;
+    display.drawCircle(x, y, radius, glyph);
     if (volumePanelOpen) {
-        display.drawWideLine(x + 7, y + 6, x + 21, y + 20, 1, TFT_CYAN);
-        display.drawWideLine(x + 21, y + 6, x + 7, y + 20, 1, TFT_CYAN);
+        display.drawWideLine(x - 4, y - 4, x + 4, y + 4, 1, glyph);
+        display.drawWideLine(x + 4, y - 4, x - 4, y + 4, 1, glyph);
     } else {
-        display.fillRect(x + 1, y + 9, 13, 9, TFT_CYAN);
-        display.fillTriangle(x + 5, y + 9, x + 13, y + 3, x + 13, y + 9, TFT_CYAN);
-        display.fillTriangle(x + 5, y + 17, x + 13, y + 17, x + 13, y + 23, TFT_CYAN);
-        display.fillArc(x + 11, y + 13, 9, 7, 320, 40, TFT_CYAN);
-        display.fillArc(x + 11, y + 13, 15, 13, 320, 40, TFT_CYAN);
+        display.fillRect(x - 6, y - 2, 4, 5, glyph);
+        display.fillTriangle(x - 3, y - 2, x, y - 5, x, y + 5, glyph);
+        display.fillTriangle(x - 3, y - 2, x, y + 5, x - 3, y + 2, glyph);
+        display.fillArc(x, y, 4, 3, 315, 45, glyph);
+        display.fillArc(x, y, 7, 6, 315, 45, glyph);
     }
 }
 
@@ -1151,6 +1329,13 @@ void drawVolumeLevel() {
                      knobX - VOLUME_TRACK_LEFT + 1, 5, BROWSER_CORAL);
     display.fillCircle(knobX, VOLUME_TRACK_Y, 7, TFT_WHITE);
 }
+
+bool canWriteStationFlash() {
+    return !playbackState.running && !sdPlaybackActive && !webPlaybackStopPending &&
+           (radioPlaybackStopped || requestedStationIndex >= radioStationCount);
+}
+
+constexpr char STATION_FLASH_BUSY[] = "Stop playback to save stations or artwork.";
 
 void saveStationVolumesIfDue(uint32_t now);
 
@@ -1201,26 +1386,11 @@ void drawMainScreen() {
         display.setTextColor(TFT_WHITE, BROWSER_PANEL);
         display.drawString("Volume", VOLUME_TRACK_LEFT, MAIN_ICON_Y + 12);
         drawVolumeLevel();
-    } else if (sdPlaybackActive) {
+    } else if (sdPlaybackActive || requestedStationIndex < radioStationCount) {
+        const RadioStation* station = sdPlaybackActive ? nullptr : &radioStations[requestedStationIndex];
         char initials[3];
-        getStationInitials(sdPlaybackName, initials);
-        display.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
-        display.drawString(
-            initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
-            MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
-        drawSdArtwork(
-            display, MAIN_ICON_X + 5, MAIN_ICON_Y + 5, MAIN_ICON_SIZE - 10);
-    } else if (radioStationCount && requestedStationIndex < radioStationCount) {
-        char initials[3];
-        getStationInitials(
-            radioStations[requestedStationIndex].name, initials);
-        display.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
-        display.drawString(
-            initials, MAIN_ICON_X + (MAIN_ICON_SIZE - 16) / 2,
-            MAIN_ICON_Y + (MAIN_ICON_SIZE - 16) / 2);
-        drawStationArtwork(
-            radioStations[requestedStationIndex].id,
-            MAIN_ICON_X + 5, MAIN_ICON_Y + 5, MAIN_ICON_SIZE - 10);
+        getStationInitials(station ? station->name : sdPlaybackName, initials);
+        drawPlaybackArtwork(station, initials);
     }
 
     drawVolumeButton();
@@ -1259,11 +1429,11 @@ void initRadioIconCache() {
     radioIconCacheReady =
         LittleFS.begin(true, "/littlefs", 10, "radio_icons");
     if (radioIconCacheReady) {
-        DIAGNOSTICS_LOG(Serial.printf("[Icons] Cache ready: %lu bytes available\n",
+        recordSerialDiagnostic("[Icons] Cache ready: %lu bytes available\n",
                       static_cast<unsigned long>(
-                          LittleFS.totalBytes() - LittleFS.usedBytes())));
+                          LittleFS.totalBytes() - LittleFS.usedBytes()));
     } else {
-        DIAGNOSTICS_LOG(Serial.println("[Icons] Cache filesystem initialization failed"));
+        recordSerialDiagnostic("[Icons] Cache filesystem initialization failed");
     }
 }
 
@@ -1340,19 +1510,27 @@ void copyStation(RadioStation& station, uint32_t id, const char* name,
     station.volume = DEFAULT_STATION_VOLUME;
 }
 
-void loadDefaultRadioStations() {
-    constexpr size_t count = sizeof(DEFAULT_RADIO_STATIONS) / sizeof(DEFAULT_RADIO_STATIONS[0]);
-    StationList defaults = allocateStations(count);
-    if (!defaults) {
-        DIAGNOSTICS_LOG(Serial.println("[Radio] Could not allocate default station list"));
-        return;
-    }
-    for (size_t i = 0; i < count; ++i) {
+constexpr size_t DEFAULT_RADIO_STATION_COUNT =
+    sizeof(DEFAULT_RADIO_STATIONS) / sizeof(DEFAULT_RADIO_STATIONS[0]);
+
+StationList createDefaultRadioStations() {
+    StationList defaults = allocateStations(DEFAULT_RADIO_STATION_COUNT);
+    if (!defaults) return nullptr;
+    for (size_t i = 0; i < DEFAULT_RADIO_STATION_COUNT; ++i) {
         const auto& station = DEFAULT_RADIO_STATIONS[i];
         copyStation(defaults[i], station.id, station.name, station.url);
     }
+    return defaults;
+}
+
+void loadDefaultRadioStations() {
+    StationList defaults = createDefaultRadioStations();
+    if (!defaults) {
+        recordSerialDiagnostic("[Radio] Could not allocate default station list");
+        return;
+    }
     radioStations = std::move(defaults);
-    radioStationCount = count;
+    radioStationCount = DEFAULT_RADIO_STATION_COUNT;
     nextRadioStationId = 6;
 }
 
@@ -1398,32 +1576,34 @@ bool persistRadioStations(const RadioStation* stations, size_t count) {
 }
 
 void saveStationVolumesIfDue(uint32_t now) {
-    if (!stationVolumesDirty ||
+    if (!stationVolumesDirty || !canWriteStationFlash() ||
         now - lastStationVolumeChange < STATION_VOLUME_SAVE_DELAY_MS) {
         return;
     }
     if (persistRadioStations(radioStations.get(), radioStationCount)) {
         stationVolumesDirty = false;
     } else {
-        Serial.println("[Radio] Failed to save station volume settings");
+        recordSerialDiagnostic("[Radio] Failed to save station volume settings");
         lastStationVolumeChange = now;
     }
 }
 
+bool readImageSignature(const uint8_t* signature, size_t length, bool& isJpeg) {
+    constexpr uint8_t pngSignature[] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    isJpeg = length >= 3 && signature[0] == 0xff &&
+        signature[1] == 0xd8 && signature[2] == 0xff;
+    return isJpeg || (length >= sizeof(pngSignature) &&
+                      memcmp(signature, pngSignature, sizeof(pngSignature)) == 0);
+}
+
 bool readImageSignature(const char* path, bool& isJpeg, bool& isPng) {
-    uint8_t signature[8] = {};
+    uint8_t signature[8];
     File file = LittleFS.open(path, "r");
     if (!file) return false;
     const size_t length = file.read(signature, sizeof(signature));
-    file.close();
-    isJpeg = length >= 3 && signature[0] == 0xFF &&
-        signature[1] == 0xD8 && signature[2] == 0xFF;
-    isPng = length == sizeof(signature) && signature[0] == 0x89 &&
-        signature[1] == 'P' && signature[2] == 'N' &&
-        signature[3] == 'G' && signature[4] == 0x0D &&
-        signature[5] == 0x0A && signature[6] == 0x1A &&
-        signature[7] == 0x0A;
-    return isJpeg || isPng;
+    const bool valid = readImageSignature(signature, length, isJpeg);
+    isPng = valid && !isJpeg;
+    return valid;
 }
 
 bool readSdBytes(File& file, uint32_t offset, uint8_t* data, size_t length) {
@@ -1518,8 +1698,8 @@ bool findId3PictureData(File& file, uint32_t bodyOffset, uint32_t bodySize,
     return true;
 }
 
-bool findId3Artwork(File& file, uint32_t start, uint32_t end,
-                   uint32_t& imageOffset, uint32_t& imageSize) {
+template <typename Visitor>
+bool visitId3Frames(File& file, uint32_t start, uint32_t end, Visitor visit) {
     uint8_t header[10];
     if (end - start < sizeof(header) ||
         !readSdBytes(file, start, header, sizeof(header)) ||
@@ -1567,33 +1747,36 @@ bool findId3Artwork(File& file, uint32_t start, uint32_t end,
         if (emptyFrame) return false;
 
         uint32_t frameSize = 0;
-        bool pictureFrame = false;
         if (id3v22) {
             frameSize = (static_cast<uint32_t>(frameHeader[3]) << 16) |
                         (static_cast<uint32_t>(frameHeader[4]) << 8) |
                         static_cast<uint32_t>(frameHeader[5]);
-            pictureFrame = memcmp(frameHeader, "PIC", 3) == 0;
         } else {
             if (header[3] == 4) {
                 if (!readSynchsafe32(frameHeader + 4, frameSize)) return false;
             } else {
                 frameSize = readBigEndian32(frameHeader + 4);
             }
-            pictureFrame = memcmp(frameHeader, "APIC", 4) == 0;
-            if (pictureFrame && frameHeader[9] != 0) pictureFrame = false;
         }
         const uint64_t bodyOffset = static_cast<uint64_t>(position) +
                                     frameHeaderSize;
         if (frameSize == 0 || bodyOffset + frameSize > tagEnd) return false;
-        if (pictureFrame &&
-            findId3PictureData(file, static_cast<uint32_t>(bodyOffset), frameSize,
-                               id3v22, imageOffset, imageSize)) {
-            return true;
-        }
+        if (visit(frameHeader, id3v22, static_cast<uint32_t>(bodyOffset), frameSize)) return true;
         position = static_cast<uint32_t>(bodyOffset + frameSize);
     }
     return false;
 }
+
+bool findId3Artwork(File& file, uint32_t start, uint32_t end,
+                   uint32_t& imageOffset, uint32_t& imageSize) {
+    return visitId3Frames(file, start, end,
+        [&](const uint8_t* frame, bool v22, uint32_t offset, uint32_t size) {
+            const bool picture = v22 ? memcmp(frame, "PIC", 3) == 0
+                                    : memcmp(frame, "APIC", 4) == 0 && frame[9] == 0;
+            return picture && findId3PictureData(file, offset, size, v22, imageOffset, imageSize);
+        });
+}
+
 
 uint32_t readLittleEndian32(const uint8_t* data) {
     return uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
@@ -1621,11 +1804,11 @@ SdPcmFormat readFlacPcmFormat(const char* path) {
     const uint64_t samples = (uint64_t(fields & 15) << 32) | readBigEndian32(header + 22);
     if (samples) {
         // Count decoded PCM in 32-bit words, matching the ALAC adapter.
-        Serial.printf("[FLAC] %lu Hz %u-bit, %u ch, %llu PCM bytes\n",
+        recordSerialDiagnostic("[FLAC] %lu Hz %u-bit, %u ch, %llu PCM bytes\n",
                       static_cast<unsigned long>(sampleRate), unsigned(bitDepth), channels,
                       static_cast<unsigned long long>(samples * channels * sizeof(int32_t)));
     } else {
-        Serial.printf("[FLAC] %lu Hz %u-bit, %u ch, PCM byte count unavailable\n",
+        recordSerialDiagnostic("[FLAC] %lu Hz %u-bit, %u ch, PCM byte count unavailable\n",
                       static_cast<unsigned long>(sampleRate), unsigned(bitDepth), channels);
     }
     return {sampleRate, bitDepth};
@@ -1715,54 +1898,24 @@ void readMp4TrackText(File& file, uint32_t end, const char* item, char* text, si
     else text[0] = '\0';
 }
 
-bool saveSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
-                   const uint8_t* image = nullptr) {
-    constexpr char temporaryPath[] = "/sd_artwork.tmp";
-    if (!radioIconCacheReady || imageSize == 0 ||
-        imageSize > MAX_RADIO_ICON_BYTES || (!image && !source.seek(imageOffset))) {
-        return false;
-    }
+bool cacheSdArtwork(File& source, uint32_t imageOffset, uint32_t imageSize,
+                    const uint8_t* image = nullptr) {
+    if (!imageSize || imageSize > MAX_RADIO_ICON_BYTES) return false;
 
-    LittleFS.remove(temporaryPath);
-    File output = LittleFS.open(temporaryPath, "w");
-    if (!output) return false;
-    uint8_t buffer[512];
-    uint32_t remaining = imageSize;
-    bool copied = true;
-    while (remaining) {
-        const size_t chunk = remaining < sizeof(buffer)
-            ? remaining : sizeof(buffer);
-        const uint8_t* data = image ? image + imageSize - remaining : buffer;
-        if ((!image && source.read(buffer, chunk) != chunk) ||
-            output.write(data, chunk) != chunk) {
-            copied = false;
-            break;
-        }
-        remaining -= chunk;
-    }
-    output.flush();
-    output.close();
-    if (!copied) {
-        LittleFS.remove(temporaryPath);
+    std::unique_ptr<uint8_t, decltype(&free)> data(
+        static_cast<uint8_t*>(ps_malloc(imageSize)), &free);
+    if (!data) return false;
+    if (image) {
+        memcpy(data.get(), image, imageSize);
+    } else if (!readSdBytes(source, imageOffset, data.get(), imageSize)) {
         return false;
     }
 
     bool isJpeg = false;
-    bool isPng = false;
-    if (!readImageSignature(temporaryPath, isJpeg, isPng)) {
-        LittleFS.remove(temporaryPath);
-        return false;
-    }
-    const char* destination = isJpeg ? "/sd_artwork.jpg" : "/sd_artwork.png";
-    LittleFS.remove("/sd_artwork.jpg");
-    LittleFS.remove("/sd_artwork.png");
-    if (!LittleFS.rename(temporaryPath, destination)) {
-        LittleFS.remove(temporaryPath);
-        return false;
-    }
-
-    strlcpy(sdArtworkPath, destination, sizeof(sdArtworkPath));
-    sdArtworkAvailable = true;
+    if (!readImageSignature(data.get(), imageSize, isJpeg)) return false;
+    sdArtwork = std::move(data);
+    sdArtworkSize = imageSize;
+    sdArtworkIsJpeg = isJpeg;
     ++sdArtworkVersion;
     if (sdArtworkVersion == 0) ++sdArtworkVersion;
     return true;
@@ -1819,21 +1972,21 @@ bool saveOggCommentArtwork(File& file, const uint8_t* packet, uint32_t size) {
                 if (field == 1 && decodedSize - imageStart >= 20) {
                     imageStart += 20; // Dimensions, color information, and image length
                     if (readBigEndian32(decoded.get() + imageStart - 4) == decodedSize - imageStart &&
-                        saveSdArtwork(file, 0, decodedSize - imageStart, decoded.get() + imageStart)) {
+                        cacheSdArtwork(file, 0, decodedSize - imageStart, decoded.get() + imageStart)) {
                         return true;
                     }
                 }
             }
-        } else if (saveSdArtwork(file, 0, decodedSize, decoded.get())) {
+        } else if (cacheSdArtwork(file, 0, decodedSize, decoded.get())) {
             return true;
         }
     }
     return false;
 }
 
-bool findOggArtwork(File& file, uint32_t end) {
+template <typename Visitor>
+bool visitOggComments(File& file, uint32_t end, uint32_t maxPacket, Visitor visit) {
     // Vorbis and Opus put the comment packet immediately after identification.
-    constexpr uint32_t maxPacket = 4 * ((MAX_RADIO_ICON_BYTES + 4096 + 2) / 3) + 32768;
     std::unique_ptr<uint8_t, decltype(&free)> packet(nullptr, &free);
     uint32_t pos = 0, packetSize = 0, serial = 0;
     bool firstPacket = true;
@@ -1857,7 +2010,7 @@ bool findOggArtwork(File& file, uint32_t end) {
                     packetSize += length;
                 }
                 if (length < 255) {
-                    if (!firstPacket) return packet && saveOggCommentArtwork(file, packet.get(), packetSize);
+                    if (!firstPacket) return packet && visit(packet.get(), packetSize);
                     firstPacket = false;
                 }
             }
@@ -1865,6 +2018,13 @@ bool findOggArtwork(File& file, uint32_t end) {
         }
     }
     return false;
+}
+
+bool findOggArtwork(File& file, uint32_t end) {
+    constexpr uint32_t maxPacket = 4 * ((MAX_RADIO_ICON_BYTES + 4096 + 2) / 3) + 32768;
+    return visitOggComments(file, end, maxPacket, [&](const uint8_t* packet, uint32_t size) {
+        return saveOggCommentArtwork(file, packet, size);
+    });
 }
 
 bool findWaveArtwork(File& file, uint32_t end, uint32_t& offset, uint32_t& size) {
@@ -1897,7 +2057,8 @@ bool readCafText(File& file, uint32_t end, char* text, size_t capacity) {
     return false;
 }
 
-void readCafTrackTags(File& file, uint32_t end) {
+void readCafTrackTags(File& file, uint32_t end, char* title, size_t titleSize,
+                      char* artist, size_t artistSize, char* album, size_t albumSize) {
     uint32_t pos = 8;
     while (end - pos >= 12) {
         uint8_t chunk[12];
@@ -1915,11 +2076,11 @@ void readCafTrackTags(File& file, uint32_t end) {
                 char value[sizeof(trackAlbum)];
                 if (!readCafText(file, limit, key, sizeof(key)) ||
                     !readCafText(file, limit, value, sizeof(value))) return;
-                if (strcasecmp(key, "album") == 0) strlcpy(trackAlbum, value, sizeof(trackAlbum));
+                if (album && strcasecmp(key, "album") == 0) strlcpy(album, value, albumSize);
                 else if (strcasecmp(key, "artist") == 0 || strcasecmp(key, "author") == 0) {
-                    strlcpy(trackArtist, value, sizeof(trackArtist));
+                    strlcpy(artist, value, artistSize);
                 } else if (strcasecmp(key, "title") == 0) {
-                    strlcpy(trackTitle, value, sizeof(trackTitle));
+                    strlcpy(title, value, titleSize);
                 }
             }
             return;
@@ -1929,13 +2090,6 @@ void readCafTrackTags(File& file, uint32_t end) {
 }
 
 bool prepareSdArtwork(const char* path) {
-    sdArtworkAvailable = false;
-    sdArtworkPath[0] = '\0';
-    if (radioIconCacheReady) {
-        LittleFS.remove("/sd_artwork.jpg");
-        LittleFS.remove("/sd_artwork.png");
-        LittleFS.remove("/sd_artwork.tmp");
-    }
     File audioFile = SD.open(path, FILE_READ);
     if (!audioFile || audioFile.size() > UINT32_MAX) return false;
     const uint32_t end = audioFile.size();
@@ -1950,10 +2104,9 @@ bool prepareSdArtwork(const char* path) {
             readMp4TrackText(audioFile, end, "\xA9" "art", trackArtist, sizeof(trackArtist));
         readMp4TrackText(audioFile, end, "\xA9" "alb", trackAlbum, sizeof(trackAlbum));
     } else if (sdAlacPlayback && memcmp(header, "caff", 4) == 0) {
-        readCafTrackTags(audioFile, end);
+        readCafTrackTags(audioFile, end, trackTitle, sizeof(trackTitle),
+                         trackArtist, sizeof(trackArtist), trackAlbum, sizeof(trackAlbum));
     }
-    if (!radioIconCacheReady) return false;
-
     uint32_t imageOffset = 0;
     uint32_t imageSize = 0;
     bool found = false;
@@ -1968,7 +2121,7 @@ bool prepareSdArtwork(const char* path) {
     } else if (mp4) {
         found = findMp4Metadata(audioFile, 0, end, 0, "covr", imageOffset, imageSize);
     }
-    if (found && saveSdArtwork(audioFile, imageOffset, imageSize)) return true;
+    if (found && cacheSdArtwork(audioFile, imageOffset, imageSize)) return true;
     audioFile.close();
 
     // A same-name cover also works for containers without an embedded cover tag.
@@ -1979,7 +2132,7 @@ bool prepareSdArtwork(const char* path) {
     for (const char* suffix : {".jpg", ".jpeg", ".png"}) {
         File cover = SD.open(base + suffix, FILE_READ);
         if (cover && cover.size() <= MAX_RADIO_ICON_BYTES &&
-            saveSdArtwork(cover, 0, cover.size())) return true;
+            cacheSdArtwork(cover, 0, cover.size())) return true;
     }
     return false;
 }
@@ -2022,8 +2175,8 @@ bool loadStationFile(const char* path) {
     radioStationCount = count;
     nextRadioStationId = greatestId + 1;
     if (nextRadioStationId == 0) nextRadioStationId = 1;
-    DIAGNOSTICS_LOG(Serial.printf("[Web] Loaded %u stations from %s\n",
-                  static_cast<unsigned>(radioStationCount), path));
+    recordSerialDiagnostic("[Web] Loaded %u stations from %s\n",
+                  static_cast<unsigned>(radioStationCount), path);
     return true;
 }
 
@@ -2270,6 +2423,7 @@ bool queueFirmwareUpdateInstall() {
 
     radioPlaybackStopped = true;
     sdPlaybackActive = false;
+    sdArtwork.reset();
     sdAlacPlayback = false;
     selectedStationIndex = -1;
     requestedStationIndex = NO_STATION;
@@ -2289,13 +2443,12 @@ void checkForFirmwareUpdate() {
     if (!getLatestFirmwareRelease(version, sizeof(version), releaseDate,
                                   sizeof(releaseDate), assetUrl,
                                   sizeof(assetUrl), error, sizeof(error))) {
-        setFirmwareUpdateStatus(FirmwareUpdateState::Failed, error);
-        DIAGNOSTICS_LOG(Serial.printf("[OTA] %s\n", error));
+        setFirmwareUpdateStatus(FirmwareUpdateState::CheckUnavailable, error);
         return;
     }
     uint32_t versionParts[3];
     if (!parseFirmwareVersion(version, versionParts)) {
-        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+        setFirmwareUpdateStatus(FirmwareUpdateState::CheckUnavailable,
                                 "Latest release tag is not MAJOR.MINOR.PATCH");
         return;
     }
@@ -2303,16 +2456,16 @@ void checkForFirmwareUpdate() {
         setFirmwareUpdateResult(FirmwareUpdateState::UpToDate, version,
                                 releaseDate, nullptr,
                                 "Firmware is up to date");
-        DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware is up to date (%s)\n",
-                                      version));
+        recordSerialDiagnostic("[OTA] Firmware is up to date (%s)\n",
+                                      version);
         return;
     }
 
     setFirmwareUpdateResult(FirmwareUpdateState::Available, version,
                             releaseDate, assetUrl,
                             "A firmware update is available");
-    DIAGNOSTICS_LOG(Serial.printf("[OTA] Firmware update available: %s\n",
-                                  version));
+    recordSerialDiagnostic("[OTA] Firmware update available: %s\n",
+                                  version);
 }
 
 void installFirmwareUpdate() {
@@ -2446,9 +2599,8 @@ void startFirmwareUpdateWorker() {
                                 12288, nullptr, 1,
                                 &firmwareUpdateTaskHandle, 0) != pdPASS) {
         firmwareUpdateTaskHandle = nullptr;
-        setFirmwareUpdateStatus(FirmwareUpdateState::Failed,
+        setFirmwareUpdateStatus(FirmwareUpdateState::CheckUnavailable,
                                 "Could not start the firmware update service");
-        DIAGNOSTICS_LOG(Serial.println("[OTA] Could not start update worker"));
     }
 }
 
@@ -2461,6 +2613,7 @@ void handleFirmwareUpdateStatus() {
     case FirmwareUpdateState::Available: state = "available"; break;
     case FirmwareUpdateState::UpToDate: state = "upToDate"; break;
     case FirmwareUpdateState::Installing: state = "installing"; break;
+    case FirmwareUpdateState::CheckUnavailable: state = "checkUnavailable"; break;
     case FirmwareUpdateState::Failed: state = "failed"; break;
     }
     JsonDocument document;
@@ -2620,6 +2773,429 @@ bool isSupportedSdAudioFile(const String& path) {
            lowerPath.endsWith(".caf");
 }
 
+constexpr size_t SD_UPLOAD_CHUNK_BYTES = 64 * 1024;
+constexpr uint32_t SD_UPLOAD_TIMEOUT_MS = 120000;
+constexpr uint32_t SD_UPLOAD_CLEANUP_RETRY_MS = 2000;
+struct SdUploadSession {
+    uint32_t id = 0;
+    uint32_t size = 0;
+    uint32_t received = 0;
+    uint32_t updatedAt = 0;
+    bool cleanupPending = false;
+    char token[64] = "";
+    char destination[SD_PATH_MAX] = "";
+    char temporary[32] = "";
+};
+SdUploadSession sdUpload;
+SdUploadSession lastCompletedSdUpload;
+std::unique_ptr<uint8_t, decltype(&free)> sdUploadChunk(nullptr, &free);
+size_t sdUploadChunkSize = 0;
+bool sdUploadChunkComplete = false;
+
+void onSdContentsChanged(const char* path, bool uploaded);
+
+bool canWriteSdCard() {
+    return sdCardReady && wifiCredentialsConfigured && !wifiAPActive &&
+        !sdPlaybackActive && !playbackState.running &&
+        (radioPlaybackStopped || requestedStationIndex >= radioStationCount) &&
+        getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Installing;
+}
+
+bool authorizeSdWrite() {
+    if (radioWebServer.header("X-SD-Write") != "1") {
+        sendJsonError(403, "SD write requests must come from the player");
+        return false;
+    }
+    if (!canWriteSdCard()) {
+        sendJsonError(409, sdCardReady ? "SD uploads and deletion require idle playback"
+                                      : "The SD card is not mounted");
+        return false;
+    }
+    return true;
+}
+
+bool discardSdUpload() {
+    if (sdUpload.id && SD.exists(sdUpload.temporary) && !SD.remove(sdUpload.temporary)) {
+        sdUpload.cleanupPending = true;
+        sdUpload.updatedAt = millis();
+        return false;
+    }
+    sdUpload = {};
+    sdUsedBytes = SD.usedBytes();
+    return true;
+}
+
+void expireSdUpload(uint32_t now) {
+    const uint32_t timeout = sdUpload.cleanupPending ? SD_UPLOAD_CLEANUP_RETRY_MS : SD_UPLOAD_TIMEOUT_MS;
+    if (sdUpload.id && now - sdUpload.updatedAt >= timeout && canWriteSdCard()) {
+        discardSdUpload();
+    }
+}
+
+void sendSdUploadPosition(const SdUploadSession& upload) {
+    char response[64];
+    snprintf(response, sizeof(response), "{\"id\":%lu,\"offset\":%lu}",
+             static_cast<unsigned long>(upload.id), static_cast<unsigned long>(upload.received));
+    radioWebServer.send(200, "application/json", response);
+}
+
+void handleStartSdUpload() {
+    if (!authorizeSdWrite()) return;
+    expireSdUpload(millis());
+    JsonDocument request;
+    if (deserializeJson(request, radioWebServer.arg("plain")) ||
+        !request["size"].is<uint32_t>() || !request["path"].is<const char*>() ||
+        !request["name"].is<const char*>()) {
+        sendJsonError(400, "Expected a folder, filename and file size");
+        return;
+    }
+    const uint32_t size = request["size"].as<uint32_t>();
+    const char* name = request["name"];
+    const char* token = request["token"] | "";
+    char folder[SD_PATH_MAX];
+    char destination[SD_PATH_MAX];
+    if (!size || !name[0] || name[0] == '.' || strpbrk(name, "/\\:*?\"<>|") ||
+        !isSupportedSdAudioFile(name) ||
+        !normalizeSdPath(request["path"].as<const char*>(), folder, sizeof(folder))) {
+        sendJsonError(400, "Invalid filename, folder or unsupported audio file");
+        return;
+    }
+    const int length = snprintf(destination, sizeof(destination), "%s%s%s", folder,
+                                strcmp(folder, "/") == 0 ? "" : "/", name);
+    char normalized[SD_PATH_MAX];
+    if (length <= 0 || length >= sizeof(destination) ||
+        !normalizeSdPath(destination, normalized, sizeof(normalized))) {
+        sendJsonError(400, "Invalid SD destination path");
+        return;
+    }
+    if (strlen(token) >= sizeof(sdUpload.token)) {
+        sendJsonError(400, "Invalid upload token");
+        return;
+    }
+    const auto sameUpload = [&](const SdUploadSession& upload) {
+        return upload.id && token[0] && strcmp(upload.token, token) == 0 &&
+            upload.size == size && strcmp(upload.destination, destination) == 0;
+    };
+    if (sameUpload(lastCompletedSdUpload) && SD.exists(destination)) {
+        sendSdUploadPosition(lastCompletedSdUpload);
+        return;
+    }
+    if (sdUpload.id) {
+        if (sdUpload.cleanupPending) {
+            sendJsonError(409, "Waiting to remove an unfinished SD upload");
+        } else if (sameUpload(sdUpload)) {
+            sdUpload.updatedAt = millis();
+            sendSdUploadPosition(sdUpload);
+        } else {
+            sendJsonError(409, "Another SD upload is in progress");
+        }
+        return;
+    }
+    File directory = SD.open(folder, FILE_READ);
+    if (!directory || !directory.isDirectory()) {
+        sendJsonError(404, "Destination folder not found");
+        return;
+    }
+    directory.close();
+    if (SD.exists(destination)) {
+        sendJsonError(409, "A file with this name already exists");
+        return;
+    }
+    if (uint64_t(size) > sdTotalBytes - min(sdTotalBytes, sdUsedBytes)) {
+        sendJsonError(507, "Not enough space on the SD card");
+        return;
+    }
+    do {
+        sdUpload.id = esp_random();
+        snprintf(sdUpload.temporary, sizeof(sdUpload.temporary), "/.radio-upload-%08lx.part",
+                 static_cast<unsigned long>(sdUpload.id));
+    } while (!sdUpload.id || SD.exists(sdUpload.temporary));
+    sdUpload.size = size;
+    sdUpload.updatedAt = millis();
+    strlcpy(sdUpload.destination, destination, sizeof(sdUpload.destination));
+    strlcpy(sdUpload.token, token, sizeof(sdUpload.token));
+    sendSdUploadPosition(sdUpload);
+}
+
+bool matchesSdUpload() {
+    return sdUpload.id && !sdUpload.cleanupPending && radioWebServer.arg("id") == String(sdUpload.id);
+}
+
+void receiveSdUploadChunk() {
+    HTTPUpload& upload = radioWebServer.upload();
+    switch (upload.status) {
+    case UPLOAD_FILE_START:
+        sdUploadChunk.reset();
+        sdUploadChunkSize = 0;
+        sdUploadChunkComplete = false;
+        if (matchesSdUpload() && canWriteSdCard() && radioWebServer.header("X-SD-Write") == "1") {
+            sdUploadChunk.reset(static_cast<uint8_t*>(ps_malloc(SD_UPLOAD_CHUNK_BYTES)));
+        }
+        break;
+    case UPLOAD_FILE_WRITE:
+        if (!sdUploadChunk) break;
+        if (upload.currentSize > SD_UPLOAD_CHUNK_BYTES - sdUploadChunkSize) {
+            sdUploadChunk.reset();
+            break;
+        }
+        memcpy(sdUploadChunk.get() + sdUploadChunkSize, upload.buf, upload.currentSize);
+        sdUploadChunkSize += upload.currentSize;
+        break;
+    case UPLOAD_FILE_END:
+        sdUploadChunkComplete = sdUploadChunk && sdUploadChunkSize > 0;
+        break;
+    case UPLOAD_FILE_ABORTED:
+        sdUploadChunk.reset();
+        sdUploadChunkComplete = false;
+        break;
+    }
+}
+
+void handleSdUploadChunk() {
+    auto chunk = std::move(sdUploadChunk);
+    const bool complete = sdUploadChunkComplete;
+    sdUploadChunkComplete = false;
+    if (!authorizeSdWrite()) return;
+    if (!matchesSdUpload()) {
+        sendJsonError(404, "SD upload expired or was cancelled");
+        return;
+    }
+    if (!complete || !chunk || sdUploadChunkSize > sdUpload.size - sdUpload.received ||
+        radioWebServer.arg("offset") != String(sdUpload.received)) {
+        sendJsonError(400, "Invalid upload chunk");
+        return;
+    }
+    File file = SD.open(sdUpload.temporary, sdUpload.received ? FILE_APPEND : FILE_WRITE);
+    const bool written = file && file.size() == sdUpload.received &&
+        file.write(chunk.get(), sdUploadChunkSize) == sdUploadChunkSize;
+    file.close();
+    if (!written) {
+        discardSdUpload();
+        sendJsonError(507, "Could not write the file to the SD card");
+        return;
+    }
+    sdUpload.received += sdUploadChunkSize;
+    sdUpload.updatedAt = millis();
+    const bool finished = sdUpload.received == sdUpload.size;
+    if (finished) {
+        File staged = SD.open(sdUpload.temporary, FILE_READ);
+        const bool fullSize = staged && staged.size() == sdUpload.size;
+        staged.close();
+        if (!fullSize || SD.exists(sdUpload.destination) ||
+            !SD.rename(sdUpload.temporary, sdUpload.destination)) {
+            discardSdUpload();
+            sendJsonError(409, "Could not save the uploaded file");
+            return;
+        }
+        lastCompletedSdUpload = sdUpload;
+        sdUpload = {};
+        sdUsedBytes = SD.usedBytes();
+        onSdContentsChanged(lastCompletedSdUpload.destination, true);
+    }
+    radioWebServer.send(200, "application/json", "{}");
+}
+
+void handleCancelSdUpload() {
+    if (radioWebServer.header("X-SD-Write") != "1") {
+        sendJsonError(403, "SD write requests must come from the player");
+        return;
+    }
+    bool cleanupPending = false;
+    if (sdUpload.id && (radioWebServer.arg("id") == String(sdUpload.id) ||
+                       (sdUpload.token[0] && radioWebServer.arg("token") == sdUpload.token))) {
+        if (canWriteSdCard()) {
+            cleanupPending = !discardSdUpload();
+        } else {
+            sdUpload.cleanupPending = true;
+            sdUpload.updatedAt = millis() - SD_UPLOAD_CLEANUP_RETRY_MS;
+            cleanupPending = true;
+        }
+    }
+    radioWebServer.send(200, "application/json",
+                        cleanupPending ? "{\"cleanupPending\":true}" : "{}");
+}
+
+void handleDeleteSdFile() {
+    if (!authorizeSdWrite()) return;
+    char path[SD_PATH_MAX];
+    if (!normalizeSdPath(radioWebServer.arg("path"), path, sizeof(path)) ||
+        !isSupportedSdAudioFile(path)) {
+        sendJsonError(400, "Expected a supported audio file path");
+        return;
+    }
+    File file = SD.open(path, FILE_READ);
+    const bool exists = file && !file.isDirectory();
+    file.close();
+    if (!exists) {
+        sendJsonError(404, "SD audio file not found");
+        return;
+    }
+    if (!SD.remove(path)) {
+        sendJsonError(500, "Could not delete the SD audio file");
+        return;
+    }
+    if (strcasecmp(path, lastCompletedSdUpload.destination) == 0) lastCompletedSdUpload = {};
+    sdUsedBytes = SD.usedBytes();
+    onSdContentsChanged(path, false);
+    radioWebServer.send(200, "application/json", "{}");
+}
+
+constexpr uint16_t SD_INDEX_FOLDER_LIMIT = 64;
+constexpr uint16_t SD_INDEX_UNUSED = UINT16_MAX;
+
+struct SdIndexEntry {
+    char path[SD_PATH_MAX];
+    uint64_t size;
+    uint16_t parent;
+    bool directory;
+};
+
+struct SdIndexedFolder {
+    char path[SD_PATH_MAX];
+    bool scanned;
+    bool ready;
+    bool truncated;
+};
+
+constexpr size_t SD_INDEX_ENTRY_LIMIT =
+    (512 * 1024 - SD_INDEX_FOLDER_LIMIT * sizeof(SdIndexedFolder)) / sizeof(SdIndexEntry);
+std::unique_ptr<SdIndexEntry, decltype(&free)> sdIndexEntries(nullptr, &free);
+std::unique_ptr<SdIndexedFolder, decltype(&free)> sdIndexFolders(nullptr, &free);
+uint16_t sdIndexFolderCount = 0;
+uint16_t sdIndexScanningFolder = SD_INDEX_UNUSED;
+File sdIndexDirectory;
+bool sdMusicAvailable = false;
+
+uint16_t findSdIndexFolder(const char* path) {
+    for (uint16_t i = 0; i < sdIndexFolderCount; ++i) {
+        if (strcasecmp(sdIndexFolders.get()[i].path, path) == 0) return i;
+    }
+    return SD_INDEX_UNUSED;
+}
+
+uint16_t addSdIndexFolder(const char* path) {
+    const uint16_t existing = findSdIndexFolder(path);
+    if (existing != SD_INDEX_UNUSED) return existing;
+    if (sdIndexFolderCount >= SD_INDEX_FOLDER_LIMIT) return SD_INDEX_UNUSED;
+    const uint16_t index = sdIndexFolderCount++;
+    auto& folder = sdIndexFolders.get()[index];
+    folder = {};
+    strlcpy(folder.path, path, sizeof(folder.path));
+    return index;
+}
+
+void clearSdIndexEntries(uint16_t folder) {
+    for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
+        if (sdIndexEntries.get()[i].parent == folder) sdIndexEntries.get()[i].parent = SD_INDEX_UNUSED;
+    }
+}
+
+void invalidateSdIndexFolder(const char* filePath) {
+    char folderPath[SD_PATH_MAX];
+    strlcpy(folderPath, filePath, sizeof(folderPath));
+    char* slash = strrchr(folderPath, '/');
+    if (!slash) return;
+    (slash == folderPath ? slash + 1 : slash)[0] = '\0';
+    const uint16_t folder = findSdIndexFolder(folderPath);
+    if (folder == SD_INDEX_UNUSED) return;
+    if (sdIndexScanningFolder == folder) {
+        sdIndexDirectory.close();
+        sdIndexScanningFolder = SD_INDEX_UNUSED;
+    }
+    clearSdIndexEntries(folder);
+    auto& listing = sdIndexFolders.get()[folder];
+    listing.scanned = listing.ready = listing.truncated = false;
+}
+
+enum class SdListingRead { End, Skip, TooLong, Entry };
+
+SdListingRead readSdListingEntry(File& directory, const char* path, SdIndexEntry& result) {
+    File entry = directory.openNextFile();
+    if (!entry) return SdListingRead::End;
+    result.directory = entry.isDirectory();
+    result.size = result.directory ? 0 : entry.size();
+    const char* name = entry.name();
+    const char* slash = strrchr(name, '/');
+    if (slash) name = slash + 1;
+    if (!*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        (result.directory ? strcasecmp(name, "System Volume Information") == 0
+                          : !isSupportedSdAudioFile(name))) {
+        return SdListingRead::Skip;
+    }
+    const int length = snprintf(result.path, sizeof(result.path), "%s%s%s", path,
+                                strcmp(path, "/") == 0 ? "" : "/", name);
+    return length < 0 || static_cast<size_t>(length) >= sizeof(result.path)
+        ? SdListingRead::TooLong : SdListingRead::Entry;
+}
+
+bool stepSdIndex() {
+    if (!sdIndexFolderCount) return false;
+    if (sdIndexScanningFolder == SD_INDEX_UNUSED) {
+        for (uint16_t i = 0; i < sdIndexFolderCount; ++i) {
+            if (!sdIndexFolders.get()[i].scanned) {
+                sdIndexScanningFolder = i;
+                break;
+            }
+        }
+        if (sdIndexScanningFolder == SD_INDEX_UNUSED) return false;
+        const auto& folder = sdIndexFolders.get()[sdIndexScanningFolder];
+        sdIndexDirectory = SD.open(folder.path, FILE_READ);
+        if (sdIndexDirectory && sdIndexDirectory.isDirectory()) return true;
+        sdIndexFolders.get()[sdIndexScanningFolder].scanned = true;
+        sdIndexDirectory.close();
+        sdIndexScanningFolder = SD_INDEX_UNUSED;
+        return true;
+    }
+
+    auto& folder = sdIndexFolders.get()[sdIndexScanningFolder];
+    SdIndexEntry entry = {};
+    switch (readSdListingEntry(sdIndexDirectory, folder.path, entry)) {
+        case SdListingRead::Skip: return true;
+        case SdListingRead::TooLong:
+            folder.truncated = true;
+            return true;
+        case SdListingRead::Entry:
+            if (entry.directory) addSdIndexFolder(entry.path);
+            else if (entry.size) sdMusicAvailable = true;
+            entry.parent = sdIndexScanningFolder;
+            for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
+                if (sdIndexEntries.get()[i].parent != SD_INDEX_UNUSED) continue;
+                sdIndexEntries.get()[i] = entry;
+                return true;
+            }
+            // Publish only complete folders. A directory that exceeds the
+            // index budget stays available through the existing SD reader.
+            clearSdIndexEntries(sdIndexScanningFolder);
+            break;
+        case SdListingRead::End:
+            folder.ready = true;
+            break;
+    }
+    folder.scanned = true;
+    sdIndexDirectory.close();
+    sdIndexScanningFolder = SD_INDEX_UNUSED;
+    return true;
+}
+
+void initSdIndex() {
+    sdIndexEntries.reset(static_cast<SdIndexEntry*>(ps_malloc(SD_INDEX_ENTRY_LIMIT * sizeof(SdIndexEntry))));
+    sdIndexFolders.reset(static_cast<SdIndexedFolder*>(ps_malloc(SD_INDEX_FOLDER_LIMIT * sizeof(SdIndexedFolder))));
+    if (!sdIndexEntries || !sdIndexFolders) {
+        sdIndexEntries.reset();
+        sdIndexFolders.reset();
+        return;
+    }
+    for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) sdIndexEntries.get()[i].parent = SD_INDEX_UNUSED;
+    addSdIndexFolder("/");
+    const uint32_t started = millis();
+    while (!sdIndexFolders.get()[0].scanned && millis() - started < 40 && stepSdIndex()) {}
+}
+
+uint16_t readySdIndexFolder(const char* path) {
+    const uint16_t index = findSdIndexFolder(path);
+    return index != SD_INDEX_UNUSED && sdIndexFolders.get()[index].ready ? index : SD_INDEX_UNUSED;
+}
+
 void handleGetSdListing() {
     if (wifiAPActive || !wifiCredentialsConfigured) {
         sendJsonError(409, "SD browsing is unavailable during Wi-Fi setup");
@@ -2646,51 +3222,51 @@ void handleGetSdListing() {
     JsonArray entries = document["entries"].to<JsonArray>();
 
     if (sdCardReady) {
-        File directory = SD.open(path, FILE_READ);
-        if (!directory || !directory.isDirectory()) {
-            directory.close();
-            sendJsonError(404, "SD card directory not found");
-            return;
-        }
-
-        constexpr size_t MAX_SD_DIRECTORY_ENTRIES = 128;
+        constexpr size_t maxEntries = 128;
         size_t count = 0;
-        while (File entry = directory.openNextFile()) {
-            const bool isDirectory = entry.isDirectory();
-            const size_t fileSize = isDirectory ? 0 : entry.size();
-            String name = entry.name();
-            entry.close();
-            const int slash = name.lastIndexOf('/');
-            if (slash >= 0) name = name.substring(slash + 1);
-            if (name.isEmpty()) continue;
-            if (isDirectory ? strcasecmp(name.c_str(), "System Volume Information") == 0
-                            : !isSupportedSdAudioFile(name)) continue;
-
-            char childPath[SD_PATH_MAX];
-            const int pathLength = snprintf(
-                childPath, sizeof(childPath), "%s%s%s", path,
-                strcmp(path, "/") == 0 ? "" : "/", name.c_str());
-            if (pathLength < 0 ||
-                static_cast<size_t>(pathLength) >= sizeof(childPath)) {
+        auto appendEntry = [&](const SdIndexEntry& entry) {
+            if (count >= maxEntries) {
                 document["truncated"] = true;
-                continue;
+                return false;
             }
-            if (count >= MAX_SD_DIRECTORY_ENTRIES) {
-                document["truncated"] = true;
-                break;
-            }
-
+            const char* slash = strrchr(entry.path, '/');
             JsonObject item = entries.add<JsonObject>();
-            item["name"] = name;
-            item["path"] = childPath;
-            item["directory"] = isDirectory;
-            item["size"] = fileSize;
-            item["playable"] = !isDirectory;
-            item["playing"] = sdPlaybackActive &&
-                              strcmp(childPath, sdPlaybackPath) == 0;
+            item["name"] = String(slash ? slash + 1 : entry.path);
+            item["path"] = String(entry.path);
+            item["directory"] = entry.directory;
+            item["size"] = entry.size;
+            item["playable"] = !entry.directory;
+            item["playing"] = sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0;
             ++count;
+            return true;
+        };
+
+        const uint16_t cached = readySdIndexFolder(path);
+        if (cached != SD_INDEX_UNUSED) {
+            document["truncated"] = sdIndexFolders.get()[cached].truncated;
+            for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
+                const auto& entry = sdIndexEntries.get()[i];
+                if (entry.parent == cached && !appendEntry(entry)) break;
+            }
+        } else {
+            if (sdPlaybackActive || (playbackState.running && playbackState.bufferCapacity &&
+                playbackState.bufferFilled < playbackState.bufferCapacity / 2)) {
+                sendJsonError(503, "Folder is not cached yet. Retry when playback is idle.");
+                return;
+            }
+            File directory = SD.open(path, FILE_READ);
+            if (!directory || !directory.isDirectory()) {
+                sendJsonError(404, "SD card directory not found");
+                return;
+            }
+            SdIndexEntry entry = {};
+            for (;;) {
+                const auto status = readSdListingEntry(directory, path, entry);
+                if (status == SdListingRead::End) break;
+                if (status == SdListingRead::TooLong) document["truncated"] = true;
+                if (status == SdListingRead::Entry && !appendEntry(entry)) break;
+            }
         }
-        directory.close();
     }
 
     if (document.overflowed()) {
@@ -2766,21 +3342,25 @@ void sendPlaybackArtwork(File& file, const char* contentType) {
 }
 
 void handleGetSdArtwork() {
-    if (!sdPlaybackActive || !sdArtworkAvailable || !sdArtworkPath[0]) {
+    if (!sdPlaybackActive || !sdArtwork) {
         sendJsonError(404, "No SD track artwork is available");
         return;
     }
-    File file = LittleFS.open(sdArtworkPath, "r");
-    if (!file) {
-        sdArtworkAvailable = false;
-        sdArtworkPath[0] = '\0';
-        sendJsonError(500, "Could not open cached SD artwork");
-        return;
-    }
-    const char* contentType = strstr(sdArtworkPath, ".jpg")
-        ? "image/jpeg" : "image/png";
+
     radioWebServer.sendHeader("Cache-Control", "no-store");
-    sendPlaybackArtwork(file, contentType);
+    radioWebServer.setContentLength(sdArtworkSize);
+    radioWebServer.send(200, sdArtworkIsJpeg ? "image/jpeg" : "image/png", "");
+    auto& client = radioWebServer.client();
+    constexpr size_t blockSize = 16 * 1024;
+    size_t sent = 0;
+    while (sent < sdArtworkSize) {
+        const size_t count = std::min<size_t>(sdArtworkSize - sent, blockSize);
+        if (client.write(sdArtwork.get() + sent, count) != count) {
+            client.stop();
+            break;
+        }
+        sent += count;
+    }
 }
 
 uint32_t sdTrackDuration() {
@@ -2814,6 +3394,9 @@ void sendPlayerState() {
     document["codecIcon"] = codecIcons[static_cast<size_t>(codecBadgeIcon)].name;
     document["playing"] = radioIsPlaying();
     document["sdPlayback"] = sdPlaybackActive;
+    document["sdWriteAvailable"] = canWriteSdCard();
+    document["stationWriteAvailable"] = !stationImportPending && canWriteStationFlash() &&
+        update.state != FirmwareUpdateState::Installing;
     if (sdPlaybackActive) {
         document["sdPlaybackPath"] = sdPlaybackPath;
         document["sdPlaybackId"] = sdPlaybackId;
@@ -2821,9 +3404,11 @@ void sendPlayerState() {
         document["elapsedSeconds"] = sdPlaybackOffset + playbackState.elapsed;
         document["seekable"] = sdTrackCanSeek();
         document["sampleRate"] = playbackState.sampleRate;
+        document["sourceSampleRate"] = sdPcmFormat.sampleRate;
+        document["sourceBitDepth"] = sdPcmFormat.bitDepth;
     }
     document["sdArtworkAvailable"] =
-        sdPlaybackActive && sdArtworkAvailable;
+        sdPlaybackActive && bool(sdArtwork);
     document["sdArtworkVersion"] = sdArtworkVersion;
     document["stopped"] = radioPlaybackStopped;
     document["muted"] = playbackState.muted;
@@ -2834,7 +3419,9 @@ void sendPlayerState() {
         update.state == FirmwareUpdateState::Installing ? "installing" :
         update.state == FirmwareUpdateState::Failed ? "failed" : "idle";
     document["firmwareUpdateProgress"] = update.progress;
-    document["firmwareUpdateMessage"] = update.message;
+    document["firmwareUpdateMessage"] =
+        update.state == FirmwareUpdateState::Installing || update.state == FirmwareUpdateState::Failed
+            ? update.message : "";
     String response;
     serializeJson(document, response);
     radioWebServer.send(200, "application/json", response);
@@ -2974,28 +3561,19 @@ bool deleteStationIcon(uint32_t stationId) {
     return true;
 }
 
-void handleSaveRadioStations() {
-    if (rejectDuringFirmwareInstall()) return;
-    JsonDocument document;
-    const DeserializationError error =
-        deserializeJson(document, radioWebServer.arg("plain"));
-    JsonArrayConst array = document["stations"].as<JsonArrayConst>();
-    if (error || array.isNull()) {
-        sendJsonError(400, "Expected a stations array");
-        return;
-    }
+bool validateStationList(JsonArrayConst array, RadioStation* stagedRadioStations,
+                         size_t& stagedCount, uint32_t& candidateNextId) {
     if (array.size() > MAX_RADIO_STATIONS) {
         sendJsonError(400, "The maximum is 64 stations");
-        return;
+        return false;
     }
 
-    StationList stagedRadioStations = allocateStations(array.size());
     if (array.size() && !stagedRadioStations) {
         sendJsonError(503, "Not enough memory to stage the station list");
-        return;
+        return false;
     }
-    size_t stagedCount = 0;
-    uint32_t candidateNextId = nextRadioStationId;
+    stagedCount = 0;
+    candidateNextId = nextRadioStationId;
     for (JsonObjectConst item : array) {
         const char* name = item["name"] | "";
         const char* url = item["url"] | "";
@@ -3005,22 +3583,22 @@ void handleSaveRadioStations() {
             (!volumeValue.is<uint8_t>() ||
              volumeValue.as<uint8_t>() > MAX_STATION_VOLUME)) {
             sendJsonError(400, "Station volume must be an integer within the player range");
-            return;
+            return false;
         }
         if (!name[0] || strlen(name) >= sizeof(stagedRadioStations[0].name)) {
             sendJsonError(400, "Station names must be 1-47 characters");
-            return;
+            return false;
         }
         if (!isValidStreamUrl(url) ||
             strlen(url) >= sizeof(stagedRadioStations[0].url)) {
             sendJsonError(400, "Stream URLs must start with http:// or https:// and be under 256 characters");
-            return;
+            return false;
         }
 
         const int existingIndex = findStationIndex(id);
         if (id != 0 && existingIndex < 0) {
             sendJsonError(400, "Unknown station ID; reload the page and retry");
-            return;
+            return false;
         }
         if (id == 0) {
             do {
@@ -3028,11 +3606,11 @@ void handleSaveRadioStations() {
                 if (candidateNextId == 0) candidateNextId = 1;
             } while (id == 0 ||
                      findStationIndex(id) >= 0 ||
-                     stationExistsIn(stagedRadioStations.get(), stagedCount, id));
+                     stationExistsIn(stagedRadioStations, stagedCount, id));
         }
-        if (stationExistsIn(stagedRadioStations.get(), stagedCount, id)) {
+        if (stationExistsIn(stagedRadioStations, stagedCount, id)) {
             sendJsonError(400, "Duplicate station ID");
-            return;
+            return false;
         }
 
         copyStation(stagedRadioStations[stagedCount], id, name, url);
@@ -3047,8 +3625,11 @@ void handleSaveRadioStations() {
         }
         ++stagedCount;
     }
-    document.clear();
+    return true;
 
+}
+
+bool applyStationList(StationList stagedRadioStations, size_t stagedCount, uint32_t candidateNextId) {
     const uint32_t requestedId =
         radioStationCount && requestedStationIndex < radioStationCount
             ? radioStations[requestedStationIndex].id
@@ -3065,8 +3646,7 @@ void handleSaveRadioStations() {
     }
 
     if (!persistRadioStations(stagedRadioStations.get(), stagedCount)) {
-        sendJsonError(500, "Could not save station list to flash");
-        return;
+        return false;
     }
     stationVolumesDirty = false;
 
@@ -3092,9 +3672,6 @@ void handleSaveRadioStations() {
     if (selectedIndex < 0 ||
         strcmp(oldSelectedUrl, radioStations[selectedIndex].url) != 0) {
         resetCodecBadge();
-        if (audioInitialized && selectedStationIndex >= 0) {
-            stopPlayerAudio();
-        }
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
         lastRadioAttempt = 0;
@@ -3118,6 +3695,36 @@ void handleSaveRadioStations() {
     } else if (currentScreen == SCREEN_MAIN) {
         if (radioIsPlaying()) drawMainScreen();
         else drawMenuScreen();
+    }
+    return true;
+}
+
+void handleSaveRadioStations() {
+    if (rejectDuringFirmwareInstall()) return;
+    if (stationImportPending) {
+        sendJsonError(409, "A radio import is pending");
+        return;
+    }
+    if (!canWriteStationFlash()) {
+        sendJsonError(409, STATION_FLASH_BUSY);
+        return;
+    }
+    JsonDocument document;
+    const DeserializationError error =
+        deserializeJson(document, radioWebServer.arg("plain"));
+    JsonArrayConst array = document["stations"].as<JsonArrayConst>();
+    if (error || array.isNull()) {
+        sendJsonError(400, "Expected a stations array");
+        return;
+    }
+    StationList staged = allocateStations(array.size() <= MAX_RADIO_STATIONS ? array.size() : 0);
+    size_t count = 0;
+    uint32_t nextId = 0;
+    if (!validateStationList(array, staged.get(), count, nextId)) return;
+    document.clear();
+    if (!applyStationList(std::move(staged), count, nextId)) {
+        sendJsonError(500, "Could not save station list to flash");
+        return;
     }
     sendRadioStationList();
 }
@@ -3154,8 +3761,28 @@ void handleGetStationIcon() {
     sendPlaybackArtwork(file, contentType);
 }
 
+void refreshStationArtwork(size_t index) {
+    const size_t slot = index % MENU_TILE_CACHE_SIZE;
+    const bool cached = menuTileStationIndices[slot] == static_cast<int>(index);
+    if (cached) menuTileStationIndices[slot] = -1;
+    if (currentScreen == SCREEN_MENU && (!menuTileCacheReady || cached)) {
+        drawMenuCarousel();
+    } else if (currentScreen == SCREEN_MAIN && !sdPlaybackActive &&
+               requestedStationIndex == index) {
+        drawMainScreen();
+    }
+}
+
 void handleDeleteStationIcon() {
     if (rejectDuringFirmwareInstall()) return;
+    if (stationImportPending) {
+        sendJsonError(409, "A radio import is pending");
+        return;
+    }
+    if (!canWriteStationFlash()) {
+        sendJsonError(409, STATION_FLASH_BUSY);
+        return;
+    }
     const long idValue = radioWebServer.arg("id").toInt();
     if (idValue <= 0) {
         sendJsonError(400, "Invalid station ID");
@@ -3171,12 +3798,7 @@ void handleDeleteStationIcon() {
         sendJsonError(500, "Could not remove station artwork from flash");
         return;
     }
-    const size_t slot = static_cast<size_t>(index) % MENU_TILE_CACHE_SIZE;
-    if (currentScreen == SCREEN_MENU &&
-        (!menuTileCacheReady || menuTileStationIndices[slot] == index)) {
-        menuTileStationIndices[slot] = -1;
-        drawMenuCarousel();
-    }
+    refreshStationArtwork(index);
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -3187,9 +3809,43 @@ void setIconUploadError(const char* message) {
     LittleFS.remove("/radio_upload.tmp");
 }
 
+bool commitStationIcon(uint32_t stationId, bool isJpeg) {
+    char newPath[32];
+    makeStationIconPath(stationId,
+                        isJpeg ? "jpg" : "png",
+                        newPath, sizeof(newPath));
+    char oldPath[32];
+    char backupPath[32];
+    const bool hadOldIcon =
+        findStationIconPath(stationId,
+                            oldPath, sizeof(oldPath));
+    snprintf(backupPath, sizeof(backupPath), "/radio_%lu.bak",
+             static_cast<unsigned long>(stationId));
+    // Same-format replacements (including the optimizer) use one atomic rename.
+    const bool changingFormat = hadOldIcon && strcmp(oldPath, newPath) != 0;
+    if (changingFormat && !LittleFS.rename(oldPath, backupPath)) {
+        return false;
+    }
+    if (!LittleFS.rename("/radio_upload.tmp", newPath)) {
+        if (changingFormat) LittleFS.rename(backupPath, oldPath);
+        return false;
+    }
+    if (changingFormat) LittleFS.remove(backupPath);
+    auto& station = radioStations[findStationIndex(stationId)];
+    station.iconExtension = isJpeg ? "jpg" : "png";
+    station.iconVersion = nextRadioRevision();
+    stationListVersion = station.iconVersion;
+    recordSerialDiagnostic("[Web] Saved icon for station ID %lu\n",
+                  static_cast<unsigned long>(stationId));
+    return true;
+}
+
 void handleRadioIconUpload() {
     HTTPUpload& upload = radioWebServer.upload();
     if (upload.status == UPLOAD_FILE_START) {
+        radioIconUploadBusy = stationImportPending || !canWriteStationFlash();
+        radioIconUploadStarted = false;
+        if (radioIconUploadBusy) return;
         if (radioIconUploadFile) radioIconUploadFile.close();
         LittleFS.remove("/radio_upload.tmp");
         radioIconUploadStarted = true;
@@ -3214,7 +3870,7 @@ void handleRadioIconUpload() {
             setIconUploadError("Could not create temporary upload file");
         }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
-        if (radioIconUploadFailed) return;
+        if (radioIconUploadBusy || radioIconUploadFailed) return;
         if (upload.currentSize > MAX_RADIO_ICON_BYTES - radioIconUploadBytes) {
             setIconUploadError("Icon exceeds the 256 KB limit");
             return;
@@ -3226,7 +3882,7 @@ void handleRadioIconUpload() {
         }
         radioIconUploadBytes += upload.currentSize;
     } else if (upload.status == UPLOAD_FILE_END) {
-        if (radioIconUploadFailed) return;
+        if (radioIconUploadBusy || radioIconUploadFailed) return;
         if (radioIconUploadFile) radioIconUploadFile.close();
 
         bool isJpeg = false;
@@ -3237,41 +3893,21 @@ void handleRadioIconUpload() {
             return;
         }
 
-        char newPath[32];
-        makeStationIconPath(radioIconUploadStationId,
-                            isJpeg ? "jpg" : "png",
-                            newPath, sizeof(newPath));
-        char oldPath[32];
-        char backupPath[32];
-        const bool hadOldIcon =
-            findStationIconPath(radioIconUploadStationId,
-                                oldPath, sizeof(oldPath));
-        snprintf(backupPath, sizeof(backupPath), "/radio_%lu.bak",
-                 static_cast<unsigned long>(radioIconUploadStationId));
-        // Same-format replacements (including the optimizer) use one atomic rename.
-        const bool changingFormat = hadOldIcon && strcmp(oldPath, newPath) != 0;
-        if (changingFormat && !LittleFS.rename(oldPath, backupPath)) {
-            setIconUploadError("Could not replace the previous icon");
-            return;
-        }
-        if (!LittleFS.rename("/radio_upload.tmp", newPath)) {
-            if (changingFormat) LittleFS.rename(backupPath, oldPath);
+        if (!commitStationIcon(radioIconUploadStationId, isJpeg)) {
             setIconUploadError("Could not save uploaded icon");
-            return;
         }
-        if (changingFormat) LittleFS.remove(backupPath);
-        auto& station = radioStations[findStationIndex(radioIconUploadStationId)];
-        station.iconExtension = isJpeg ? "jpg" : "png";
-        station.iconVersion = nextRadioRevision();
-        stationListVersion = station.iconVersion;
-        DIAGNOSTICS_LOG(Serial.printf("[Web] Saved icon for station ID %lu\n",
-                      static_cast<unsigned long>(radioIconUploadStationId)));
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        if (radioIconUploadBusy) return;
         setIconUploadError("Icon upload was interrupted");
     }
 }
 
 void handleRadioIconUploadComplete() {
+    if (radioIconUploadBusy) {
+        radioIconUploadBusy = false;
+        sendJsonError(409, STATION_FLASH_BUSY);
+        return;
+    }
     if (radioIconUploadFile) radioIconUploadFile.close();
     if (!radioIconUploadStarted) {
         sendJsonError(400, "No icon file was uploaded");
@@ -3284,15 +3920,197 @@ void handleRadioIconUploadComplete() {
         const auto& station = radioStations[index];
         String response = "{\"ok\":true,\"iconVersion\":" + String(station.iconVersion) + "}";
         radioWebServer.send(200, "application/json", response);
-        const size_t slot = index % MENU_TILE_CACHE_SIZE;
-        if (currentScreen == SCREEN_MENU &&
-            (!menuTileCacheReady || menuTileStationIndices[slot] == index)) {
-            menuTileStationIndices[slot] = -1;
-            drawMenuCarousel();
-        }
+        refreshStationArtwork(index);
     }
     radioIconUploadStarted = false;
     radioIconUploadBytes = 0;
+}
+
+namespace {
+constexpr size_t MAX_STATION_IMPORT_BYTES = 6 * 1024 * 1024;
+constexpr size_t STATION_IMPORT_PSRAM_RESERVE = 1024 * 1024;
+
+struct ImportArtwork {
+    uint32_t stationId;
+    size_t offset;
+    size_t size;
+    bool remove;
+    bool jpeg;
+};
+
+std::unique_ptr<uint8_t, decltype(&free)> stationImportData(nullptr, &free);
+std::unique_ptr<RadioStation, decltype(&free)> stationImportList(nullptr, &free);
+ImportArtwork stationImportArtwork[MAX_RADIO_STATIONS];
+size_t stationImportSize = 0;
+size_t stationImportReceived = 0;
+size_t stationImportCount = 0;
+size_t stationImportNextArtwork = 0;
+uint32_t stationImportNextId = 0;
+bool stationImportUploadComplete = false;
+const char* stationImportUploadError = nullptr;
+const char* stationImportError = nullptr;
+bool stationImportSaved = false;
+}
+
+void receiveStationImport() {
+    HTTPUpload& upload = radioWebServer.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        stationImportUploadError = nullptr;
+        stationImportUploadComplete = false;
+        if (stationImportPending) {
+            stationImportUploadError = "A radio import is already pending";
+            return;
+        }
+        stationImportData.reset();
+        stationImportReceived = 0;
+        const String byteCount = radioWebServer.arg("bytes");
+        const long size = byteCount.toInt();
+        if (size <= 4 || size > static_cast<long>(MAX_STATION_IMPORT_BYTES)) {
+            stationImportUploadError = "Invalid radio import size";
+            return;
+        }
+        stationImportSize = size;
+        const size_t freePsram = ESP.getFreePsram();
+        if (freePsram > STATION_IMPORT_PSRAM_RESERVE &&
+            stationImportSize <= freePsram - STATION_IMPORT_PSRAM_RESERVE) {
+            stationImportData.reset(static_cast<uint8_t*>(ps_malloc(stationImportSize)));
+        }
+        if (!stationImportData) stationImportUploadError = "Not enough free PSRAM to stage this import";
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        if (!stationImportPending) stationImportData.reset();
+    } else if (stationImportUploadError || !stationImportData) {
+        return;
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (upload.currentSize > stationImportSize - stationImportReceived) {
+            stationImportUploadError = "Radio import is larger than declared";
+            stationImportData.reset();
+            return;
+        }
+        memcpy(stationImportData.get() + stationImportReceived, upload.buf, upload.currentSize);
+        stationImportReceived += upload.currentSize;
+    } else if (upload.status == UPLOAD_FILE_END) {
+        stationImportUploadComplete = stationImportReceived == stationImportSize;
+    }
+}
+
+void finishReceivingStationImport() {
+    if (stationImportPending) {
+        sendJsonError(409, "A radio import is already pending");
+        return;
+    }
+    auto data = std::move(stationImportData);
+    if (rejectDuringFirmwareInstall()) return;
+    if (stationImportUploadError || !data || !stationImportUploadComplete) {
+        sendJsonError(400, stationImportUploadError ? stationImportUploadError : "Incomplete radio import");
+        return;
+    }
+    const uint32_t manifestSize = readLittleEndian32(data.get());
+    if (!manifestSize || manifestSize > 32768 || manifestSize > stationImportSize - 4) {
+        sendJsonError(400, "Invalid radio import manifest size");
+        return;
+    }
+    JsonDocument manifest;
+    const auto error = deserializeJson(manifest, static_cast<const uint8_t*>(data.get() + 4), manifestSize);
+    const JsonArrayConst stations = manifest["stations"].as<JsonArrayConst>();
+    if (error || stations.isNull() || stations.size() > MAX_RADIO_STATIONS) {
+        sendJsonError(400, "Invalid radio import station list");
+        return;
+    }
+    std::unique_ptr<RadioStation, decltype(&free)> list(
+        stations.size() ? static_cast<RadioStation*>(ps_malloc(stations.size() * sizeof(RadioStation))) : nullptr,
+        &free);
+    if (list) {
+        for (size_t i = 0; i < stations.size(); ++i) new (list.get() + i) RadioStation{};
+    }
+    if (!validateStationList(stations, list.get(), stationImportCount, stationImportNextId)) return;
+
+    size_t offset = 4 + manifestSize;
+    for (size_t i = 0; i < stationImportCount; ++i) {
+        const JsonVariantConst length = stations[i]["artworkBytes"];
+        const int32_t bytes = length | -1;
+        bool jpeg = false;
+        if (!length.is<int32_t>() || bytes < -1 || bytes > static_cast<int32_t>(MAX_RADIO_ICON_BYTES) ||
+            (bytes > 0 && (static_cast<size_t>(bytes) > stationImportSize - offset ||
+                          !readImageSignature(data.get() + offset, bytes, jpeg)))) {
+            sendJsonError(400, "Invalid radio import artwork");
+            return;
+        }
+        const size_t size = bytes > 0 ? static_cast<size_t>(bytes) : 0;
+        stationImportArtwork[i] = {list.get()[i].id, offset, size, bytes == 0, jpeg};
+        offset += size;
+    }
+    if (offset != stationImportSize) {
+        sendJsonError(400, "Unexpected data after radio import");
+        return;
+    }
+    stationImportData = std::move(data);
+    stationImportList = std::move(list);
+    stationImportNextArtwork = 0;
+    stationImportSaved = false;
+    stationImportError = nullptr;
+    stationImportPending = true;
+    radioWebServer.send(202, "application/json", "{\"state\":\"staged\"}");
+}
+
+void sendStationImportStatus() {
+    JsonDocument response;
+    response["state"] = stationImportPending ? "staged" : stationImportError ? "failed" :
+        stationImportSaved ? "saved" : "none";
+    if (stationImportError) response["error"] = stationImportError;
+    String payload;
+    serializeJson(response, payload);
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    radioWebServer.send(200, "application/json", payload);
+}
+
+void releaseStationImport(const char* error = nullptr) {
+    stationImportError = error;
+    stationImportPending = false;
+    stationImportList.reset();
+    stationImportData.reset();
+}
+
+void updateStationImport() {
+    if (!stationImportPending || !canWriteStationFlash()) return;
+    if (!stationImportSaved) {
+        StationList stations = allocateStations(stationImportCount);
+        if (stationImportCount && !stations) {
+            releaseStationImport("Not enough memory to activate the staged station list");
+            return;
+        }
+        for (size_t i = 0; i < stationImportCount; ++i) stations[i] = stationImportList.get()[i];
+        if (!applyStationList(std::move(stations), stationImportCount, stationImportNextId)) {
+            releaseStationImport("Could not save the station list to flash");
+            return;
+        }
+        stationImportSaved = true;
+        stationImportList.reset();
+        return;
+    }
+    while (stationImportNextArtwork < stationImportCount) {
+        const auto& artwork = stationImportArtwork[stationImportNextArtwork++];
+        if (!artwork.size && !artwork.remove) continue;
+        bool saved = false;
+        if (artwork.remove) {
+            saved = deleteStationIcon(artwork.stationId);
+        } else {
+            File file = LittleFS.open("/radio_upload.tmp", "w");
+            if (file) {
+                saved = file.write(stationImportData.get() + artwork.offset, artwork.size) == artwork.size;
+                file.close();
+            }
+            saved = saved && commitStationIcon(artwork.stationId, artwork.jpeg);
+            if (!saved) LittleFS.remove("/radio_upload.tmp");
+        }
+        if (!saved) {
+            releaseStationImport("Station list saved, but an artwork update failed");
+            return;
+        }
+        const int index = findStationIndex(artwork.stationId);
+        if (index >= 0) refreshStationArtwork(index);
+        return;
+    }
+    releaseStationImport();
 }
 
 bool isValidWiFiPassword(const char* password) {
@@ -3393,7 +4211,7 @@ void loadTimeSettings() {
 
     Preferences preferences;
     if (!preferences.begin("radio-time", true)) {
-        DIAGNOSTICS_LOG(Serial.println("[NTP] Could not open time settings; using defaults"));
+        recordSerialDiagnostic("[NTP] Could not open time settings; using defaults");
         return;
     }
     const String stored = preferences.getString("config", "");
@@ -3402,7 +4220,7 @@ void loadTimeSettings() {
 
     JsonDocument document;
     if (deserializeJson(document, stored)) {
-        DIAGNOSTICS_LOG(Serial.println("[NTP] Saved time settings are invalid; using defaults"));
+        recordSerialDiagnostic("[NTP] Saved time settings are invalid; using defaults");
         return;
     }
 
@@ -3410,7 +4228,7 @@ void loadTimeSettings() {
     const char* timeZone = document["timezone"] | "";
     if (servers.size() != NTP_SERVER_COUNT ||
         !findTimeZoneOption(timeZone)) {
-        DIAGNOSTICS_LOG(Serial.println("[NTP] Saved time settings are invalid; using defaults"));
+        recordSerialDiagnostic("[NTP] Saved time settings are invalid; using defaults");
         return;
     }
 
@@ -3419,14 +4237,14 @@ void loadTimeSettings() {
     for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
         const char* server = servers[i] | "";
         if (!isValidNtpServer(server)) {
-            DIAGNOSTICS_LOG(Serial.println("[NTP] Saved NTP server is invalid; using defaults"));
+            recordSerialDiagnostic("[NTP] Saved NTP server is invalid; using defaults");
             return;
         }
         if (server[0]) hasServer = true;
         snprintf(loadedServers[i], sizeof(loadedServers[i]), "%s", server);
     }
     if (!hasServer) {
-        DIAGNOSTICS_LOG(Serial.println("[NTP] No saved NTP servers; using defaults"));
+        recordSerialDiagnostic("[NTP] No saved NTP servers; using defaults");
         return;
     }
 
@@ -3437,7 +4255,7 @@ void loadTimeSettings() {
 void loadDeviceHostname() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", true)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open hostname storage; using default"));
+        recordSerialDiagnostic("[WiFi] Could not open hostname storage; using default");
         return;
     }
 
@@ -3445,7 +4263,7 @@ void loadDeviceHostname() {
         preferences.getString("hostname", DEFAULT_DEVICE_HOSTNAME);
     preferences.end();
     if (!isValidDeviceHostname(stored.c_str())) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved hostname is invalid; using default"));
+        recordSerialDiagnostic("[WiFi] Saved hostname is invalid; using default");
         return;
     }
     snprintf(deviceHostname, sizeof(deviceHostname), "%s", stored.c_str());
@@ -3454,19 +4272,19 @@ void loadDeviceHostname() {
 bool storeDeviceHostname(const char* hostname) {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", false)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open hostname storage"));
+        recordSerialDiagnostic("[WiFi] Could not open hostname storage");
         return false;
     }
     const bool saved = preferences.putString("hostname", hostname) > 0;
     preferences.end();
-    if (!saved) DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not save hostname"));
+    if (!saved) recordSerialDiagnostic("[WiFi] Could not save hostname");
     return saved;
 }
 
 bool loadSavedWiFiCredentials() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", true)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open credential storage"));
+        recordSerialDiagnostic("[WiFi] Could not open credential storage");
         return false;
     }
 
@@ -3476,7 +4294,7 @@ bool loadSavedWiFiCredentials() {
 
     JsonDocument document;
     if (deserializeJson(document, stored)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved credentials are invalid"));
+        recordSerialDiagnostic("[WiFi] Saved credentials are invalid");
         return false;
     }
 
@@ -3485,7 +4303,7 @@ bool loadSavedWiFiCredentials() {
     const size_t passwordLength = strlen(password);
     if (!ssid[0] || strlen(ssid) > 32 ||
         passwordLength > 64 || !isValidWiFiPassword(password)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Saved credentials have invalid lengths"));
+        recordSerialDiagnostic("[WiFi] Saved credentials have invalid lengths");
         return false;
     }
 
@@ -3517,11 +4335,11 @@ bool scanNearbyWiFiNetworks() {
     nearbyWiFiScanComplete = false;
     WiFi.mode(WIFI_STA);
 
-    DIAGNOSTICS_LOG(Serial.println("[WiFi] Scanning nearby networks before setup hotspot"));
+    recordSerialDiagnostic("[WiFi] Scanning nearby networks before setup hotspot");
     const int16_t found = WiFi.scanNetworks(false, true);
     if (found < 0) {
         WiFi.scanDelete();
-        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Startup network scan failed: %d\n", found));
+        recordSerialDiagnostic("[WiFi] Startup network scan failed: %d\n", found);
         return false;
     }
 
@@ -3555,8 +4373,8 @@ bool scanNearbyWiFiNetworks() {
 
     WiFi.scanDelete();
     nearbyWiFiScanComplete = true;
-    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Startup scan found %u networks\n",
-                  static_cast<unsigned>(nearbyWiFiNetworkCount)));
+    recordSerialDiagnostic("[WiFi] Startup scan found %u networks\n",
+                  static_cast<unsigned>(nearbyWiFiNetworkCount));
     return true;
 }
 
@@ -3567,7 +4385,7 @@ bool startWiFiProvisioning() {
 
     if (!WiFi.softAP(WIFI_SETUP_SSID)) {
         wifiAPActive = false;
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not start setup hotspot"));
+        recordSerialDiagnostic("[WiFi] Could not start setup hotspot");
         setRadioStatus("Wi-Fi setup hotspot failed");
         if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
         return false;
@@ -3576,9 +4394,9 @@ bool startWiFiProvisioning() {
     wifiAPActive = true;
     wifiDnsActive = wifiDnsServer.start(53, "*", WiFi.softAPIP());
     if (wifiDnsActive) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Captive portal DNS started"));
+        recordSerialDiagnostic("[WiFi] Captive portal DNS started");
     } else {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not start captive portal DNS"));
+        recordSerialDiagnostic("[WiFi] Could not start captive portal DNS");
     }
     wifiProvisioningConnectPending = false;
     wifiProvisioningConnectInProgress = false;
@@ -3597,9 +4415,9 @@ bool startWiFiProvisioning() {
     if (audioInitialized) stopPlayerAudio();
     setRadioStatus("Wi-Fi setup mode");
 
-    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID));
-    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Open http://%s/ to configure Wi-Fi\n",
-                  WiFi.softAPIP().toString().c_str()));
+    recordSerialDiagnostic("[WiFi] Setup hotspot: %s\n", WIFI_SETUP_SSID);
+    recordSerialDiagnostic("[WiFi] Open http://%s/ to configure Wi-Fi\n",
+                  WiFi.softAPIP().toString().c_str());
     if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
     return true;
 }
@@ -3607,7 +4425,7 @@ bool startWiFiProvisioning() {
 bool eraseSavedWiFiCredentials() {
     Preferences preferences;
     if (!preferences.begin("radio-wifi", false)) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not open credential storage to erase"));
+        recordSerialDiagnostic("[WiFi] Could not open credential storage to erase");
         return false;
     }
 
@@ -3615,7 +4433,7 @@ bool eraseSavedWiFiCredentials() {
                          preferences.remove("credentials");
     preferences.end();
     if (!removed) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Could not erase saved credentials"));
+        recordSerialDiagnostic("[WiFi] Could not erase saved credentials");
         return false;
     }
 
@@ -3700,7 +4518,7 @@ void handleSaveWiFiCredentials() {
     snprintf(pendingWiFiPassword, sizeof(pendingWiFiPassword), "%s", password);
     wifiProvisioningConnectPending = true;
     wifiProvisioningConnectAt = millis() + 1200;
-    DIAGNOSTICS_LOG(Serial.printf("[WiFi] Testing network: %s\n", ssid));
+    recordSerialDiagnostic("[WiFi] Testing network: %s\n", ssid);
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -3752,7 +4570,12 @@ void handleSaveDeviceHostname() {
         "{\"ok\":true,\"restarting\":true}");
 }
 
-void sendTimeSettings() {
+namespace {
+String preloadedTimeSettings;
+}
+
+void preloadTimeSettings() {
+    preloadedTimeSettings = String();
     JsonDocument document;
     JsonArray servers = document["servers"].to<JsonArray>();
     for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
@@ -3767,9 +4590,21 @@ void sendTimeSettings() {
         option["value"] = TIME_ZONE_OPTIONS[i].posixRule;
     }
 
-    String response;
-    serializeJson(document, response);
-    radioWebServer.send(200, "application/json", response);
+    if (document.overflowed()) return;
+    const size_t length = measureJson(document);
+    if (preloadedTimeSettings.reserve(length) &&
+        serializeJson(document, preloadedTimeSettings) != length) {
+        preloadedTimeSettings = String();
+    }
+}
+
+void sendTimeSettings() {
+    if (preloadedTimeSettings.isEmpty()) preloadTimeSettings();
+    if (preloadedTimeSettings.isEmpty()) {
+        sendJsonError(503, "Could not prepare time settings");
+        return;
+    }
+    radioWebServer.send(200, "application/json", preloadedTimeSettings);
 }
 
 void handleSaveTimeSettings() {
@@ -3846,7 +4681,8 @@ void handleSaveTimeSettings() {
     memcpy(ntpServers, requestedServers, sizeof(requestedServers));
     snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s",
              timeZoneOption->posixRule);
-    DIAGNOSTICS_LOG(Serial.println("[NTP] Time settings saved; synchronization requested"));
+    preloadTimeSettings();
+    recordSerialDiagnostic("[NTP] Time settings saved; synchronization requested");
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
     if (wifiConnected) startNetworkClock();
 }
@@ -3877,9 +4713,72 @@ void handleSaveSerialDiagnosticsSetting() {
     sendSerialDiagnosticsSetting();
 }
 
+void handleRadioMaintenance() {
+    if (rejectDuringFirmwareInstall()) return;
+    if (radioWebServer.header("X-Radio-Maintenance") != "1") {
+        sendJsonError(403, "Maintenance requests must come from Settings");
+        return;
+    }
+    if (wifiAPActive || !wifiCredentialsConfigured || deviceHostnameRestartAt) {
+        sendJsonError(409, "Radio maintenance is unavailable right now");
+        return;
+    }
+    expireSdUpload(millis());
+    if (sdUpload.id) {
+        sendJsonError(409, "Finish or cancel the SD upload before restarting");
+        return;
+    }
+    JsonDocument request;
+    if (deserializeJson(request, radioWebServer.arg("plain"))) {
+        sendJsonError(400, "Expected a maintenance action");
+        return;
+    }
+    const String action = request["action"] | "";
+    const bool resetWiFi = action == "reset-wifi";
+    const bool resetStations = action == "reset-stations";
+    if (action != "restart" && !resetWiFi && !resetStations) {
+        sendJsonError(400, "Unknown maintenance action");
+        return;
+    }
+    StationList defaults;
+    if (resetStations) {
+        if (!radioIconCacheReady || !(defaults = createDefaultRadioStations())) {
+            sendJsonError(503, "Could not prepare the factory station list");
+            return;
+        }
+    }
+
+    // The web confirmation explicitly requests a stop before any flash writes.
+    if (audioInitialized) stopPlayerAudio();
+    finishSdPlayback("Playback stopped for maintenance", false);
+    selectedStationIndex = -1;
+
+    bool artworkRemoved = true;
+    if (resetWiFi && !eraseSavedWiFiCredentials()) {
+        sendJsonError(500, "Could not erase the saved Wi-Fi credentials");
+        return;
+    }
+    if (resetStations) {
+        if (!persistRadioStations(defaults.get(), DEFAULT_RADIO_STATION_COUNT)) {
+            sendJsonError(500, "Could not save the factory station list");
+            return;
+        }
+        stationVolumesDirty = false;
+        for (size_t i = 0; i < radioStationCount; ++i) {
+            if (!deleteStationIcon(radioStations[i].id)) artworkRemoved = false;
+        }
+        for (const auto& station : DEFAULT_RADIO_STATIONS) {
+            if (!deleteStationIcon(station.id)) artworkRemoved = false;
+        }
+    }
+    maintenanceRestartAt = millis() + 1000;
+    radioWebServer.send(200, "application/json", artworkRemoved
+        ? "{\"restarting\":true}" : "{\"restarting\":true,\"artworkCleanupFailed\":true}");
+}
+
 void startRadioWebServer() {
-    const char* headers[] = {"Accept-Encoding"};
-    radioWebServer.collectHeaders(headers, 1);
+    const char* headers[] = {"Accept-Encoding", "X-SD-Write", "X-Radio-Maintenance"};
+    radioWebServer.collectHeaders(headers, 3);
     radioWebServer.on("/", HTTP_GET, []() {
         const bool wifiSetup = wifiAPActive || !wifiCredentialsConfigured;
         sendRadioWebPage(radioWebServer,
@@ -3910,14 +4809,21 @@ void startRadioWebServer() {
     radioWebServer.on("/api/hostname", HTTP_POST, handleSaveDeviceHostname);
     radioWebServer.on("/api/diagnostics", HTTP_GET, sendSerialDiagnosticsSetting);
     radioWebServer.on("/api/diagnostics", HTTP_POST, handleSaveSerialDiagnosticsSetting);
+    radioWebServer.on("/api/diagnostics/maintenance", HTTP_POST, handleRadioMaintenance);
     radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
     radioWebServer.on("/api/time", HTTP_POST, handleSaveTimeSettings);
+    radioWebServer.on("/api/stations/import", HTTP_GET, sendStationImportStatus);
+    radioWebServer.on("/api/stations/import", HTTP_POST, finishReceivingStationImport, receiveStationImport);
     radioWebServer.on("/api/stations", HTTP_GET, sendRadioStationList);
     radioWebServer.on("/api/stations", HTTP_POST, handleSaveRadioStations);
     radioWebServer.on("/api/player", HTTP_GET, sendPlayerState);
     radioWebServer.on("/api/player", HTTP_POST, handlePlayerControl);
     radioWebServer.on("/api/sd/list", HTTP_GET, handleGetSdListing);
     radioWebServer.on("/api/sd/play", HTTP_POST, handlePlaySdFile);
+    radioWebServer.on("/api/sd/upload/start", HTTP_POST, handleStartSdUpload);
+    radioWebServer.on("/api/sd/upload/chunk", HTTP_POST, handleSdUploadChunk, receiveSdUploadChunk);
+    radioWebServer.on("/api/sd/upload", HTTP_DELETE, handleCancelSdUpload);
+    radioWebServer.on("/api/sd/file", HTTP_DELETE, handleDeleteSdFile);
     radioWebServer.on("/api/sd/artwork", HTTP_GET, handleGetSdArtwork);
     radioWebServer.on("/api/codec-icon", HTTP_GET, handleGetCodecIcon);
     radioWebServer.on("/api/icon", HTTP_GET, handleGetStationIcon);
@@ -3936,17 +4842,15 @@ void startRadioWebServer() {
         sendJsonError(404, "Not found");
     });
     radioWebServer.begin();
-    DIAGNOSTICS_LOG(Serial.println("[Web] Radio settings server listening on port 80"));
+    recordSerialDiagnostic("[Web] Radio settings server listening on port 80");
 }
 
-void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
-                        int x, int y, int size) {
-    if (!radioIconCacheReady) return;
+bool drawStationArtwork(LovyanGFX& target, uint32_t stationId,
+                        int x, int y, int size, bool removeInvalid) {
+    if (!radioIconCacheReady) return false;
 
     char path[32];
-    if (!findStationIconPath(stationId, path, sizeof(path))) {
-        return;
-    }
+    if (!findStationIconPath(stationId, path, sizeof(path))) return false;
 
     const bool drawn = strstr(path, ".jpg")
         ? target.drawJpgFile(
@@ -3956,34 +4860,74 @@ void drawStationArtwork(LovyanGFX& target, uint32_t stationId,
               LittleFS, path, x, y, size, size, 0, 0,
               0.0f, 0.0f, datum_t::middle_center);
     if (!drawn) {
-        deleteStationIcon(stationId);
-        DIAGNOSTICS_LOG(Serial.printf("[Icons] Could not decode artwork for station ID %lu\n",
-                      static_cast<unsigned long>(stationId)));
+        if (removeInvalid) deleteStationIcon(stationId);
+        recordSerialDiagnostic("[Icons] Could not decode artwork for station ID %lu",
+                               static_cast<unsigned long>(stationId));
     }
+    return drawn;
 }
 
-void drawStationArtwork(uint32_t stationId, int x, int y, int size) {
-    drawStationArtwork(display, stationId, x, y, size);
-}
+void drawPlaybackArtwork(const RadioStation* station, const char* initials) {
+    constexpr int inset = 5;
+    constexpr int size = MAIN_ICON_SIZE - 2 * inset;
+    constexpr int x = MAIN_ICON_X + inset;
+    constexpr int y = MAIN_ICON_Y + inset;
+    constexpr int initialOffset = (size - 16) / 2;
 
-void drawSdArtwork(LovyanGFX& target, int x, int y, int size) {
-    if (!radioIconCacheReady || !sdArtworkAvailable || !sdArtworkPath[0]) {
-        return;
+    // Supply explicitly allocated pixels so LovyanGFX cannot fall back to
+    // internal DMA-capable RAM if PSRAM is tight.
+    static std::unique_ptr<uint16_t, decltype(&free)> pixels(nullptr, &free);
+    static LGFX_Sprite image;
+    static uint32_t cachedStationId = 0;
+    static uint32_t cachedVersion = 0;
+    static char cachedInitials[3] = "";
+    static bool decoded = false;
+
+    const uint32_t stationId = station ? station->id : 0;
+    const uint32_t version = station ? station->iconVersion : sdArtworkVersion;
+    const bool hasArtwork = station ? station->iconExtension != 0 : bool(sdArtwork);
+    if (hasArtwork && !pixels) {
+        // Match LovyanGFX's extra pixel of padding for a 16-bit sprite.
+        pixels.reset(static_cast<uint16_t*>(ps_malloc((size * size + 1) * sizeof(uint16_t))));
+        if (pixels) {
+            image.setColorDepth(16);
+            image.setBuffer(pixels.get(), size, size);
+        }
+    }
+    if (hasArtwork && pixels) {
+        if (cachedStationId != stationId || cachedVersion != version ||
+            strcmp(cachedInitials, initials) != 0) {
+            cachedStationId = stationId;
+            cachedVersion = version;
+            strlcpy(cachedInitials, initials, sizeof(cachedInitials));
+            display.waitDMA();
+            image.fillSprite(BROWSER_PANEL);
+            image.setFont(&lgfx::fonts::Font2);
+            image.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
+            image.drawString(initials, initialOffset, initialOffset);
+            if (station) {
+                // A failed playback-screen decode must not write flash.
+                decoded = drawStationArtwork(image, stationId, 0, 0, size, false);
+            } else {
+                decoded = sdArtworkIsJpeg
+                    ? image.drawJpg(sdArtwork.get(), sdArtworkSize, 0, 0, size, size,
+                                    0, 0, 0.0f, 0.0f, datum_t::middle_center)
+                    : image.drawPng(sdArtwork.get(), sdArtworkSize, 0, 0, size, size,
+                                    0, 0, 0.0f, 0.0f, datum_t::middle_center);
+                if (!decoded) {
+                    recordSerialDiagnostic("[SD] Embedded artwork could not be decoded");
+                    sdArtwork.reset();
+                }
+            }
+        }
+        if (decoded) {
+            image.pushSprite(&display, x, y);
+            return;
+        }
     }
 
-    const bool drawn = strstr(sdArtworkPath, ".jpg")
-        ? target.drawJpgFile(
-              LittleFS, sdArtworkPath, x, y, size, size, 0, 0,
-              0.0f, 0.0f, datum_t::middle_center)
-        : target.drawPngFile(
-              LittleFS, sdArtworkPath, x, y, size, size, 0, 0,
-              0.0f, 0.0f, datum_t::middle_center);
-    if (!drawn) {
-        Serial.println("[SD] Embedded artwork could not be decoded");
-        LittleFS.remove(sdArtworkPath);
-        sdArtworkAvailable = false;
-        sdArtworkPath[0] = '\0';
-    }
+    display.setTextColor(BROWSER_CORAL, BROWSER_PANEL);
+    display.drawString(initials, x + initialOffset, y + initialOffset);
 }
 
 void invalidateMenuTileCache() {
@@ -3992,20 +4936,45 @@ void invalidateMenuTileCache() {
     }
 }
 
+float maxCarouselScroll(size_t entries) {
+    return entries > MENU_VISIBLE_STATIONS
+        ? static_cast<float>((entries - MENU_VISIBLE_STATIONS) * MENU_CARD_STRIDE)
+        : 0.0f;
+}
+
 void clampMenuScrollPosition() {
-    const size_t maxFirstStation =
-        radioStationCount > MENU_VISIBLE_STATIONS
-            ? radioStationCount - MENU_VISIBLE_STATIONS
-            : 0;
-    const float maxScroll =
-        static_cast<float>(maxFirstStation * MENU_CARD_STRIDE);
+    const float maxScroll = maxCarouselScroll(radioStationCount);
     if (menuScrollPositionPx < 0.0f) menuScrollPositionPx = 0.0f;
     if (menuScrollPositionPx > maxScroll) menuScrollPositionPx = maxScroll;
     menuFirstStation =
         static_cast<size_t>(menuScrollPositionPx / MENU_CARD_STRIDE);
-    if (menuFirstStation > maxFirstStation) {
-        menuFirstStation = maxFirstStation;
+
+}
+
+size_t drawCarouselLabel(LovyanGFX& target, const char* text, int x, int y,
+                         int width, bool ellipsis = true) {
+    if (target.textWidth(text) <= width) {
+        target.drawString(text, x, y);
+        return strlen(text);
     }
+    const char* suffix = ellipsis ? "..." : "";
+    char label[SD_PATH_MAX + 3];
+    strcpy(label, suffix);
+    size_t length = 0;
+    while (text[length]) {
+        size_t next = length + 1;
+        while ((text[next] & 0xc0) == 0x80) ++next;
+        if (next + 4 > sizeof(label)) break;
+        memcpy(label + length, text + length, next - length);
+        strcpy(label + next, suffix);
+        if (target.textWidth(label) > width) {
+            strcpy(label + length, suffix);
+            break;
+        }
+        length = next;
+    }
+    target.drawString(label, x, y);
+    return length;
 }
 
 void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
@@ -4016,31 +4985,31 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
     target.setFont(&lgfx::fonts::Font2);
     target.setTextSize(1);
     target.fillRoundRect(
-        x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8, background);
+        x, y, RADIO_CARD_SIZE, RADIO_CARD_SIZE, 8, background);
     target.drawRoundRect(
-        x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 8,
+        x, y, RADIO_CARD_SIZE, RADIO_CARD_SIZE, 8,
         selected ? BROWSER_CORAL : BROWSER_BORDER);
 
     char initials[3];
     getStationInitials(radioStations[stationIndex].name, initials);
     target.setTextColor(BROWSER_CORAL, background);
-    target.drawString(initials, x + 30, y + 30);
+    target.setTextDatum(middle_center);
+    target.drawString(initials, x + RADIO_CARD_SIZE / 2, y + RADIO_CARD_SIZE / 2);
+    target.setTextDatum(top_left);
 
-    const int iconOffset = (MENU_CARD_SIZE - RADIO_ICON_SIZE) / 2;
+    const int iconOffset = (RADIO_CARD_SIZE - RADIO_ICON_SIZE) / 2;
     drawStationArtwork(
         target, radioStations[stationIndex].id,
         x + iconOffset, y + iconOffset, RADIO_ICON_SIZE);
 
     const char* name = radioStations[stationIndex].name;
-    char firstLine[14];
-    char secondLine[14];
-    snprintf(firstLine, sizeof(firstLine), "%.13s", name);
-    snprintf(secondLine, sizeof(secondLine), "%s",
-             strlen(name) > 13 ? name + 13 : "");
     target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
-    target.drawString(firstLine, x, y + MENU_CARD_SIZE + 3);
-    if (secondLine[0]) {
-        target.drawString(secondLine, x, y + MENU_CARD_SIZE + 17);
+    const size_t firstLine = drawCarouselLabel(target, name, x, y + RADIO_CARD_SIZE + 3,
+                                               RADIO_CARD_SIZE, false);
+    const char* continuation = name + firstLine;
+    while (*continuation == ' ') ++continuation;
+    if (*continuation) {
+        drawCarouselLabel(target, continuation, x, y + RADIO_CARD_SIZE + 19, RADIO_CARD_SIZE);
     }
 }
 
@@ -4055,33 +5024,17 @@ void renderMenuTile(size_t stationIndex, size_t slot) {
     menuTileSelected[slot] = selected;
 }
 
-void drawMenuPageIndicator() {
-    if (menuDisplayedPage == static_cast<int>(menuFirstStation)) return;
-    menuDisplayedPage = static_cast<int>(menuFirstStation);
-
-    display.fillRect(248, 31, 72, 22, BROWSER_BACKGROUND);
-    display.setFont(&lgfx::fonts::Font2);
-    display.setTextSize(1);
-    display.setTextColor(TFT_LIGHTGREY, BROWSER_BACKGROUND);
-
-    char page[24];
-    if (radioStationCount == 0) {
-        snprintf(page, sizeof(page), "No stations");
-    } else {
-        const size_t lastStation =
-            menuFirstStation + MENU_VISIBLE_STATIONS < radioStationCount
-                ? menuFirstStation + MENU_VISIBLE_STATIONS
-                : radioStationCount;
-        snprintf(page, sizeof(page), "%u-%u of %u",
-                 static_cast<unsigned>(menuFirstStation + 1),
-                 static_cast<unsigned>(lastStation),
-                 static_cast<unsigned>(radioStationCount));
-    }
-    display.drawString(page, 248, 35);
-}
-
 void drawMenuCarousel() {
     clampMenuScrollPosition();
+    if (!radioStationCount) {
+        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
+        display.setFont(&lgfx::fonts::Font2);
+        display.setTextSize(1);
+        display.setTextDatum(top_left);
+        display.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
+        display.drawString("No stations", MENU_CARD_X, MENU_CARD_Y + 4);
+        return;
+    }
     const int scrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuCarouselFrameReady) {
         display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
@@ -4099,7 +5052,6 @@ void drawMenuCarousel() {
                 display, stationIndex, x, MENU_CARD_Y);
         }
         display.clearClipRect();
-        drawMenuPageIndicator();
         return;
     }
 
@@ -4132,7 +5084,6 @@ void drawMenuCarousel() {
     }
 
     menuCarouselFrame.pushSprite(&display, 0, MENU_CARD_Y);
-    drawMenuPageIndicator();
 }
 
 void initMenuCarousel() {
@@ -4141,7 +5092,7 @@ void initMenuCarousel() {
     menuCarouselFrameReady =
         menuCarouselFrame.createSprite(320, MENU_TILE_HEIGHT) != nullptr;
     if (!menuCarouselFrameReady) {
-        DIAGNOSTICS_LOG(Serial.println("[Menu] Could not allocate carousel frame"));
+        recordSerialDiagnostic("[Menu] Could not allocate carousel frame");
         return;
     }
 
@@ -4152,8 +5103,8 @@ void initMenuCarousel() {
         if (!menuTileSprites[slot].createSprite(
                 MENU_CARD_STRIDE, MENU_TILE_HEIGHT)) {
             menuTileCacheReady = false;
-            DIAGNOSTICS_LOG(Serial.printf("[Menu] Could not allocate tile cache %u\n",
-                          static_cast<unsigned>(slot)));
+            recordSerialDiagnostic("[Menu] Could not allocate tile cache %u\n",
+                          static_cast<unsigned>(slot));
             for (size_t i = 0; i < slot; ++i) menuTileSprites[i].deleteSprite();
             break;
         }
@@ -4161,24 +5112,181 @@ void initMenuCarousel() {
 }
 
 namespace {
-constexpr size_t SD_CARDS_PER_PAGE = 3;
 struct SdBrowserEntry {
     char path[SD_PATH_MAX];
+    char artist[64];
+    char title[96];
     bool directory;
+    bool tagsRead;
 };
 
+void readId3BrowserText(File& file, uint32_t offset, uint32_t size, char* text, size_t capacity) {
+    uint8_t bytes[192];
+    const size_t length = min(size_t(size), sizeof(bytes));
+    if (length < 2 || !readSdBytes(file, offset, bytes, length)) return;
+    const uint8_t encoding = bytes[0];
+    if (encoding == 3) {
+        const size_t count = min(length - 1, capacity - 1);
+        memcpy(text, bytes + 1, count);
+        text[count] = '\0';
+        return;
+    }
+    if (encoding > 2) return;
+    size_t in = 1;
+    size_t out = 0;
+    const bool littleEndian = encoding == 1 && length >= 3 && bytes[1] == 0xff && bytes[2] == 0xfe;
+    if (encoding == 1 && length >= 3 &&
+        (littleEndian || (bytes[1] == 0xfe && bytes[2] == 0xff))) in += 2;
+    while (in < length) {
+        uint16_t code = bytes[in++];
+        if (encoding != 0) {
+            if (in >= length) break;
+            const uint8_t next = bytes[in++];
+            code = littleEndian ? code | (next << 8) : (code << 8) | next;
+        }
+        if (!code) break;
+        if (code >= 0xd800 && code <= 0xdfff) code = '?';
+        const size_t width = code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+        if (out + width >= capacity) break;
+        if (width == 3) text[out++] = static_cast<char>(0xe0 | (code >> 12));
+        if (width >= 2) {
+            text[out++] = static_cast<char>((width == 2 ? 0xc0 : 0x80) |
+                                           ((code >> 6) & (width == 2 ? 0x1f : 0x3f)));
+        }
+        text[out++] = static_cast<char>(width == 1 ? code : 0x80 | (code & 0x3f));
+    }
+    text[out] = '\0';
+}
+
+template <typename Read>
+void readBrowserComments(Read read, uint32_t pos, uint32_t end, SdBrowserEntry& entry) {
+    uint8_t field[4];
+    if (end - pos < 4 || !read(pos, field, 4)) return;
+    pos += 4;
+    const uint32_t vendor = readLittleEndian32(field);
+    if (vendor > end - pos || end - pos - vendor < 4) return;
+    pos += vendor;
+    if (!read(pos, field, 4)) return;
+    pos += 4;
+    const uint32_t comments = min<uint32_t>(readLittleEndian32(field), 128);
+    for (uint32_t i = 0; i < comments && end - pos >= 4; ++i) {
+        if (!read(pos, field, 4)) return;
+        pos += 4;
+        const uint32_t size = readLittleEndian32(field);
+        if (size > end - pos) return;
+        char text[104] = {};
+        const size_t length = min(size_t(size), sizeof(text) - 1);
+        if (length && !read(pos, reinterpret_cast<uint8_t*>(text), length)) return;
+        if (strncasecmp(text, "ARTIST=", 7) == 0) strlcpy(entry.artist, text + 7, sizeof(entry.artist));
+        if (strncasecmp(text, "TITLE=", 6) == 0) strlcpy(entry.title, text + 6, sizeof(entry.title));
+        if (entry.artist[0] && entry.title[0]) return;
+        pos += size;
+    }
+}
+
+void readBrowserId3(File& file, uint32_t pos, uint32_t end, SdBrowserEntry& entry) {
+    unsigned frames = 0;
+    visitId3Frames(file, pos, end, [&](const uint8_t* frame, bool v22, uint32_t offset, uint32_t size) {
+        if (++frames > 64) return true;
+        if (frame[9] != 0) return false;
+        if (memcmp(frame, v22 ? "TT2" : "TIT2", v22 ? 3 : 4) == 0) {
+            readId3BrowserText(file, offset, size, entry.title, sizeof(entry.title));
+        } else if (memcmp(frame, v22 ? "TP1" : "TPE1", v22 ? 3 : 4) == 0) {
+            readId3BrowserText(file, offset, size, entry.artist, sizeof(entry.artist));
+        }
+        return entry.artist[0] && entry.title[0];
+    });
+}
+
+void readSdBrowserTags(SdBrowserEntry& entry) {
+    entry.tagsRead = true;
+    File file = SD.open(entry.path, FILE_READ);
+    uint8_t header[12];
+    if (!file || file.size() > UINT32_MAX || !readSdBytes(file, 0, header, sizeof(header))) return;
+    const uint32_t end = file.size();
+    if (memcmp(header, "fLaC", 4) == 0) {
+        for (uint32_t pos = 4, blocks = 0; end - pos >= 4 && blocks < 32; ++blocks) {
+            if (!readSdBytes(file, pos, header, 4)) break;
+            pos += 4;
+            const uint32_t length = readBigEndian32(header) & 0xffffff;
+            if (length > end - pos) break;
+            if ((header[0] & 0x7f) == 4) {
+                readBrowserComments([&](uint32_t offset, uint8_t* data, size_t size) {
+                    return readSdBytes(file, offset, data, size);
+                }, pos, pos + length, entry);
+                break;
+            }
+            if (header[0] & 0x80) break;
+            pos += length;
+        }
+    } else if (memcmp(header, "OggS", 4) == 0) {
+        visitOggComments(file, end, 16 * 1024, [&](const uint8_t* packet, uint32_t size) {
+            uint32_t offset = 0;
+            if (size >= 7 && memcmp(packet, "\x03vorbis", 7) == 0) offset = 7;
+            else if (size >= 8 && memcmp(packet, "OpusTags", 8) == 0) offset = 8;
+            if (!offset) return false;
+            readBrowserComments([&](uint32_t position, uint8_t* data, size_t length) {
+                if (position > size || length > size - position) return false;
+                memcpy(data, packet + position, length);
+                return true;
+            }, offset, size, entry);
+            return true;
+        });
+    } else if (memcmp(header + 4, "ftyp", 4) == 0) {
+        readMp4TrackText(file, end, "\xA9nam", entry.title, sizeof(entry.title));
+        readMp4TrackText(file, end, "\xA9" "ART", entry.artist, sizeof(entry.artist));
+        if (!entry.artist[0]) readMp4TrackText(file, end, "\xA9" "art", entry.artist, sizeof(entry.artist));
+    } else if (memcmp(header, "caff", 4) == 0) {
+        readCafTrackTags(file, end, entry.title, sizeof(entry.title),
+                         entry.artist, sizeof(entry.artist), nullptr, 0);
+    } else if (memcmp(header, "ID3", 3) == 0) {
+        readBrowserId3(file, 0, end, entry);
+    } else if (memcmp(header, "RIFF", 4) == 0 && memcmp(header + 8, "WAVE", 4) == 0) {
+        for (uint32_t pos = 12, chunks = 0; end - pos >= 8 && chunks < 32; ++chunks) {
+            if (!readSdBytes(file, pos, header, 8)) break;
+            pos += 8;
+            const uint32_t length = readLittleEndian32(header + 4);
+            if (length > end - pos) break;
+            if (strncasecmp(reinterpret_cast<const char*>(header), "ID3 ", 4) == 0) {
+                readBrowserId3(file, pos, pos + length, entry);
+                break;
+            }
+            pos += length;
+            if ((length & 1) && pos < end) ++pos;
+        }
+    }
+}
+
 std::vector<File> sdMusicSearch;
-bool sdMusicAvailable = false;
 File sdBrowserDirectory;
 char sdBrowserPath[SD_PATH_MAX] = "/";
-SdBrowserEntry sdBrowserEntries[SD_CARDS_PER_PAGE];
-SdBrowserEntry sdBrowserNextEntry;
-size_t sdBrowserOffset = 0;
-size_t sdBrowserSkipped = 0;
+std::unique_ptr<SdBrowserEntry, decltype(&free)> sdBrowserEntries(nullptr, &free);
 size_t sdBrowserCount = 0;
+size_t sdBrowserCapacity = 0;
+float sdBrowserScrollPx = 0.0f;
 bool sdBrowserLoading = false;
-bool sdBrowserHasNext = false;
 const char* sdBrowserError = nullptr;
+
+bool appendSdBrowserEntry(const char* path, bool directory) {
+    if (sdBrowserCount == sdBrowserCapacity) {
+        // Keep browsing allocations in PSRAM and leave room for playback buffers.
+        constexpr size_t maxEntries = 512 * 1024 / sizeof(SdBrowserEntry);
+        const size_t capacity = min(maxEntries, sdBrowserCapacity ? sdBrowserCapacity * 2 : 16);
+        if (capacity == sdBrowserCapacity) return false;
+        auto* entries = static_cast<SdBrowserEntry*>(ps_malloc(capacity * sizeof(SdBrowserEntry)));
+        if (!entries) return false;
+        if (sdBrowserCount) {
+            memcpy(entries, sdBrowserEntries.get(), sdBrowserCount * sizeof(SdBrowserEntry));
+        }
+        sdBrowserEntries.reset(entries);
+        sdBrowserCapacity = capacity;
+    }
+    SdBrowserEntry& entry = sdBrowserEntries.get()[sdBrowserCount++];
+    entry = {};
+    strlcpy(entry.path, path, sizeof(entry.path));
+    entry.directory = directory;
+    return true;
+}
 
 const char* sdEntryName(const char* path) {
     const char* slash = strrchr(path, '/');
@@ -4203,20 +5311,50 @@ void drawBrowserHeading(const char* title) {
     display.drawString(title, 29, 34);
 }
 
-void resetSdBrowserPage(size_t offset) {
+int sdBrowserCardY() {
+    return strcmp(sdBrowserPath, "/") == 0 ? MENU_CARD_Y : SD_FOLDER_CARD_Y;
+}
+
+void resetSdBrowserFolder() {
     sdBrowserDirectory.close();
-    sdBrowserOffset = offset;
-    sdBrowserSkipped = 0;
+    sdBrowserScrollPx = 0;
     sdBrowserCount = 0;
     sdBrowserLoading = true;
-    sdBrowserHasNext = false;
     sdBrowserError = nullptr;
+    const uint16_t cached = readySdIndexFolder(sdBrowserPath);
+    if (cached == SD_INDEX_UNUSED) return;
+    for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
+        const auto& entry = sdIndexEntries.get()[i];
+        if (entry.parent == cached && !appendSdBrowserEntry(entry.path, entry.directory)) {
+            sdBrowserError = "Folder listing reached memory limit";
+            break;
+        }
+    }
+    sdBrowserLoading = false;
 }
 
 void updateSdBrowser(uint32_t now) {
     if (!sdCardReady || !wifiCredentialsConfigured) return;
-    if (sdMusicSearch.empty() &&
-        (currentScreen != SCREEN_SD_BROWSER || !sdBrowserLoading)) return;
+    if (!playbackState.running && !sdPlaybackActive && !sdUpload.id) {
+        stepSdIndex();
+        if (sdMusicAvailable) sdMusicSearch.clear();
+    }
+    if (sdMusicSearch.empty() && currentScreen != SCREEN_SD_BROWSER) return;
+
+    // Reading tags can involve multiple seeks. Read visible tags between SD
+    // tracks and use the player's own metadata for the active track.
+    if (currentScreen == SCREEN_SD_BROWSER && !sdPlaybackActive &&
+        !menuTouchActive && !menuMotionActive) {
+        const size_t first = static_cast<size_t>(sdBrowserScrollPx / MENU_CARD_STRIDE);
+        for (size_t i = first; i < min(sdBrowserCount, first + MENU_VISIBLE_STATIONS); ++i) {
+            SdBrowserEntry& entry = sdBrowserEntries.get()[i];
+            if (entry.directory || entry.tagsRead) continue;
+            readSdBrowserTags(entry);
+            drawSdBrowserScreen();
+            return;
+        }
+    }
+    if (sdMusicSearch.empty() && !sdBrowserLoading) return;
 
     // The audio task shares the SPI card. Give it priority when the input
     // buffer is filling, and space directory reads further apart for SD audio.
@@ -4229,7 +5367,7 @@ void updateSdBrowser(uint32_t now) {
     lastRead = now;
     bool directory = false;
 
-    if (!sdMusicSearch.empty()) {
+    if (!sdMusicSearch.empty() && (currentScreen != SCREEN_SD_BROWSER || !sdBrowserLoading)) {
         const String path = sdMusicSearch.back().getNextFileName(&directory);
         if (path.isEmpty()) {
             sdMusicSearch.pop_back();
@@ -4259,100 +5397,125 @@ void updateSdBrowser(uint32_t now) {
     const String path = sdBrowserDirectory.getNextFileName(&directory);
     if (!path.isEmpty()) {
         if (!isVisibleSdEntry(path, directory)) return;
-        if (sdBrowserSkipped < sdBrowserOffset) {
-            ++sdBrowserSkipped;
+        if (appendSdBrowserEntry(path.c_str(), directory)) {
+            const size_t first = static_cast<size_t>(sdBrowserScrollPx / MENU_CARD_STRIDE);
+            if (sdBrowserCount <= first + MENU_VISIBLE_STATIONS + 1) drawSdBrowserScreen();
             return;
         }
-        if (sdBrowserCount < SD_CARDS_PER_PAGE) {
-            SdBrowserEntry& entry = sdBrowserEntries[sdBrowserCount++];
-            strlcpy(entry.path, path.c_str(), sizeof(entry.path));
-            entry.directory = directory;
-            return;
-        }
-        strlcpy(sdBrowserNextEntry.path, path.c_str(), sizeof(sdBrowserNextEntry.path));
-        sdBrowserNextEntry.directory = directory;
-        sdBrowserHasNext = true;
-    } else {
-        sdBrowserDirectory.close();
+        sdBrowserError = "Folder listing reached memory limit";
     }
+    sdBrowserDirectory.close();
     sdBrowserLoading = false;
     drawSdBrowserScreen();
 }
+}
+
+void onSdContentsChanged(const char* path, bool uploaded) {
+    invalidateSdIndexFolder(path);
+    sdMusicSearch.clear();
+    sdMusicAvailable = uploaded;
+    if (!uploaded) {
+        File root = SD.open("/", FILE_READ);
+        if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
+    }
+    resetSdBrowserFolder();
+    if (currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 }
 
 void setScreenMode(ScreenMode mode) {
     if (mode == currentScreen) return;
     volumePanelOpen = false;
     volumeDragging = false;
-    if (currentScreen == SCREEN_MENU) {
+    if (currentScreen == SCREEN_MENU || currentScreen == SCREEN_SD_BROWSER) {
         display.waitDMA();
-        for (auto& tile : menuTileSprites) tile.deleteSprite();
+        if (currentScreen == SCREEN_MENU) {
+            for (auto& tile : menuTileSprites) tile.deleteSprite();
+        }
         menuCarouselFrame.deleteSprite();
         menuTileCacheReady = false;
         menuCarouselFrameReady = false;
     }
-    if (currentScreen == SCREEN_SD_BROWSER) sdBrowserDirectory.close();
     currentScreen = mode;
     if (mode == SCREEN_MENU) initMenuCarousel();
+    else if (mode == SCREEN_SD_BROWSER) {
+        menuCarouselFrame.setPsram(true);
+        menuCarouselFrame.setColorDepth(16);
+        menuCarouselFrameReady = menuCarouselFrame.createSprite(320, 139) != nullptr;
+    }
 }
 
-void drawMenuScreen() {
+void drawMenuScreen(bool reusePreparedTiles) {
     setScreenMode(SCREEN_MENU);
     clampMenuScrollPosition();
-    menuDisplayedPage = -1;
 
-    drawBrowserHeading("Radios");
-    invalidateMenuTileCache();
+    display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+    if (!reusePreparedTiles) invalidateMenuTileCache();
     drawMenuCarousel();
 }
 
 void drawSdBrowserScreen() {
     if (currentScreen != SCREEN_SD_BROWSER) {
         setScreenMode(SCREEN_SD_BROWSER);
-        resetSdBrowserPage(sdBrowserOffset);
+        if (!sdBrowserCount && !sdBrowserDirectory && !sdBrowserError) resetSdBrowserFolder();
     }
-    drawBrowserHeading("SD card");
-    if (strcmp(sdBrowserPath, "/") != 0) {
-        display.setClipRect(83, 31, 159, 22);
-        display.drawString(sdEntryName(sdBrowserPath), 83, 34);
-        display.clearClipRect();
-        display.fillRoundRect(250, 32, 57, 22, 9, BROWSER_PANEL);
-        display.drawString("Up", 271, 35);
+    const int displayCardY = sdBrowserCardY();
+    const int origin = menuCarouselFrameReady ? 31 : 0;
+    const int cardY = displayCardY - origin;
+    LovyanGFX& target = menuCarouselFrameReady
+        ? static_cast<LovyanGFX&>(menuCarouselFrame) : display;
+    target.startWrite();
+    target.fillRect(0, 31 - origin, 320, 139, BROWSER_BACKGROUND);
+    target.setTextDatum(top_left);
+    target.setFont(&lgfx::fonts::Font2);
+    target.setTextSize(1);
+    target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
+    if (displayCardY == SD_FOLDER_CARD_Y) {
+        target.setClipRect(12, 31 - origin, 226, 22);
+        const char* folderLabel = sdBrowserCount && sdBrowserError
+            ? sdBrowserError : sdEntryName(sdBrowserPath);
+        target.drawString(folderLabel, 12, 34 - origin);
+        target.clearClipRect();
+        target.fillRoundRect(250, 32 - origin, 57, 22, 9, BROWSER_PANEL);
+        target.drawString("Up", 271, 35 - origin);
     }
-    if (sdBrowserError) display.drawString(sdBrowserError, 20, 154);
-    else if (sdBrowserLoading) display.drawString("Loading folder...", 12, 143);
-    else if (!sdBrowserCount) display.drawString("This folder is empty", 12, 143);
-    if (sdBrowserLoading) return;
+    if (!sdBrowserCount || (sdBrowserError && displayCardY != SD_FOLDER_CARD_Y)) {
+        const char* message = sdBrowserError ? sdBrowserError :
+            sdBrowserLoading ? "Loading folder..." : "This folder is empty";
+        target.drawString(message, 16, sdBrowserCount ? 153 - origin : cardY + 8);
+    }
 
-    for (size_t i = 0; i < sdBrowserCount; ++i) {
-        const SdBrowserEntry& entry = sdBrowserEntries[i];
-        const int x = MENU_CARD_X + i * MENU_CARD_STRIDE;
-        const int y = MENU_CARD_Y;
+    const int scroll = static_cast<int>(sdBrowserScrollPx);
+    const size_t start = static_cast<size_t>(scroll / MENU_CARD_STRIDE);
+    target.setClipRect(0, cardY, 320, 170 - displayCardY);
+    for (size_t i = start; i < min(sdBrowserCount, start + MENU_VISIBLE_STATIONS + 1); ++i) {
+        const SdBrowserEntry& entry = sdBrowserEntries.get()[i];
+        const int x = MENU_CARD_X + static_cast<int>(i * MENU_CARD_STRIDE) - scroll;
         const bool playing = sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0;
-        display.fillRoundRect(x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 10, BROWSER_PANEL);
-        display.drawRoundRect(x, y, MENU_CARD_SIZE, MENU_CARD_SIZE, 10,
+        target.fillRoundRect(x, cardY, MENU_CARD_SIZE, MENU_CARD_SIZE, 10, BROWSER_PANEL);
+        target.drawRoundRect(x, cardY, MENU_CARD_SIZE, MENU_CARD_SIZE, 10,
                               playing ? BROWSER_CORAL : BROWSER_BORDER);
         if (entry.directory) {
-            display.fillRoundRect(x + 20, y + 29, 26, 12, 3, BROWSER_CORAL);
-            display.fillRoundRect(x + 20, y + 35, 42, 24, 4, BROWSER_CORAL);
+            target.fillRoundRect(x + 20, cardY + 29, 26, 12, 3, BROWSER_CORAL);
+            target.fillRoundRect(x + 20, cardY + 35, 42, 24, 4, BROWSER_CORAL);
         } else {
-            display.fillCircle(x + 41, y + 41, 22, BROWSER_CORAL);
-            display.fillTriangle(x + 36, y + 31, x + 36, y + 51,
-                                 x + 51, y + 41, BROWSER_PANEL);
+            target.fillCircle(x + 41, cardY + 41, 22, BROWSER_CORAL);
+            target.fillTriangle(x + 36, cardY + 31, x + 36, cardY + 51,
+                                 x + 51, cardY + 41, BROWSER_PANEL);
         }
         const char* name = sdEntryName(entry.path);
-        display.setClipRect(x, y + MENU_CARD_SIZE, MENU_CARD_SIZE + 4, 20);
-        display.drawString(name, x, y + MENU_CARD_SIZE + 2);
-        display.clearClipRect();
+        if (!entry.directory) {
+            const char* artist = playing && trackArtist[0] ? trackArtist : entry.artist;
+            drawCarouselLabel(target, artist[0] ? artist : "Unknown artist",
+                              x, cardY + MENU_CARD_SIZE + 2, MENU_CARD_SIZE);
+            if (playing && trackTitle[0]) name = trackTitle;
+            else if (entry.title[0]) name = entry.title;
+        }
+        drawCarouselLabel(target, name, x,
+                          cardY + MENU_CARD_SIZE + (entry.directory ? 2 : 16), MENU_CARD_SIZE);
     }
-    display.setTextColor(BROWSER_CORAL, BROWSER_BACKGROUND);
-    if (sdBrowserOffset) display.drawString("<", 5, 154);
-    if (sdBrowserHasNext) display.drawString(">", 304, 154);
-    if ((sdBrowserOffset || sdBrowserHasNext) && !sdBrowserError) {
-        display.setTextDatum(top_center);
-        display.drawString("Swipe to browse", 160, 154);
-        display.setTextDatum(top_left);
-    }
+    target.clearClipRect();
+    target.endWrite();
+    if (menuCarouselFrameReady) menuCarouselFrame.pushSprite(&display, 0, 31);
 }
 
 void drawWiFiResetConfirmation() {
@@ -4499,13 +5662,17 @@ void drawWiFiSetupScreen() {
                      update.latestVersion);
             break;
         case FirmwareUpdateState::UpToDate:
-            snprintf(updateMessage, sizeof(updateMessage), "Firmware is up to date");
+            snprintf(updateMessage, sizeof(updateMessage),
+                     "Firmware is up to date (v%s)", FIRMWARE_VERSION);
             break;
         case FirmwareUpdateState::Installing:
             snprintf(updateMessage, sizeof(updateMessage), "Installing update; restarting...");
             break;
+        case FirmwareUpdateState::CheckUnavailable:
+            snprintf(updateMessage, sizeof(updateMessage), "Update check unavailable");
+            break;
         case FirmwareUpdateState::Failed:
-            snprintf(updateMessage, sizeof(updateMessage), "Update check failed");
+            snprintf(updateMessage, sizeof(updateMessage), "Firmware installation failed");
             break;
         case FirmwareUpdateState::Idle:
             snprintf(updateMessage, sizeof(updateMessage), "Tap Check Updates to check now");
@@ -4563,7 +5730,7 @@ void toggleScreen() {
 
     if (currentScreen == SCREEN_MAIN) {
 
-        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening menu"));
+        recordSerialDiagnostic("[Touch] Opening menu");
         drawMenuScreen();
 
     } else if (currentScreen == SCREEN_MENU && sdMusicAvailable) {
@@ -4577,10 +5744,10 @@ void toggleScreen() {
         wifiResetFailed = false;
         firmwareInstallConfirmationVisible = false;
         if (radioIsPlaying()) {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Returning to radio"));
+            recordSerialDiagnostic("[Touch] Returning to radio");
             drawMainScreen();
         } else {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Returning to radio selection"));
+            recordSerialDiagnostic("[Touch] Returning to radio selection");
             drawMenuScreen();
         }
     }
@@ -4591,7 +5758,7 @@ void toggleScreen() {
 // ==========================================
 void initTouch() {
 
-    DIAGNOSTICS_LOG(Serial.println("[Touch] Initializing..."));
+    recordSerialDiagnostic("[Touch] Initializing...");
 
     touch.setPins(TOUCH_RST, TOUCH_IRQ);
 
@@ -4615,14 +5782,14 @@ void initTouch() {
     }
 
     if (!touchInitialized) {
-        DIAGNOSTICS_LOG(Serial.println("[Touch] Controller NOT found"));
+        recordSerialDiagnostic("[Touch] Controller NOT found");
         return;
     }
 
-    DIAGNOSTICS_LOG(Serial.printf(
+    recordSerialDiagnostic(
         "[Touch] Controller: %s\n",
         touch.getModelName()
-    ));
+    );
 
     // Coordinate from LilyGO example
     touch.setCenterButtonCoordinate(85, 360);
@@ -4634,7 +5801,7 @@ void initTouch() {
     // Required for regular polling on CST816
     touch.disableAutoSleep();
 
-    DIAGNOSTICS_LOG(Serial.println("[Touch] Ready"));
+    recordSerialDiagnostic("[Touch] Ready");
 }
 
 // ==========================================
@@ -4645,6 +5812,7 @@ void selectRadio(size_t stationIndex) {
 
     radioPlaybackStopped = false;
     sdPlaybackActive = false;
+    sdArtwork.reset();
     const bool sameStation =
         selectedStationIndex >= 0 &&
         static_cast<size_t>(selectedStationIndex) < radioStationCount &&
@@ -4683,26 +5851,26 @@ void selectRadio(size_t stationIndex) {
     pendingStreamTitleUpdate = false;
     portEXIT_CRITICAL(&audioInfoMux);
 
-    DIAGNOSTICS_LOG(Serial.printf("[Radio] Selected: %s\n",
-                  radioStations[stationIndex].name));
+    recordSerialDiagnostic("[Radio] Selected: %s\n",
+                  radioStations[stationIndex].name);
 }
 
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
-    DIAGNOSTICS_LOG(Serial.printf("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
-                  screenX, screenY, wifiResetConfirmationVisible));
+    recordSerialDiagnostic("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
+                  screenX, screenY, wifiResetConfirmationVisible);
 
     if (wifiResetConfirmationVisible) {
         if (screenY >= 98 && screenY < 153 &&
             screenX >= 34 && screenX < 158) {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi reset cancelled"));
+            recordSerialDiagnostic("[Touch] Wi-Fi reset cancelled");
             wifiResetConfirmationVisible = false;
             wifiResetFailed = false;
             drawWiFiSetupScreen();
         } else if (screenY >= 98 && screenY < 153 &&
                    screenX >= 162 && screenX < 286) {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi reset confirmed"));
+            recordSerialDiagnostic("[Touch] Wi-Fi reset confirmed");
             if (eraseSavedWiFiCredentials()) {
-                DIAGNOSTICS_LOG(Serial.println("[WiFi] Credentials erased; rebooting"));
+                recordSerialDiagnostic("[WiFi] Credentials erased; rebooting");
                 display.fillScreen(TFT_BLACK);
                 display.setTextColor(TFT_WHITE, TFT_BLACK);
                 display.drawString("Wi-Fi reset; rebooting", 10, 70);
@@ -4713,7 +5881,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                 drawWiFiSetupScreen();
             }
         } else {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi dialog press outside buttons"));
+            recordSerialDiagnostic("[Touch] Wi-Fi dialog press outside buttons");
         }
         return;
     }
@@ -4740,7 +5908,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         screenX < WIFI_RESET_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
         screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
-        DIAGNOSTICS_LOG(Serial.println("[Touch] Opening Wi-Fi reset confirmation"));
+        recordSerialDiagnostic("[Touch] Opening Wi-Fi reset confirmation");
         wifiResetConfirmationVisible = true;
         wifiResetFailed = false;
         drawWiFiSetupScreen();
@@ -4773,38 +5941,18 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
     }
 }
 
-void handleSdBrowserGesture(int x, int y, int deltaX) {
-    if (abs(deltaX) >= MENU_SWIPE_THRESHOLD) {
-        if (sdBrowserLoading) return;
-        if (deltaX < 0 && sdBrowserHasNext) {
-            sdBrowserOffset += SD_CARDS_PER_PAGE;
-            sdBrowserSkipped = sdBrowserOffset;
-            sdBrowserEntries[0] = sdBrowserNextEntry;
-            sdBrowserCount = 1;
-            sdBrowserLoading = true;
-            sdBrowserHasNext = false;
-            sdBrowserError = nullptr;
-        } else if (deltaX > 0 && sdBrowserOffset) {
-            resetSdBrowserPage(sdBrowserOffset - SD_CARDS_PER_PAGE);
-        } else {
-            return;
-        }
-    } else if (x >= 250 && x < 307 && y >= 31 && y < MENU_CARD_Y &&
-               strcmp(sdBrowserPath, "/") != 0) {
+void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
+    if (x >= 250 && x < 307 && y >= 31 && y < sdBrowserCardY() &&
+        strcmp(sdBrowserPath, "/") != 0) {
         char* slash = strrchr(sdBrowserPath, '/');
         if (slash == sdBrowserPath) ++slash;
         *slash = '\0';
-        resetSdBrowserPage(0);
-    } else {
-        if (sdBrowserLoading || x < MENU_CARD_X || y < MENU_CARD_Y ||
-            y >= MENU_CARD_Y + MENU_CARD_SIZE + 24) return;
-        const int column = (x - MENU_CARD_X) / MENU_CARD_STRIDE;
-        if (static_cast<size_t>(column) >= sdBrowserCount ||
-            (x - MENU_CARD_X) % MENU_CARD_STRIDE >= MENU_CARD_SIZE) return;
-        const SdBrowserEntry& entry = sdBrowserEntries[column];
+        resetSdBrowserFolder();
+    } else if (cardHit && index < sdBrowserCount) {
+        const SdBrowserEntry& entry = sdBrowserEntries.get()[index];
         if (entry.directory) {
             strlcpy(sdBrowserPath, entry.path, sizeof(sdBrowserPath));
-            resetSdBrowserPage(0);
+            resetSdBrowserFolder();
         } else {
             if (sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0) {
                 drawMainScreen();
@@ -4816,6 +5964,8 @@ void handleSdBrowserGesture(int x, int y, int deltaX) {
             if (playable && playSdFile(entry.path)) return;
             sdBrowserError = playable ? "Could not play this file" : "File missing or empty";
         }
+    } else {
+        return;
     }
     drawSdBrowserScreen();
 }
@@ -4839,7 +5989,7 @@ void updateTouch() {
     if (homePending) {
 
         if (currentScreen == SCREEN_WIFI_SETUP) {
-            DIAGNOSTICS_LOG(Serial.println("[Touch] Wi-Fi screen received home-button event"));
+            recordSerialDiagnostic("[Touch] Wi-Fi screen received home-button event");
         }
         homePending = false;
         menuTouchActive = false;
@@ -4912,23 +6062,8 @@ void updateTouch() {
         return;
     }
 
-    if (currentScreen == SCREEN_SD_BROWSER) {
-        if (points.hasPoints()) {
-            uint16_t x, y;
-            getScreenTouchPosition(points, x, y);
-            if (!menuTouchActive) {
-                menuTouchActive = true;
-                menuTouchStartX = x;
-                menuTouchStartY = y;
-            }
-            menuTouchLastX = x;
-        } else if (menuTouchActive) {
-            menuTouchActive = false;
-            handleSdBrowserGesture(menuTouchStartX, menuTouchStartY,
-                                   menuTouchLastX - menuTouchStartX);
-        }
-        return;
-    }
+    const bool browsingSd = currentScreen == SCREEN_SD_BROWSER;
+    float& scroll = browsingSd ? sdBrowserScrollPx : menuScrollPositionPx;
 
     if (points.hasPoints()) {
         uint16_t screenX;
@@ -4946,7 +6081,7 @@ void updateTouch() {
             menuTouchLastX = screenX;
             menuTouchStartAt = now;
             menuTouchLastSampleAt = now;
-            menuTouchStartScrollPx = menuScrollPositionPx;
+            menuTouchStartScrollPx = scroll;
         } else {
             const int previousX = menuTouchLastX;
             const uint32_t previousSampleAt = menuTouchLastSampleAt;
@@ -4958,27 +6093,29 @@ void updateTouch() {
             }
 
             if (menuTouchMoved) {
-                const float oldPosition = menuScrollPositionPx;
-                menuScrollPositionPx =
+                const float oldPosition = scroll;
+                scroll =
                     menuTouchStartScrollPx -
                     (static_cast<int>(screenX) - menuTouchStartX);
-                clampMenuScrollPosition();
+                if (browsingSd) scroll = constrain(scroll, 0.0f, maxCarouselScroll(sdBrowserCount));
+        else clampMenuScrollPosition();
 
                 const uint32_t elapsed = dragStarted
                     ? now - menuTouchStartAt
                     : now - previousSampleAt;
                 if (elapsed) {
                     const float sampleVelocity =
-                        (menuScrollPositionPx - oldPosition) / elapsed;
+                        (scroll - oldPosition) / elapsed;
                     menuScrollVelocity =
                         menuScrollVelocity * 0.35f +
                         sampleVelocity * 0.65f;
                 }
-                if (menuScrollPositionPx == oldPosition) {
+                if (scroll == oldPosition) {
                     menuScrollVelocity = 0.0f;
                 }
-                if (static_cast<int>(menuScrollPositionPx) != static_cast<int>(oldPosition)) {
-                    drawMenuCarousel();
+                if (static_cast<int>(scroll) != static_cast<int>(oldPosition)) {
+                    if (browsingSd) drawSdBrowserScreen();
+                    else drawMenuCarousel();
                 }
             }
 
@@ -4995,28 +6132,26 @@ void updateTouch() {
             menuMotionActive = true;
             menuSnapActive = false;
             menuMotionLastAt = now;
-        } else if (menuTouchStartY >= MENU_CARD_Y &&
-                   menuTouchStartY < MENU_CARD_Y + MENU_CARD_SIZE &&
-                   menuTouchStartX >= MENU_CARD_X) {
-            const float contentX =
-                menuTouchStartX - MENU_CARD_X + menuScrollPositionPx;
-            if (contentX >= 0.0f) {
-                const size_t stationIndex =
-                    static_cast<size_t>(contentX / MENU_CARD_STRIDE);
-                const int cardOffset =
-                    static_cast<int>(contentX) % MENU_CARD_STRIDE;
-                if (stationIndex < radioStationCount &&
-                    cardOffset < MENU_CARD_SIZE) {
-                    selectRadio(stationIndex);
-                }
-            }
+        } else {
+            const float contentX = menuTouchStartX - MENU_CARD_X + scroll;
+            const size_t index = contentX >= 0 ? static_cast<size_t>(contentX / MENU_CARD_STRIDE) : 0;
+            const int cardY = browsingSd ? sdBrowserCardY() : MENU_CARD_Y;
+            const int cardSize = browsingSd ? MENU_CARD_SIZE : RADIO_CARD_SIZE;
+            const bool cardHit = menuTouchStartX >= MENU_CARD_X && contentX >= 0 &&
+                static_cast<int>(contentX) % MENU_CARD_STRIDE < cardSize &&
+                menuTouchStartY >= cardY &&
+                menuTouchStartY < cardY + cardSize + (browsingSd ? 30 : 0);
+            if (browsingSd) handleSdBrowserTap(menuTouchStartX, menuTouchStartY, index, cardHit);
+            else if (cardHit && index < radioStationCount) selectRadio(index);
         }
     }
 }
 
 void updateMenuMotion(uint32_t now) {
     if (!menuMotionActive) return;
-    if (currentScreen != SCREEN_MENU || menuTouchActive) {
+    const bool browsingSd = currentScreen == SCREEN_SD_BROWSER;
+    float& scroll = browsingSd ? sdBrowserScrollPx : menuScrollPositionPx;
+    if ((!browsingSd && currentScreen != SCREEN_MENU) || menuTouchActive) {
         menuMotionActive = false;
         return;
     }
@@ -5026,13 +6161,14 @@ void updateMenuMotion(uint32_t now) {
     menuMotionLastAt = now;
     if (elapsed > 50) elapsed = 50;
 
-    const int oldScrollPx = static_cast<int>(menuScrollPositionPx);
+    const int oldScrollPx = static_cast<int>(scroll);
     if (!menuSnapActive) {
         const float proposedPosition =
-            menuScrollPositionPx + menuScrollVelocity * elapsed;
-        menuScrollPositionPx = proposedPosition;
-        clampMenuScrollPosition();
-        if (menuScrollPositionPx != proposedPosition) {
+            scroll + menuScrollVelocity * elapsed;
+        scroll = proposedPosition;
+        if (browsingSd) scroll = constrain(scroll, 0.0f, maxCarouselScroll(sdBrowserCount));
+        else clampMenuScrollPosition();
+        if (scroll != proposedPosition) {
             menuScrollVelocity = 0.0f;
         } else {
             menuScrollVelocity *= std::exp(
@@ -5040,15 +6176,10 @@ void updateMenuMotion(uint32_t now) {
         }
 
         if (fabsf(menuScrollVelocity) < 0.06f) {
-            const size_t maxFirstStation =
-                radioStationCount > MENU_VISIBLE_STATIONS
-                    ? radioStationCount - MENU_VISIBLE_STATIONS
-                    : 0;
-            const float maxScroll =
-                static_cast<float>(maxFirstStation * MENU_CARD_STRIDE);
+            const float maxScroll = maxCarouselScroll(browsingSd ? sdBrowserCount : radioStationCount);
             menuSnapTargetPx = static_cast<float>(
                 static_cast<int>(
-                    menuScrollPositionPx / MENU_CARD_STRIDE + 0.5f) *
+                    scroll / MENU_CARD_STRIDE + 0.5f) *
                 MENU_CARD_STRIDE);
             if (menuSnapTargetPx > maxScroll) {
                 menuSnapTargetPx = maxScroll;
@@ -5056,18 +6187,20 @@ void updateMenuMotion(uint32_t now) {
             menuSnapActive = true;
         }
     } else {
-        const float distance = menuSnapTargetPx - menuScrollPositionPx;
-        menuScrollPositionPx += distance *
+        const float distance = menuSnapTargetPx - scroll;
+        scroll += distance *
             (1.0f - std::exp(-static_cast<float>(elapsed) / 90.0f));
         if (fabsf(distance) < 0.5f) {
-            menuScrollPositionPx = menuSnapTargetPx;
+            scroll = menuSnapTargetPx;
             menuMotionActive = false;
         }
-        clampMenuScrollPosition();
+        if (browsingSd) scroll = constrain(scroll, 0.0f, maxCarouselScroll(sdBrowserCount));
+        else clampMenuScrollPosition();
     }
 
-    if (static_cast<int>(menuScrollPositionPx) != oldScrollPx) {
-        drawMenuCarousel();
+    if (static_cast<int>(scroll) != oldScrollPx) {
+        if (browsingSd) drawSdBrowserScreen();
+        else drawMenuCarousel();
     }
 }
 
@@ -5076,14 +6209,14 @@ void updateMenuMotion(uint32_t now) {
 // ==========================================
 void initWiFi() {
 
-    DIAGNOSTICS_LOG(Serial.println("[WiFi] Initializing..."));
+    recordSerialDiagnostic("[WiFi] Initializing...");
 
     loadDeviceHostname();
     WiFi.persistent(false);
     WiFi.onEvent(onWifiEvent);
     if (!WiFi.setHostname(deviceHostname)) {
-        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Could not set hostname: %s\n",
-                      deviceHostname));
+        recordSerialDiagnostic("[WiFi] Could not set hostname: %s\n",
+                      deviceHostname);
     }
     WiFi.setAutoReconnect(false);
 
@@ -5091,8 +6224,8 @@ void initWiFi() {
 
     if (loadSavedWiFiCredentials()) {
         WiFi.mode(WIFI_STA);
-        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Connecting to saved network: %s\n",
-                      configuredWiFiSSID));
+        recordSerialDiagnostic("[WiFi] Connecting to saved network: %s\n",
+                      configuredWiFiSSID);
         WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
     }
 }
@@ -5105,19 +6238,18 @@ void printNtpSync(const char* event, const NtpSyncRecord& sync) {
     char timestamp[32];
     gmtime_r(&sync.time, &utc);
     strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S UTC", &utc);
-    DIAGNOSTICS_LOG(Serial.printf("[NTP] %s #%lu at %s from %s\n", event,
-                  static_cast<unsigned long>(sync.count), timestamp, sync.server));
+    recordSerialDiagnostic("[NTP] %s #%lu at %s from %s\n", event,
+                  static_cast<unsigned long>(sync.count), timestamp, sync.server);
 }
 
 void onNtpSync(struct timeval* tv) {
     // This callback runs inside lwIP's receive handler for the accepted reply.
     NtpSyncRecord sync = {};
     sync.time = tv->tv_sec;
-    char address[IPADDR_STRLEN_MAX] = "unknown address";
     const char* hostname = nullptr;
     if (ip_current_netif()) {
         const ip_addr_t* peer = ip_current_src_addr();
-        ipaddr_ntoa_r(peer, address, sizeof(address));
+        ipaddr_ntoa_r(peer, sync.peerIp, sizeof(sync.peerIp));
         for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
             const ip_addr_t* configured = esp_sntp_getserver(i);
             if (configured && ip_addr_cmp(peer, configured)) {
@@ -5130,6 +6262,7 @@ void onNtpSync(struct timeval* tv) {
             }
         }
     }
+    const char* address = sync.peerIp[0] ? sync.peerIp : "unknown address";
     if (hostname && strcmp(hostname, address) != 0) {
         snprintf(sync.server, sizeof(sync.server), "%s (%s)", hostname, address);
     } else {
@@ -5139,18 +6272,6 @@ void onNtpSync(struct timeval* tv) {
     sync.count = lastNtpSync.count + 1;
     lastNtpSync = sync;
     portEXIT_CRITICAL(&ntpSyncMux);
-}
-
-void printNtpDiagnostics() {
-    portENTER_CRITICAL(&ntpSyncMux);
-    const NtpSyncRecord sync = lastNtpSync;
-    portEXIT_CRITICAL(&ntpSyncMux);
-    if (sync.count) {
-        printNtpSync("Last sync", sync);
-    } else {
-        DIAGNOSTICS_LOG(Serial.println(wifiConnected ? "[NTP] Waiting for first sync"
-                                     : "[NTP] Waiting for Wi-Fi"));
-    }
 }
 
 // ==========================================
@@ -5169,13 +6290,13 @@ void updateWiFi() {
         wifiProvisioningConnectInProgress = true;
         wifiProvisioningConnectStartedAt = now;
         lastWifiAttempt = now;
-        DIAGNOSTICS_LOG(Serial.printf("[WiFi] Connecting to configured network: %s\n",
-                      pendingWiFiSSID));
+        recordSerialDiagnostic("[WiFi] Connecting to configured network: %s\n",
+                      pendingWiFiSSID);
     }
 
     if (wifiProvisioningRestartAt &&
         static_cast<int32_t>(now - wifiProvisioningRestartAt) >= 0) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Setup successful; rebooting to use saved network"));
+        recordSerialDiagnostic("[WiFi] Setup successful; rebooting to use saved network");
         delay(100);
         ESP.restart();
     }
@@ -5191,7 +6312,7 @@ void updateWiFi() {
         if (connected) {
             if (storeWiFiCredentials(pendingWiFiSSID, pendingWiFiPassword)) {
                 wifiProvisioningRestartAt = now + 3000;
-                DIAGNOSTICS_LOG(Serial.println("[WiFi] Credentials saved; restarting in 3 seconds"));
+                recordSerialDiagnostic("[WiFi] Credentials saved; restarting in 3 seconds");
             } else {
                 wifiProvisioningError = "Connected, but saving Wi-Fi credentials failed. Try again.";
             }
@@ -5206,7 +6327,7 @@ void updateWiFi() {
             WiFi.disconnect(false, false);
             WiFi.mode(WIFI_AP);
             connected = false;
-            DIAGNOSTICS_LOG(Serial.println(wifiProvisioningError));
+            recordSerialDiagnostic("%s", wifiProvisioningError);
         }
     }
 
@@ -5216,19 +6337,19 @@ void updateWiFi() {
 
         if (connected) {
 
-            DIAGNOSTICS_LOG(Serial.printf(
+            recordSerialDiagnostic(
                 "[WiFi] Connected: %s\n",
                 WiFi.localIP().toString().c_str()
-            ));
-            DIAGNOSTICS_LOG(Serial.printf(
+            );
+            recordSerialDiagnostic(
                 "[Web] Open http://%s/ to edit radios\n",
                 WiFi.localIP().toString().c_str()
-            ));
+            );
 
-            DIAGNOSTICS_LOG(Serial.printf(
+            recordSerialDiagnostic(
                 "[WiFi] Hostname: %s\n",
                 WiFi.getHostname()
-            ));
+            );
 
             if (!wifiAPActive) {
                 startNetworkClock();
@@ -5239,8 +6360,8 @@ void updateWiFi() {
             }
 
         } else if (!sdPlaybackActive) {
-            DIAGNOSTICS_LOG(Serial.println("[WiFi] Connection lost"));
-            DIAGNOSTICS_LOG(Serial.println("[NTP] Waiting for Wi-Fi to reconnect"));
+            recordSerialDiagnostic("[WiFi] Connection lost");
+            recordSerialDiagnostic("[NTP] Waiting for Wi-Fi to reconnect");
             lastRadioAttempt = 0;
             if (audioInitialized) {
                 stopPlayerAudio();
@@ -5274,7 +6395,7 @@ void updateWiFi() {
         now - lastWifiAttempt >= WIFI_RETRY_MS) {
 
         lastWifiAttempt = now;
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Reconnecting..."));
+        recordSerialDiagnostic("[WiFi] Reconnecting...");
         WiFi.reconnect();
     }
 }
@@ -5284,7 +6405,7 @@ void updateWiFi() {
 // ==========================================
 bool initAudio() {
     if (!startAudioPlaybackTask()) {
-        Serial.println("[Audio] Could not start playback task");
+        recordSerialDiagnostic("[Audio] Could not start playback task");
         setRadioStatus("Audio task initialization failed");
         return false;
     }
@@ -5306,11 +6427,11 @@ bool initAudio() {
     playbackState = audioPlaybackState();
 
     if (audioInitialized) {
-        DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialized"));
+        recordSerialDiagnostic("[I2S] Radio audio output initialized");
         setRadioStatus("I2S ready; waiting for WiFi");
 
     } else {
-        DIAGNOSTICS_LOG(Serial.println("[I2S] Radio audio output initialization failed"));
+        recordSerialDiagnostic("[I2S] Radio audio output initialization failed");
         setRadioStatus("I2S initialization failed");
     }
 
@@ -5325,17 +6446,17 @@ void initSdCard() {
     for (const uint32_t frequency : {20000000u, 10000000u, 4000000u}) {
         if (!SD.begin(PIN_SD_CS, SPI, frequency)) continue;
         sdCardReady = true;
-        // The firmware only reads this card. Cache the FAT free-space scan
-        // before playback so directory requests never hold up SD refills.
+        // Cache the FAT free-space scan before playback. Writes refresh it
+        // while idle so directory requests never hold up SD refills.
         sdCardBytes = SD.cardSize();
         sdTotalBytes = SD.totalBytes();
         sdUsedBytes = SD.usedBytes();
-        Serial.printf("[SD] Mounted at %lu MHz; card capacity is %llu MiB\n",
+        recordSerialDiagnostic("[SD] Mounted at %lu MHz; card capacity is %llu MiB\n",
                       static_cast<unsigned long>(frequency / 1000000),
                       static_cast<unsigned long long>(sdCardBytes / (1024 * 1024)));
         return;
     }
-    Serial.println("[SD] Mount failed; check the card and SPI wiring");
+    recordSerialDiagnostic("[SD] Mount failed; check the card and SPI wiring");
 }
 
 bool playSdFile(const char* path) {
@@ -5346,6 +6467,7 @@ bool playSdFile(const char* path) {
 
     radioPlaybackStopped = false;
     sdPlaybackActive = false;
+    sdArtwork.reset();
     selectedStationIndex = -1;
     lastRadioAttempt = millis();
     resetCodecBadge();
@@ -5368,6 +6490,7 @@ bool playSdFile(const char* path) {
     String suffix(path);
     suffix.toLowerCase();
     const bool flac = suffix.endsWith(".flac");
+    const SdPcmFormat flacFormat = flac ? readFlacPcmFormat(path) : SdPcmFormat{};
     const bool m4a = suffix.endsWith(".m4a");
     const bool mayBeAlac = m4a || suffix.endsWith(".alac") || suffix.endsWith(".caf");
     const char *error = nullptr;
@@ -5375,11 +6498,11 @@ bool playSdFile(const char* path) {
     runPlayerCommand([&](Audio& audio) {
         openedAlac = mayBeAlac && connectAlacSd(audio, path, m4a, error);
         if (!openedAlac && !error) {
-            audio.setOutputSampleRate(flac ? Audio::SR_ORIGIN : Audio::SR_48000);
+            audio.setOutputSampleRate(flac ? Audio::SR_ORIGIN : Audio::SR_48000,
+                                      flacFormat.sampleRate);
             if (!audio.connecttoFS(SD, path)) error = "Could not open SD audio file";
         }
-        // Metadata and cover staging can read SD and write flash. Finish
-        // those startup operations before feeding the new track.
+        // Finish SD metadata and cover reads before feeding the new track.
         if (!error) setAudioFeeding(false);
     });
     sdAlacPlayback = openedAlac;
@@ -5389,7 +6512,7 @@ bool playSdFile(const char* path) {
     }
     sdPcmFormat = {};
     if (sdAlacPlayback) sdPcmFormat = playbackState.alacFormat;
-    else if (flac) sdPcmFormat = readFlacPcmFormat(path);
+    else if (flac) sdPcmFormat = flacFormat;
     strlcpy(sdPlaybackPath, path, sizeof(sdPlaybackPath));
     const char* fileName = strrchr(path, '/');
     strlcpy(sdPlaybackName, fileName ? fileName + 1 : path,
@@ -5397,7 +6520,6 @@ bool playSdFile(const char* path) {
     prepareSdArtwork(path);
     ++sdPlaybackId;
     sdPlaybackOffset = 0;
-    sdDmaBacklogStart = playbackState.dmaBacklogRecoveries;
     sdPlaybackActive = true;
     radioPlaybackScreenPending = false;
     setRadioStatus("Playing from SD card");
@@ -5406,6 +6528,18 @@ bool playSdFile(const char* path) {
     sdPlaybackStartedAt = millis();
     runPlayerCommand([](Audio&) { setAudioFeeding(true); });
     return true;
+}
+
+void stopRadioAfterPlaylistFailure(const char* message) {
+    radioPlaybackStopped = true;
+    selectedStationIndex = -1;
+    radioPlaybackScreenPending = false;
+    resetCodecBadge();
+    streamStationName[0] = '\0';
+    trackArtist[0] = '\0';
+    trackTitle[0] = '\0';
+    setRadioStatus(message);
+    recordM3uPlaylistPhase(message);
 }
 
 void updateRadio() {
@@ -5422,6 +6556,10 @@ void updateRadio() {
     if (sdPlaybackActive && !playbackState.running &&
         now - sdPlaybackStartedAt >= 2000) {
         finishSdPlayback("SD playback finished");
+    }
+    if (!sdPlaybackActive && !radioPlaybackStopped && selectedStationIndex >= 0 &&
+        !playbackState.running && playbackState.radioPlaylistFailure) {
+        stopRadioAfterPlaylistFailure(playbackState.radioPlaylistFailure);
     }
     if (wifiConnected && selectedStationIndex >= 0 && !playbackState.running) {
         selectedStationIndex = -1;
@@ -5448,17 +6586,19 @@ void updateRadio() {
         bool connected = false;
         runPlayerCommand([&](Audio& audio) {
             audio.setOutputSampleRate(Audio::SR_48000);
-            connected = audio.connecttohost(url);
+            connected = connectRadioStation(audio, url);
         });
         if (connected) {
             selectedStationIndex = requestedStationIndex;
-            DIAGNOSTICS_LOG(Serial.printf("[Radio] Connecting to %s\n",
-                          radioStations[requestedStationIndex].name));
+            recordSerialDiagnostic("[Radio] Connecting to %s\n",
+                          radioStations[requestedStationIndex].name);
             setRadioStatus("Buffering stream");
+        } else if (playbackState.radioPlaylistFailure) {
+            stopRadioAfterPlaylistFailure(playbackState.radioPlaylistFailure);
         } else {
             selectedStationIndex = -1;
-            DIAGNOSTICS_LOG(Serial.printf("[Radio] Connection failed: %s\n",
-                          radioStations[requestedStationIndex].name));
+            recordSerialDiagnostic("[Radio] Connection failed: %s\n",
+                          radioStations[requestedStationIndex].name);
             setRadioStatus("Connection failed; retrying");
         }
     }
@@ -5466,7 +6606,7 @@ void updateRadio() {
     if (radioPlaybackScreenPending && radioIsPlaying()) {
         radioPlaybackScreenPending = false;
         if (currentScreen == SCREEN_MENU) {
-            DIAGNOSTICS_LOG(Serial.println("[Radio] Stream active; opening playback screen"));
+            recordSerialDiagnostic("[Radio] Stream active; opening playback screen");
             drawMainScreen();
         }
     }
@@ -5497,7 +6637,7 @@ void initDisplay() {
         }
     } else {
         wifiTopBarSprite.deleteSprite();
-        DIAGNOSTICS_LOG(Serial.println("[Display] Top-bar sprite allocation failed"));
+        recordSerialDiagnostic("[Display] Top-bar sprite allocation failed");
     }
 
     mainTextSprite.setColorDepth(1);
@@ -5507,16 +6647,30 @@ void initDisplay() {
         mainTextSprite.setBitmapColor(TFT_WHITE, TFT_BLACK);
     } else {
         mainTextSprite.deleteSprite();
-        DIAGNOSTICS_LOG(Serial.println("[Display] Text sprite allocation failed"));
+        recordSerialDiagnostic("[Display] Text sprite allocation failed");
     }
 
-    drawClock();
-    drawWifiStatus();
+}
 
-    display.drawFastHLine(
-        10, 30, 300, TFT_DARKGREY
-    );
-
+void drawBootSplash(const char* status, bool firstFrame = false) {
+    constexpr uint16_t background = 0x2125;
+    display.setTextDatum(top_left);
+    if (firstFrame) {
+        display.fillScreen(background);
+        display.fillCircle(46, 74, 13, BROWSER_CORAL);
+        display.drawCircle(46, 74, 8, TFT_WHITE);
+        display.fillCircle(46, 74, 3, background);
+        display.setFont(&lgfx::fonts::Font4);
+        display.setTextSize(1);
+        display.setTextColor(TFT_WHITE, background);
+        display.drawString("ESP32 Web Radio", 67, 63);
+    }
+    display.fillRect(16, 103, 288, 25, background);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextColor(TFT_LIGHTGREY, background);
+    display.setTextDatum(top_center);
+    display.drawString(status, 160, 106);
+    display.setTextDatum(top_left);
 }
 
 // ==========================================
@@ -5524,83 +6678,375 @@ void initDisplay() {
 // ==========================================
 void setup() {
 
+    Serial.setTxBufferSize(3072);
+    Serial.setTxTimeoutMs(0);
     Serial.begin(115200);
     Preferences preferences;
     if (preferences.begin(DIAGNOSTICS_NAMESPACE, true)) {
         serialDiagnosticsEnabled.store(preferences.getBool(DIAGNOSTICS_KEY, false));
         preferences.end();
     }
-    DIAGNOSTICS_LOG(Serial.println("=== ESP32 WEB RADIO ==="));
 
+    initDisplay();
+    drawBootSplash("Loading stations and settings", true);
+    currentScreen = SCREEN_BOOT;
     initWiFi();
     initRadioIconCache();
     loadRadioStations();
     indexStationIcons();
-    initDisplay();
     initTouch();
     loadTimeSettings();
+    preloadTimeSettings();
     esp_sntp_set_time_sync_notification_cb(onNtpSync);
-    if (wifiCredentialsConfigured) {
-        drawMenuScreen();
-    } else {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] No saved network; scanning before setup"));
-        scanNearbyWiFiNetworks();
-        startWiFiProvisioning();
-        drawWiFiSetupScreen();
-    }
-    startRadioWebServer();
+
+    drawBootSplash("Preparing audio and SD card");
     initAudio();
     initSdCard();
     if (sdCardReady) {
-        File root = SD.open("/", FILE_READ);
-        if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
+        initSdIndex();
+        if (!sdMusicAvailable) {
+            File root = SD.open("/", FILE_READ);
+            if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
+        }
     }
+
+    if (wifiCredentialsConfigured) {
+        drawBootSplash("Preparing radio");
+        setScreenMode(SCREEN_MENU);
+        clampMenuScrollPosition();
+        invalidateMenuTileCache();
+        if (menuTileCacheReady) {
+            const size_t count = min(radioStationCount, MENU_VISIBLE_STATIONS + 2);
+            for (size_t i = 0; i < count; ++i) renderMenuTile(i, i);
+        }
+    } else {
+        drawBootSplash("Preparing Wi-Fi setup");
+        recordSerialDiagnostic("[WiFi] No saved network; scanning before setup");
+        scanNearbyWiFiNetworks();
+        startWiFiProvisioning();
+    }
+    startRadioWebServer();
     startFirmwareUpdateWorker();
+
+    display.fillScreen(TFT_BLACK);
+    drawClock();
+    drawWifiStatus();
+    display.drawFastHLine(10, 30, 300, TFT_DARKGREY);
+    if (wifiCredentialsConfigured) drawMenuScreen(true);
+    else drawWiFiSetupScreen();
+
 }
 
 // ==========================================
 // MAIN LOOP
 // ==========================================
-void printMemoryUsage(const char* label, unsigned long freeBytes,
-                      unsigned long totalBytes, unsigned long minimumFreeBytes,
-                      unsigned long largestBlock) {
-    if (totalBytes == 0) {
-        Serial.printf("[%s] Unavailable\n", label);
+void updateSerialDashboard(uint32_t now, bool installing = false) {
+    constexpr size_t width = 74;
+    constexpr char border[] = "+------------------------------------------------------------------------+";
+    static_assert(sizeof(border) - 1 == width);
+    constexpr size_t contentWidth = width - 4;
+
+    static bool visible = false;
+    static uint32_t lastFrame = 0;
+    if (!Serial) {
+        visible = false;
+        lastFrame = 0;
         return;
     }
-    constexpr unsigned long bytesPerKiB = 1024;
-    Serial.printf("[%s] %lu / %lu KiB free (%lu%%) | Low since boot: %lu KiB | Largest free block: %lu KiB\n",
-                  label, freeBytes / bytesPerKiB, totalBytes / bytesPerKiB,
-                  freeBytes * 100 / totalBytes, minimumFreeBytes / bytesPerKiB,
-                  largestBlock / bytesPerKiB);
-}
 
-void printFlashUsage() {
-    constexpr unsigned long bytesPerKiB = 1024;
-    Serial.printf("[Flash firmware]\n"
-                  "  Installed image: %lu KiB\n"
-                  "  Next OTA slot:   %lu KiB capacity\n"
-                  "  Flash chip:      %lu KiB capacity\n\n",
-                  static_cast<unsigned long>(ESP.getSketchSize()) / bytesPerKiB,
-                  static_cast<unsigned long>(ESP.getFreeSketchSpace()) / bytesPerKiB,
-                  static_cast<unsigned long>(ESP.getFlashChipSize()) / bytesPerKiB);
-
-    Serial.println("[Flash radio filesystem]");
-    if (!radioIconCacheReady) {
-        Serial.println("  Unavailable\n");
+    auto send = [](const char* data, size_t size) {
+        return Serial.availableForWrite() >= int(size) &&
+               Serial.write(reinterpret_cast<const uint8_t*>(data), size) == size;
+    };
+    if (!serialDiagnosticsEnabled.load(std::memory_order_relaxed)) {
+        constexpr char close[] = "\x1b[2J\x1b[H";
+        if (visible && send(close, sizeof(close) - 1)) visible = false;
+        if (!visible) lastFrame = 0;
         return;
     }
-    const unsigned long used = LittleFS.usedBytes();
-    const unsigned long total = LittleFS.totalBytes();
-    Serial.printf("  Used: %lu / %lu KiB (%lu%%)\n"
-                  "  Free: %lu KiB\n\n",
-                  used / bytesPerKiB, total / bytesPerKiB,
-                  total ? used * 100 / total : 0UL, (total - used) / bytesPerKiB);
+    if (lastFrame && now - lastFrame < 250) return;
+    lastFrame = now;
+    if (Serial.availableForWrite() < 128) return;
+
+    enum Row {
+        Source, Station, Track, Codec, Depth, Mclk, Buffer, Position, Network, Dma,
+        EspStatus, AudioStatus, Ram, Psram, Flash, Filesystem, Ntp, NtpPeer, Event,
+        M3uPlaylist, M3uStatus, M3uUrl1, M3uUrl2, M3uUrl3, M3uUrl4, M3uPrior1, M3uPrior2, RowCount
+    };
+    static char previous[RowCount][contentWidth + 1];
+    static char rows[RowCount][contentWidth + 1];
+    auto row = [&]<typename... Args>(Row index, const char* format, Args... args) {
+        if constexpr (sizeof...(args) == 0) {
+            snprintf(rows[index], sizeof(rows[index]), "%s", format);
+        } else {
+            snprintf(rows[index], sizeof(rows[index]), format, args...);
+        }
+        // Fit the terminal's fixed grid and keep metadata from sending ANSI
+        // commands. Each non-ASCII character takes one placeholder cell.
+        char* output = rows[index];
+        for (const unsigned char* input =
+                 reinterpret_cast<const unsigned char*>(rows[index]); *input; ++input) {
+            if ((*input & 0xc0) == 0x80) continue;
+            *output++ = *input >= ' ' && *input <= '~' ? char(*input) : '?';
+        }
+        memset(output, ' ', rows[index] + contentWidth - output);
+        rows[index][contentWidth] = '\0';
+    };
+    auto timeText = [](char (&out)[16], uint32_t seconds) {
+        snprintf(out, sizeof(out), "%02lu:%02lu:%02lu",
+                 static_cast<unsigned long>(seconds / 3600),
+                 static_cast<unsigned long>(seconds / 60 % 60),
+                 static_cast<unsigned long>(seconds % 60));
+    };
+
+    const auto& audio = playbackState;
+    const bool playing = radioIsPlaying();
+    const unsigned volume = audio.volumeSteps ? audio.volume * 100u / audio.volumeSteps : 0;
+    row(Source, "Source       %-24s Playback    %s",
+        sdPlaybackActive ? "SD card" : "Web radio",
+        playing ? "Playing" : radioPlaybackStopped ? "Stopped" : radioStatus);
+    row(Station, "%-12s %-24.24s Volume      %u%%%s", sdPlaybackActive ? "File" : "Station",
+        sdPlaybackActive ? sdPlaybackName : mainStationName(), volume,
+        audio.muted ? " (muted)" : "");
+    row(Track, "Track        %s%s%s", trackArtist, trackArtist[0] && trackTitle[0] ? " - " : "",
+        trackTitle[0] ? trackTitle : trackArtist[0] ? "" : "--");
+    char codec[25] = "--";
+    if (playing) {
+        snprintf(codec, sizeof(codec), "%s", sdAlacPlayback ? "ALAC" : audio.codec);
+        if (audio.bitrate) {
+            const auto used = strlen(codec);
+            snprintf(codec + used, sizeof(codec) - used, " / %lu kbps",
+                     static_cast<unsigned long>(audio.bitrate / 1000));
+        }
+    }
+    row(Codec, "Codec        %-24s Audio out   S/PDIF optical", codec);
+    const uint8_t depth = !playing ? 0 :
+        sdPlaybackActive && sdPcmFormat.bitDepth ? sdPcmFormat.bitDepth : audio.bitsPerSample;
+    const auto sampleRate = static_cast<unsigned long>(
+        sdPlaybackActive && sdPcmFormat.sampleRate ? sdPcmFormat.sampleRate : audio.sampleRate);
+    char depthText[16] = "--";
+    char sampleText[16] = "--";
+    if (depth) snprintf(depthText, sizeof(depthText), "%u-bit PCM", unsigned(depth));
+    if (playing && sampleRate) snprintf(sampleText, sizeof(sampleText), "%lu Hz", sampleRate);
+    row(Depth, "Bit depth    %-24s Sample rate %s", depthText, sampleText);
+
+    if (PIN_MCLK < 0) {
+        row(Mclk, "MCLK         Disabled");
+    } else if (!playing || !audio.i2sOutputRate) {
+        row(Mclk, "MCLK         --");
+    } else if (audio.i2sClockResult != ESP_OK || audio.i2sEnableResult != ESP_OK) {
+        row(Mclk, "MCLK         I2S configuration failed");
+    } else {
+        constexpr unsigned ratio = 256;
+        const unsigned long clockHz = audio.i2sOutputRate * ratio;
+        char clock[20];
+        snprintf(clock, sizeof(clock), "%lu.%06lu MHz", clockHz / 1000000, clockHz % 1000000);
+        row(Mclk, "MCLK         %-24s Ratio       %u x Fs", clock, ratio);
+    }
+
+    if (playing && audio.bufferCapacity) {
+        const unsigned percent = uint64_t(min(audio.bufferFilled, audio.bufferCapacity)) *
+                                 100 / audio.bufferCapacity;
+        row(Buffer, "Input buffer %u%% (%lu / %lu KiB)", percent,
+            static_cast<unsigned long>(audio.bufferFilled / 1024),
+            static_cast<unsigned long>(audio.bufferCapacity / 1024));
+    } else {
+        row(Buffer, "Input buffer --");
+    }
+    if (sdPlaybackActive) {
+        char elapsed[16], duration[16];
+        timeText(elapsed, sdPlaybackOffset + audio.elapsed);
+        if (sdTrackDuration()) {
+            timeText(duration, sdTrackDuration());
+            row(Position, "Elapsed      %s / %s", elapsed, duration);
+        } else {
+            row(Position, "Elapsed      %s", elapsed);
+        }
+    } else if (playing && audio.i2sOutputRate) {
+        row(Position, "I2S rate     %lu Hz", static_cast<unsigned long>(audio.i2sOutputRate));
+    } else {
+        row(Position, "I2S rate     --");
+    }
+
+    static uint32_t lastWifiSample = 0;
+    static bool wasConnected = false;
+    static int32_t rssi = 0;
+    if (wifiConnected && (!wasConnected || now - lastWifiSample >= 2000)) {
+        rssi = WiFi.RSSI();
+        lastWifiSample = now;
+    }
+    wasConnected = wifiConnected;
+    if (wifiAPActive) {
+        const IPAddress ip = WiFi.softAPIP();
+        row(Network, "Wi-Fi        %-24s Device IP   %u.%u.%u.%u", "Setup hotspot",
+            unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]));
+    } else if (wifiConnected) {
+        const IPAddress ip = WiFi.localIP();
+        char status[32];
+        snprintf(status, sizeof(status), "Connected (%ld dBm)", static_cast<long>(rssi));
+        row(Network, "Wi-Fi        %-24s Device IP   %u.%u.%u.%u", status,
+            unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]));
+    } else {
+        row(Network, "Wi-Fi        %-24s Device IP   --", "Disconnected");
+    }
+
+    if (audio.dmaBacklogRecoveries) {
+        char recoveredAt[16];
+        timeText(recoveredAt, audio.dmaRecoveryUptimeSeconds);
+        row(Dma, "DMA recovery Recovered (%lu)        Last seen   %s",
+            static_cast<unsigned long>(audio.dmaBacklogRecoveries), recoveredAt);
+    } else {
+        row(Dma, "DMA recovery None");
+    }
+    char uptime[16];
+    timeText(uptime, esp_timer_get_time() / 1000000);
+    row(EspStatus, "ESP status   %-24s Uptime      %s",
+        installing ? "Installing firmware" : wifiAPActive ? "Wi-Fi setup" : "Running", uptime);
+    if (!audioInitialized) {
+        row(AudioStatus, "I2S status   Initialization failed");
+    } else if (audio.i2sOutputRate) {
+        row(AudioStatus, "I2S status   Clock %.20s / Enable %.20s",
+            esp_err_to_name(audio.i2sClockResult), esp_err_to_name(audio.i2sEnableResult));
+    } else {
+        row(AudioStatus, "I2S status   Ready");
+    }
+
+    struct StorageStats {
+        uint32_t sampledAt, filesystemSampledAt;
+        unsigned long freeHeap, totalHeap, minHeap;
+        unsigned long freePsram, totalPsram, minPsram;
+        unsigned long flash, image, appPartition;
+        unsigned long fsUsed, fsTotal;
+        bool sampled, imageSampled, fsSampled;
+    };
+    static StorageStats storage = {};
+    if (!storage.sampled || now - storage.sampledAt >= 2000) {
+        storage.sampledAt = now;
+        storage.sampled = true;
+        storage.freeHeap = ESP.getFreeHeap() / 1024UL;
+        storage.totalHeap = ESP.getHeapSize() / 1024UL;
+        storage.minHeap = ESP.getMinFreeHeap() / 1024UL;
+        storage.freePsram = ESP.getFreePsram() / 1024UL;
+        storage.totalPsram = ESP.getPsramSize() / 1024UL;
+        storage.minPsram = ESP.getMinFreePsram() / 1024UL;
+        if (!storage.flash) storage.flash = ESP.getFlashChipSize() / 1024UL;
+        if (!storage.appPartition) {
+            const esp_partition_t* app = esp_ota_get_running_partition();
+            if (app) storage.appPartition = app->size / 1024UL;
+        }
+        // Image verification and filesystem scans read flash. Only do them
+        // while playback and firmware installation are idle.
+        if (!audio.running && !sdPlaybackActive && !installing) {
+            if (!storage.imageSampled) {
+                storage.image = ESP.getSketchSize() / 1024UL;
+                storage.imageSampled = true;
+            }
+            if (radioIconCacheReady &&
+                (!storage.fsSampled || now - storage.filesystemSampledAt >= 10000)) {
+                storage.fsUsed = LittleFS.usedBytes() / 1024UL;
+                storage.fsTotal = LittleFS.totalBytes() / 1024UL;
+                storage.fsSampled = true;
+                storage.filesystemSampledAt = now;
+            }
+        }
+    }
+    row(Ram, "Internal RAM %lu / %lu KiB free       Minimum %lu KiB",
+        storage.freeHeap, storage.totalHeap, storage.minHeap);
+    if (storage.totalPsram) {
+        row(Psram, "PSRAM        %lu / %lu KiB free      Minimum %lu KiB",
+            storage.freePsram, storage.totalPsram, storage.minPsram);
+    } else {
+        row(Psram, "PSRAM        Unavailable");
+    }
+    if (storage.imageSampled) {
+        row(Flash, "Flash        %lu KiB total          App %lu / %lu KiB",
+            storage.flash, storage.image, storage.appPartition);
+    } else {
+        row(Flash, "Flash        %lu KiB total          App slot %lu KiB",
+            storage.flash, storage.appPartition);
+    }
+    if (storage.fsSampled) {
+        row(Filesystem, "Filesystem   %lu / %lu KiB used%s", storage.fsUsed, storage.fsTotal,
+            audio.running || sdPlaybackActive || installing ? " (cached)" : "");
+    } else {
+        row(Filesystem, "Filesystem   %s", radioIconCacheReady ? "Waiting for idle" : "Unavailable");
+    }
+    portENTER_CRITICAL(&ntpSyncMux);
+    const NtpSyncRecord sync = lastNtpSync;
+    portEXIT_CRITICAL(&ntpSyncMux);
+    if (sync.count) {
+        struct tm utc;
+        char timestamp[32] = "";
+        gmtime_r(&sync.time, &utc);
+        strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S UTC", &utc);
+        row(Ntp, "NTP          %s (#%lu) %.24s", timestamp,
+            static_cast<unsigned long>(sync.count), sync.server);
+    } else {
+        row(Ntp, "NTP          %s", wifiConnected ? "Waiting for first sync" : "Waiting for Wi-Fi");
+    }
+    row(NtpPeer, "NTP peer IP  %s", sync.peerIp[0] ? sync.peerIp : "--");
+    char event[sizeof(serialEvent)];
+    portENTER_CRITICAL(&serialEventMux);
+    const M3uDiagnostic m3u = m3uDiagnostic;
+    memcpy(event, serialEvent, sizeof(event));
+    portEXIT_CRITICAL(&serialEventMux);
+    event[strcspn(event, "\r\n")] = '\0';
+    row(Event, "Last event   %s", event[0] ? event : "--");
+    row(M3uPlaylist, "M3U/XSPF URL %s", m3u.playlist[0] ? m3u.playlist : "--");
+    row(M3uStatus, "M3U attempt  #%lu %s", static_cast<unsigned long>(m3u.number), m3u.status);
+    static_assert(M3U_URL_COLUMNS + 2 == contentWidth);
+    for (size_t i = 0; i < M3U_URL_ROWS; ++i) {
+        row(static_cast<Row>(M3uUrl1 + i), "  %.*s", int(M3U_URL_COLUMNS),
+            m3u.url + i * M3U_URL_COLUMNS);
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        const auto& prior = m3u.earlier[i];
+        if (prior.number) {
+            row(static_cast<Row>(M3uPrior1 + i), "#%lu %.20s %s",
+                static_cast<unsigned long>(prior.number), prior.result, prior.url);
+        } else {
+            row(static_cast<Row>(M3uPrior1 + i), "");
+        }
+    }
+
+    // Absolute cursor addresses keep every write inside the rectangle.
+    // No producer other than this function writes application serial output.
+    static char frame[3072];
+    size_t length = 0;
+    auto append = [&]<typename... Args>(const char* format, Args... args) {
+        const size_t room = sizeof(frame) - length;
+        if (!room) return;
+        const int written = snprintf(frame + length, room, format, args...);
+        length = written < 0 || size_t(written) >= room ? sizeof(frame) : length + written;
+    };
+    if (!visible) {
+        char title[contentWidth + 1];
+        snprintf(title, sizeof(title), "ESP32 WEB RADIO / SD PLAYER  v%s", FIRMWARE_VERSION);
+        append("\x1b[2J\x1b[H%s\x1b[2;1H| %-*.*s |\x1b[3;1H%s", border,
+               int(contentWidth), int(contentWidth),
+               title, border);
+    }
+    for (int index = 0; index < RowCount; ++index) {
+        if (!visible) append("\x1b[%d;1H| %s |", index + 4, rows[index]);
+        else if (strcmp(previous[index], rows[index]) != 0)
+            append("\x1b[%d;3H%s", index + 4, rows[index]);
+    }
+    if (!visible) append("\x1b[%d;1H%s", RowCount + 4, border);
+    if (!length) return;
+    append("\x1b[%d;1H", RowCount + 5);
+    if (length >= sizeof(frame) || Serial.availableForWrite() < int(length)) return;
+    visible = Serial.write(reinterpret_cast<const uint8_t*>(frame), length) == length;
+    if (visible) memcpy(previous, rows, sizeof(previous));
 }
 
 void loop() {
 
     uint32_t now = millis();
+    if (maintenanceRestartAt) {
+        if (static_cast<int32_t>(now - maintenanceRestartAt) >= 0) ESP.restart();
+        delay(1);
+        return;
+    }
     playbackState = audioPlaybackState();
     static bool firmwareModalVisible = false;
     static uint8_t lastFirmwareProgress = 101;
@@ -5613,6 +7059,7 @@ void loop() {
             lastFirmwareProgress = update.progress;
         }
         radioWebServer.handleClient();
+        updateSerialDashboard(millis(), true);
         delay(1);
         return;
     }
@@ -5633,7 +7080,9 @@ void loop() {
     // WiFi management
     updateWiFi();
     updateRadio();
+    updateStationImport();
     updateSdBrowser(now);
+    expireSdUpload(now);
     updateAudioBufferBar(millis());
     updateMainTextMarquees(now);
     if (wifiDnsActive) {
@@ -5653,7 +7102,7 @@ void loop() {
     refreshFirmwareUpdateDisplay();
     if (deviceHostnameRestartAt &&
         static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
-        DIAGNOSTICS_LOG(Serial.println("[WiFi] Rebooting to apply the new hostname"));
+        recordSerialDiagnostic("[WiFi] Rebooting to apply the new hostname");
         delay(100);
         ESP.restart();
     }
@@ -5665,45 +7114,11 @@ void loop() {
         if ((firmwareInitialCheckPending ||
              now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS) &&
             queueFirmwareUpdateCheck()) {
-            DIAGNOSTICS_LOG(Serial.println("[OTA] Scheduled release check"));
+            recordSerialDiagnostic("[OTA] Scheduled release check");
         }
     }
 
-    // System diagnostics
-    if (serialDiagnosticsEnabled.load() && now - lastLog >= 10000) {
-
-        lastLog = now;
-
-        Serial.println();
-        printNtpDiagnostics();
-        Serial.println();
-        Serial.printf(
-            "[System] Uptime: %lu s\n\n",
-            (unsigned long)(now / 1000)
-        );
-        printMemoryUsage("RAM", ESP.getFreeHeap(), ESP.getHeapSize(),
-                         ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
-        printMemoryUsage("PSRAM", ESP.getFreePsram(), ESP.getPsramSize(),
-                         ESP.getMinFreePsram(), ESP.getMaxAllocPsram());
-        Serial.println();
-        printFlashUsage();
-
-        if (sdPlaybackActive) {
-            Serial.printf("[Audio SD] %lu Hz, input %lu/%lu KiB, DMA backlog recoveries %lu\n",
-                          static_cast<unsigned long>(playbackState.sampleRate),
-                          static_cast<unsigned long>(playbackState.bufferFilled / 1024),
-                          static_cast<unsigned long>(playbackState.bufferCapacity / 1024),
-                          static_cast<unsigned long>(playbackState.dmaBacklogRecoveries - sdDmaBacklogStart));
-        }
-
-        if (wifiConnected) {
-            Serial.printf(
-                "[WiFi] RSSI: %d dBm (%d/5)\n\n",
-                WiFi.RSSI(),
-                getWifiLevel(WiFi.RSSI())
-            );
-        }
-    }
+    updateSerialDashboard(millis());
 
     delay(1);
 }

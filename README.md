@@ -53,12 +53,9 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 
 ### Serial diagnostics
 
-Enable **Serial diagnostics** under **Settings > Diagnostics** to print periodic troubleshooting information to the USB serial monitor at 115200 baud. The output includes NTP synchronization, uptime, RAM/PSRAM and flash/filesystem usage, and Wi-Fi signal strength.
+The PlatformIO monitor passes ANSI cursor commands through in raw mode. If you already have the monitor open, close it and reopen it in the VS Code integrated terminal so it picks up the project settings.
 
-<p align="center">
-  <img src="docs/Serial_Diagnostics.png" alt="Example serial monitor output with radio system and Wi-Fi diagnostics" width="760">
-</p>
-<p align="center"><em>Example serial diagnostics output.</em></p>
+Enable **Serial diagnostics** under **Settings > Diagnostics** and open the USB serial port at 115200 baud in an ANSI/VT100-compatible terminal. Use a window at least 80 columns wide and 32 rows tall. The fixed dashboard updates playback, codec, bit depth, sample rate, MCLK, input buffer, and DMA recovery details in place. It shows the station for web radio and the file name and elapsed time for SD playback. Both modes show the Wi-Fi status and device IP. The NTP peer IP comes from the last successful time sync. ESP status, internal RAM, PSRAM, flash, filesystem, and NTP have dedicated rows. The last diagnostic event stays visible until another event replaces it. The M3U/XSPF section shows the latest resolved stream URL and its result, plus two earlier attempts. Long URLs are shortened. Firmware image size and filesystem usage are sampled while playback is idle.
 
 ## Hardware
 
@@ -160,12 +157,16 @@ For an already-running radio, the latest stable public GitHub release is checked
 
 ## Storage and notes
 
-- Station settings (including each station's volume) and artwork are stored in LittleFS; Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
+- The boot splash shows progress while the radio prepares its first station cards, settings, audio, and the SD card. It opens the Radio page when Wi-Fi credentials are saved and Wi-Fi setup on first boot.
+- A shared SD directory index uses up to 512 KiB of PSRAM. Boot warms the root directory, and indexing continues in small steps while playback is idle. The touchscreen and web player reuse completed folder listings. Uploads and deletions invalidate the affected folder. Track audio stays on the SD card and tags are read as needed.
+- Station settings (including each station's volume) and station artwork are stored in LittleFS. Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
+- The current SD cover is held in PSRAM and served from memory to the web interface. The touchscreen also keeps one decoded playback image in PSRAM for redraws. The SD cover is limited to 256 KiB and the decoded image uses about 33 KiB.
 - Settings exports a complete `.bak` file with a versioned manifest and original JPEG/PNG artwork bytes. The browser builds the archive and restores artwork one image at a time; backups are not stored on the radio, avoiding duplicate LittleFS use. The radio-specific `.bak` format can be restored from Settings; older station-only JSON backups remain restorable.
+- Settings can import a plain M3U file with HTTP or HTTPS radio URLs as individual stations. The device stages the station list and backup artwork in PSRAM during playback. It saves them to flash when playback is idle, even if the browser is closed.
 - The custom partition table reserves two application slots for OTA and a separate filesystem partition for radio data.
 - The radio needs an internet connection and a synchronized clock for verified HTTPS access to GitHub releases.
 - The repository and releases are public so the device can check/download firmware without storing GitHub credentials.
-- Stream format support depends on the bundled ESP32-audioI2S decoder. The touchscreen and player display codec information when it is available from the stream.
+- A classic M3U, M3U8, or XSPF URL can be saved as a single station. The radio downloads these playlists before trying their HTTP and HTTPS entries in order until decoded audio reaches I²S. If all candidates fail, the player reports the failure and waits for another manual selection or Play command. M3U8 files with HLS tags use the HLS decoder. XSPF playback uses track locations, with relative URLs resolved against the playlist URL or its XML base. Stream format support depends on the bundled ESP32-audioI2S decoder. The touchscreen and player display codec information when it is available from the stream.
 
 ## References
 

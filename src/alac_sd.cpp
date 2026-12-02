@@ -1,4 +1,5 @@
 #include "alac_sd.h"
+#include "serial_diagnostics.h"
 #include <Audio.h>
 #include <FSImpl.h>
 #include <SD.h>
@@ -125,7 +126,7 @@ class AlacFile final : public fs::FileImpl {
         esp_extractor_frame_info_t frame{};
         auto extractStatus = esp_extractor_read_frame(extractor, &frame);
         if (extractStatus != ESP_EXTRACTOR_ERR_OK) {
-            Serial.printf("[ALAC] Extractor returned %d at PCM byte %lu\n", extractStatus, (unsigned long)cursor);
+            recordSerialDiagnostic("[ALAC] Extractor returned %d at PCM byte %lu\n", extractStatus, (unsigned long)cursor);
             return false;
         }
         esp_audio_dec_in_raw_t raw{};
@@ -141,7 +142,7 @@ class AlacFile final : public fs::FileImpl {
         esp_extractor_release_frame(extractor, &frame);
         if (ret != ESP_AUDIO_ERR_OK || !out.decoded_size || out.decoded_size > capacity ||
             raw.consumed != raw.len) {
-            Serial.printf("[ALAC] Decoder returned %d, used %lu/%lu, output %lu/%lu\n",
+            recordSerialDiagnostic("[ALAC] Decoder returned %d, used %lu/%lu, output %lu/%lu\n",
                           ret, (unsigned long)raw.consumed, (unsigned long)raw.len,
                           (unsigned long)out.decoded_size, (unsigned long)capacity);
             return false;
@@ -261,7 +262,7 @@ public:
         header.bytesPerSecond = format.sample_rate * stride;
         header.blockAlign = stride;
         header.bits = 32;
-        Serial.printf("[ALAC] %s %lu Hz %u-bit, %u ch, %lu PCM bytes\n", caf ? "CAF" : "MP4",
+        recordSerialDiagnostic("[ALAC] %s %lu Hz %u-bit, %u ch, %lu PCM bytes\n", caf ? "CAF" : "MP4",
                       (unsigned long)format.sample_rate, format.bits_per_sample, format.channel,
                       (unsigned long)bytes);
         return nullptr;
@@ -347,7 +348,7 @@ bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
         return false;
     }
     fs::FS source(std::make_shared<TrackFs>(file));
-    player.setOutputSampleRate(Audio::SR_ORIGIN);
+    player.setOutputSampleRate(Audio::SR_ORIGIN, file->pcmFormat().sampleRate);
     if (player.connecttoFS(source, pcmPath)) {
         readFailed = false;
         trackDuration = file->fullDuration();

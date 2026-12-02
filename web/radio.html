@@ -38,6 +38,9 @@ button:disabled{opacity:.6}
 #stationEditor{border:0;margin:0;padding:0;min-width:0}
 #status{min-height:1.5em;color:var(--coral)}
 #hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:var(--coral)}
+.maintenance-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.8rem}
+#maintenanceStatus{margin:.7rem 0 0;color:var(--coral)}
+#maintenanceStatus:empty{display:none}
 #serialDiagnostics{width:auto;min-height:0}
 dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
 dialog.update-modal::backdrop{background:#000b}
@@ -102,6 +105,12 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   <h2>Diagnostics</h2>
   <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
   <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
+  <div class="maintenance-actions">
+    <button type="button" data-maintenance="restart">Restart radio</button>
+    <button type="button" data-maintenance="reset-wifi">Reset Wi-Fi</button>
+    <button type="button" data-maintenance="reset-stations">Restore factory stations</button>
+  </div>
+  <p id="maintenanceStatus" role="status" aria-live="polite"></p>
 </div>
 <div class="panel">
   <h2>Time</h2>
@@ -125,7 +134,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 <h2>Radios</h2>
 <p>Manage up to 64 radios. Choose a JPEG or PNG icon (up to 256 KiB). Large images are resized to fit 192 × 192 pixels when that reduces the upload.</p>
 <p>Drag a row by its handle or use the Up and Down buttons. Select Save radios to apply the order on the radio.</p>
-<p>Export or restore a complete radio backup (.bak), including station names, stream URLs, volume, and JPEG/PNG artwork. This versioned radio backup can be restored here; older station-only JSON backups are also supported.</p>
+<p>Export or restore a complete radio backup (.bak), including station names, stream URLs, volume, and JPEG/PNG artwork. This versioned radio backup can be restored here; Station-only JSON backups and M3U radio playlists are also supported.</p>
 <fieldset id="stationEditor" aria-label="Radio stations" disabled>
 <div id="stations"></div>
 <div class="actions">
@@ -133,8 +142,8 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   <button id="save" type="button">Save radios and upload icons</button>
   <button id="optimizeIcons" class="secondary" type="button" aria-describedby="optimizeHint">Optimize saved icons</button>
   <button id="exportStations" class="secondary" type="button" disabled>Export radio backup (.bak)</button>
-  <button id="importStations" class="secondary" type="button" disabled>Restore radio backup</button>
-  <input id="stationBackupFile" type="file" accept=".bak,.json,application/octet-stream,application/json" hidden>
+  <button id="importStations" class="secondary" type="button" disabled>Import radio list</button>
+  <input id="stationBackupFile" type="file" accept=".bak,.json,.m3u,application/octet-stream,application/json,audio/x-mpegurl" hidden>
 </div>
 <p id="optimizeHint">Optimize replaces oversized icons already on the radio with smaller copies. Keep the originals on your computer if you need them.</p>
 </fieldset>
@@ -181,13 +190,67 @@ const firmwareProgress=document.querySelector("#firmwareProgress");
 const firmwareProgressText=document.querySelector("#firmwareProgressText");
 const diagnosticsToggle=document.querySelector("#serialDiagnostics");
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
+const maintenanceButtons=document.querySelectorAll("[data-maintenance]");
+const maintenanceStatus=document.querySelector("#maintenanceStatus");
+let maintenancePending=false;
 const timeStatus=document.querySelector("#timeStatus");
+const maintenancePrompts={
+  restart:"Stop playback and restart the radio?",
+  "reset-wifi":"Erase saved Wi-Fi credentials, stop playback and restart? Reconnect through the radio’s setup hotspot.",
+  "reset-stations":"Replace all saved radio stations and their artwork with the built-in station list, stop playback and restart?"
+};
+function updateMaintenanceButtons(){
+  for(const button of maintenanceButtons)button.disabled=maintenancePending||firmwareUpdateActive;
+}
+async function waitForRadioRestart(){
+  for(let attempt=0;attempt<12;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,attempt?2000:3500));
+    try{
+      const response=await fetch("/api/diagnostics",{cache:"no-store",signal:AbortSignal.timeout(1500)});
+      if(response.ok&&typeof (await response.json()).enabled==="boolean"){
+        location.reload();
+        return;
+      }
+    }catch{}
+  }
+  maintenanceStatus.textContent+=" Reopen Settings when the radio reconnects.";
+}
+for(const button of maintenanceButtons){
+  button.onclick=async()=>{
+    const action=button.dataset.maintenance;
+    if(!window.confirm(maintenancePrompts[action]))return;
+    maintenancePending=true;
+    updateMaintenanceButtons();
+    maintenanceStatus.textContent="Applying changes…";
+    try{
+      const response=await fetch("/api/diagnostics/maintenance",{
+        method:"POST",headers:{"Content-Type":"application/json","X-Radio-Maintenance":"1"},
+        body:JSON.stringify({action})
+      });
+      const result=await response.json();
+      if(!response.ok)throw new Error(result.error||"Maintenance request failed");
+      if(action==="reset-wifi"){
+        maintenanceStatus.textContent="Wi-Fi credentials cleared. Join ESP32-Radio-Setup, then open http://192.168.4.1.";
+      }else{
+        maintenanceStatus.textContent=result.artworkCleanupFailed
+          ?"Factory stations restored. Some artwork could not be removed. Restarting…"
+          :action==="reset-stations"?"Factory stations restored. Restarting…":"Restarting radio…";
+        waitForRadioRestart();
+      }
+    }catch(error){
+      maintenanceStatus.textContent=error.message;
+      maintenancePending=false;
+      updateMaintenanceButtons();
+    }
+  };
+}
 function formatFirmwareDate(date){
   const parts=/^(\d{4})-(\d{2})-(\d{2})$/.exec(date||"");
   return parts?`${parts[3]}.${parts[2]}.${parts[1].slice(2)}`:"";
 }
 function renderFirmwareUpdate(result){
   firmwareUpdateActive=result.state==="installing"||result.state==="checking";
+  updateMaintenanceButtons();
   const installedDate=formatFirmwareDate(result.currentReleaseDate);
   const latestDate=formatFirmwareDate(result.latestReleaseDate);
   currentFirmware.textContent=`Installed firmware: ${result.currentVersion}${installedDate?` (released ${installedDate})`:""}.`;
@@ -198,7 +261,11 @@ function renderFirmwareUpdate(result){
     ?`Version ${result.latestVersion}${latestDate?` (released ${latestDate})`:""} is available. Install it to flash and restart the radio.`
     :result.state==="upToDate"
       ?"Firmware is up to date."
-      :result.message;
+      :result.state==="checkUnavailable"
+        ?`Update check unavailable. ${result.message||""}`.trim()
+        :result.state==="failed"
+          ?`Firmware installation failed. ${result.message||""}`.trim()
+          :result.message;
   if(result.state==="installing"){
     firmwareModalMessage.textContent="Playback is stopped. Keep the radio powered on; controls are disabled until the update finishes.";
     firmwareProgress.value=result.progress||0;
@@ -653,7 +720,49 @@ function validateBackupStations(stations){
     return {name,url,volume,artwork:item.artwork||null};
   });
 }
+function parseM3uStations(text){
+  const stations=[];
+  const encoder=new TextEncoder();
+  let title="";
+  for(const rawLine of text.replace(/^\uFEFF/,"").split(/\r\n|\n|\r/)){
+    const line=rawLine.trim();
+    if(!line)continue;
+    if(/^#EXT-X-/i.test(line)){
+      throw new Error("Add the HLS playlist URL as a single radio station.");
+    }
+    if(/^#EXTINF:/i.test(line)){
+      const comma=line.indexOf(",");
+      title=comma<0?"":line.slice(comma+1).trim();
+      continue;
+    }
+    if(line.startsWith("#"))continue;
+    if(/^https?:\/\//i.test(line)){
+      let stream;
+      try{stream=new URL(line);}
+      catch{throw new Error("The M3U contains an invalid stream URL.");}
+      const name=title||stream.hostname;
+      if(encoder.encode(line).length>=256){
+        throw new Error("An M3U stream URL exceeds 255 bytes.");
+      }
+      let shortName="";
+      for(const character of name){
+        if(encoder.encode(shortName+character).length>47)break;
+        shortName+=character;
+      }
+      const url=line.replace(/^https?:/i, scheme=>scheme.toLowerCase());
+      stations.push({name:shortName,url,volume:15});
+    }
+    title="";
+  }
+  if(!stations.length)throw new Error("No HTTP or HTTPS radio streams found in the M3U.");
+  return validateBackupStations(stations);
+}
+
 async function parseRadioBackup(file){
+  if(/\.m3u$/i.test(file.name)){
+    if(file.size>32768)throw new Error("M3U radio playlists must be 32 KiB or smaller.");
+    return {includesArtwork:false,stations:parseM3uStations(await file.text())};
+  }
   if(file.size>MAX_RADIO_BACKUP_BYTES){
     throw new Error("Radio backup exceeds the 6 MiB safety limit.");
   }
@@ -716,85 +825,70 @@ async function parseRadioBackup(file){
   if(offset!==file.size)throw new Error("Radio backup contains unexpected trailing data.");
   return {includesArtwork:true,stations};
 }
+function createStationImport(backup){
+  const usedIds=new Set();
+  const artwork=[];
+  const stations=backup.stations.map(item=>{
+    const existing=loadedStations.find(station=>!usedIds.has(station.id)&&station.url===item.url);
+    if(existing)usedIds.add(existing.id);
+    const artworkBytes=backup.includesArtwork ? (item.artwork?.size||0) : -1;
+    if(artworkBytes>0)artwork.push(item.artwork);
+    return {id:existing?existing.id:0,name:item.name,url:item.url,volume:item.volume,artworkBytes};
+  });
+  const manifest=new TextEncoder().encode(JSON.stringify({stations}));
+  const header=new Uint8Array(4);
+  new DataView(header.buffer).setUint32(0,manifest.length,true);
+  return new Blob([header,manifest,...artwork],{type:"application/octet-stream"});
+}
+
+async function waitForStationImport(){
+  for(;;){
+    const response=await fetch("/api/stations/import",{cache:"no-store"});
+    if(!response.ok)throw new Error("Could not check the import status.");
+    const result=await response.json();
+    if(result.state!=="staged")return result;
+    status.textContent="Import stored on the radio. Flash save is pending.";
+    await new Promise(resolve=>setTimeout(resolve,2000));
+  }
+}
+
 stationBackupFile.onchange=async()=>{
   const file=stationBackupFile.files[0];
   if(!file)return;
   stationEditor.disabled=true;
   exportStationsButton.disabled=true;
   importStationsButton.disabled=true;
-  status.textContent="Validating radio backup…";
-  let needsReload=false;
+  let importAccepted=false;
+  status.textContent="Validating radio backup?";
   try{
     const backup=await parseRadioBackup(file);
-    const usedIds=new Set();
-    const stations=backup.stations.map(item=>{
-      const existing=loadedStations.find(station=>
-        !usedIds.has(station.id)&&station.name===item.name&&station.url===item.url);
-      if(existing)usedIds.add(existing.id);
-      return {id:existing?existing.id:0,name:item.name,url:item.url,volume:item.volume};
-    });
-    if(!window.confirm("Replace the saved station list"+(backup.includesArtwork?" and artwork":"")+"? Playback may stop if its station is removed or changed.")){
-      status.textContent="Restore cancelled.";
+    if(!window.confirm("Replace the saved station list"+(backup.includesArtwork?" and artwork":"")+"?")){
+      status.textContent="Import cancelled.";
       return;
     }
-    needsReload=true;
-    status.textContent="Restoring stations…";
-    const response=await fetch("/api/stations",{method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({stations})});
+    const staged=createStationImport(backup);
+    const data=new FormData();
+    data.append("import",staged,"radio-import.bin");
+    status.textContent="Uploading radio import?";
+    const response=await fetch("/api/stations/import?bytes="+staged.size,{method:"POST",body:data});
     const result=await response.json();
-    if(!response.ok){
-      needsReload=false;
-      throw new Error(result.error||"Could not restore station list.");
-    }
-    if(!Array.isArray(result.stations)||result.stations.length!==stations.length){
-      throw new Error("Invalid station restore response.");
-    }
-    stationIconObserver?.disconnect();
-    list.replaceChildren();
-    result.stations.forEach(addRow);
-    loadedStations=result.stations;
-    savedStationsJson=JSON.stringify(result.stations.map(({id,name,url,volume})=>({id,name,url,volume})));
-    if(backup.includesArtwork){
-      for(let index=0;index<backup.stations.length;index++){
-        const item=backup.stations[index],station=loadedStations[index];
-        const row=list.children[index];
-        const icon=row.querySelector(".station-icon");
-        if(item.artwork){
-          status.textContent="Restoring artwork for "+item.name+"…";
-          const expectedVersion=icon.dataset.version||"";
-          await uploadStationIcon(row,item.artwork,
-            item.artworkType==="image/jpeg"?"artwork.jpg":"artwork.png",
-            expectedVersion);
-          station.hasIcon=true;
-          station.iconVersion=Number(icon.dataset.version)||0;
-        }else if(station.hasIcon){
-          status.textContent="Removing artwork for "+item.name+"…";
-          const deleteResponse=await fetch("/api/icon?id="+station.id,{method:"DELETE"});
-          const deleteResult=await deleteResponse.json();
-          if(!deleteResponse.ok)throw new Error(deleteResult.error||"Could not remove artwork for "+item.name+".");
-          const fileInput=icon.querySelector('input[type="file"]');
-          icon.replaceChildren(fileInput);
-          delete icon.dataset.version;
-          station.hasIcon=false;
-          station.iconVersion=0;
-        }
-      }
-    }
-    needsReload=false;
-    status.textContent=`Restored ${result.stations.length} station(s)${backup.includesArtwork?" and artwork":""}.`;
+    if(!response.ok)throw new Error(result.error||"Could not stage the radio import.");
+    importAccepted=true;
+    const completion=await waitForStationImport();
+    await loadStations();
+    if(completion.state!=="saved")throw new Error(completion.error||"The import was lost before it was saved.");
+    status.textContent=`Imported ${backup.stations.length} station(s)${backup.includesArtwork?" and artwork":""}.`;
   }catch(error){
-    status.textContent=needsReload
-      ?"Restore incomplete; some station or artwork changes may already be applied. Reload the station list before editing. "+error.message
-      :error instanceof SyntaxError?"The selected file is not valid JSON.":error.message;
+    status.textContent=error instanceof SyntaxError?"The import data is invalid.":error.message;
+    if(importAccepted)retryStations.hidden=false;
   }finally{
-    stationEditor.disabled=needsReload;
-    retryStations.hidden=!needsReload;
-    exportStationsButton.disabled=needsReload;
-    importStationsButton.disabled=needsReload;
+    stationEditor.disabled=false;
+    exportStationsButton.disabled=false;
+    importStationsButton.disabled=false;
     stationBackupFile.value="";
   }
 };
+
 document.querySelector("#optimizeIcons").onclick=async()=>{
   if(stationEditor.disabled)return;
   stationEditor.disabled=true;
