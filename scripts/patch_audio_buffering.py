@@ -23,7 +23,7 @@ def patch(filename, replacements):
                 source = source.replace(previous, after, 1)
                 break
         else:
-            raise RuntimeError(f"Unexpected audio buffering code in {path}")
+            raise RuntimeError(f"Unexpected audio buffering code in {path}: {variants[0][:100]!r}")
     if source != original:
         path.write_bytes(source)
 
@@ -135,6 +135,48 @@ patch("Audio.cpp", (
                 millis() - m_prlf.ctime < 500) return;
             m_f_stream = true;
             info(*this, evt_info, "stream ready");""",
+    ),
+))
+
+# Use the existing PSRAM ring buffer as a reserve for live HTTP(S) streams.
+patch("audiolib_structs.hpp", (
+    (
+        "struct pwst_t { // used in processWebStream\n    uint16_t maxFrameSize;",
+        """struct pwst_t { // used in processWebStream
+    uint32_t prefillStartedAt = 0;
+    uint16_t maxFrameSize;""",
+    ),
+))
+
+patch("Audio.cpp", (
+    (
+        "        m_pwst.chunkSize = 0;\n        m_metacount = m_metaint;",
+        """        m_pwst.chunkSize = 0;
+        m_pwst.prefillStartedAt = millis();
+        m_metacount = m_metaint;""",
+    ),
+    (
+        "    m_pwst.availableBytes = m_client->available(); // available from stream\n    // chunked data tramsfer",
+        """    m_pwst.availableBytes = m_client->available(); // available from stream
+    constexpr uint32_t radioPrefillTimeoutMs = 4000;
+    const bool prefillExpired = millis() - m_pwst.prefillStartedAt >= radioPrefillTimeoutMs;
+    if (!m_f_allDataReceived && (m_f_stream || (!m_f_tts && prefillExpired))) {
+        streamDetection(m_pwst.availableBytes);
+        if (m_dataMode != AUDIO_DATA) return;
+    }
+    // chunked data tramsfer""",
+    ),
+    (
+        "    if (m_f_stream) {\n        if (!m_f_allDataReceived) streamDetection(m_pwst.availableBytes);\n        if (!m_pwst.f_clientIsConnected) {",
+        "    if (m_f_stream) {\n        if (!m_pwst.f_clientIsConnected) {",
+    ),
+    (
+        "    if (((InBuff.bufferFilled() > m_pwst.maxFrameSize) || (m_f_allDataReceived)) && !m_f_stream) { // waiting for buffer filled",
+        """    constexpr size_t radioPrefillBytes = 64 * 1024;
+    const size_t buffered = InBuff.bufferFilled();
+    const bool hasReserve = m_f_tts || prefillExpired || !m_pwst.f_clientIsConnected ||
+        buffered >= std::min(radioPrefillBytes, InBuff.getBufsize());
+    if (!m_f_stream && ((m_decoder && buffered > m_pwst.maxFrameSize && hasReserve) || m_f_allDataReceived)) {""",
     ),
 ))
 

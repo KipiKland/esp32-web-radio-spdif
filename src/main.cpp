@@ -1255,8 +1255,7 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
 bool radioIsPlaying() {
     if (!audioInitialized || !playbackState.running) return false;
     if (sdPlaybackActive) return true;
-    return wifiConnected &&
-           selectedStationIndex >= 0 &&
+    return selectedStationIndex >= 0 &&
            static_cast<size_t>(selectedStationIndex) < radioStationCount;
 }
 
@@ -6224,6 +6223,9 @@ void initWiFi() {
 
     if (loadSavedWiFiCredentials()) {
         WiFi.mode(WIFI_STA);
+        if (!WiFi.setSleep(false)) {
+            recordSerialDiagnostic("[WiFi] Could not disable power saving");
+        }
         recordSerialDiagnostic("[WiFi] Connecting to saved network: %s\n",
                       configuredWiFiSSID);
         WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
@@ -6359,25 +6361,13 @@ void updateWiFi() {
                 }
             }
 
-        } else if (!sdPlaybackActive) {
+        } else {
             recordSerialDiagnostic("[WiFi] Connection lost");
             recordSerialDiagnostic("[NTP] Waiting for Wi-Fi to reconnect");
-            lastRadioAttempt = 0;
-            if (audioInitialized) {
-                stopPlayerAudio();
-            }
-            selectedStationIndex = -1;
-            radioPlaybackScreenPending = true;
-            streamStationName[0] = '\0';
-            trackArtist[0] = '\0';
-            trackTitle[0] = '\0';
-            portENTER_CRITICAL(&audioInfoMux);
-            pendingStationNameUpdate = false;
-            pendingStreamTitleUpdate = false;
-            portEXIT_CRITICAL(&audioInfoMux);
-            setRadioStatus("Waiting for WiFi");
-            if (currentScreen == SCREEN_MAIN) {
-                drawMenuScreen();
+            lastWifiAttempt = now - WIFI_RETRY_MS;
+            // Keep decoding buffered radio audio while Wi-Fi reconnects.
+            if (!sdPlaybackActive && !playbackState.running) {
+                setRadioStatus("Waiting for WiFi");
             }
         }
 
@@ -6561,7 +6551,7 @@ void updateRadio() {
         !playbackState.running && playbackState.radioPlaylistFailure) {
         stopRadioAfterPlaylistFailure(playbackState.radioPlaylistFailure);
     }
-    if (wifiConnected && selectedStationIndex >= 0 && !playbackState.running) {
+    if (!sdPlaybackActive && selectedStationIndex >= 0 && !playbackState.running) {
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
         lastRadioAttempt = now;
@@ -6569,7 +6559,7 @@ void updateRadio() {
         streamStationName[0] = '\0';
         trackArtist[0] = '\0';
         trackTitle[0] = '\0';
-        setRadioStatus("Stream stopped; retrying");
+        setRadioStatus(wifiConnected ? "Stream stopped; retrying" : "Waiting for WiFi");
         if (currentScreen == SCREEN_MAIN) drawMenuScreen();
     }
 
