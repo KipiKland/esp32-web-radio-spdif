@@ -8,6 +8,8 @@
 #include <esp_sntp.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <cstdarg>
 #include <atomic>
 #include <cmath>
@@ -6760,7 +6762,7 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
 
     enum Row {
         Source, Station, Track, Codec, Depth, Mclk, Buffer, Position, Network, Dma,
-        EspStatus, AudioStatus, Ram, Psram, Flash, Filesystem, Ntp, NtpPeer, Event,
+        EspStatus, CpuLoad, AudioStatus, Ram, Psram, Flash, Filesystem, Ntp, NtpPeer, Event,
         M3uPlaylist, M3uStatus, M3uUrl1, M3uUrl2, M3uUrl3, M3uUrl4, M3uPrior1, M3uPrior2, RowCount
     };
     static char previous[RowCount][contentWidth + 1];
@@ -6892,6 +6894,35 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
     timeText(uptime, esp_timer_get_time() / 1000000);
     row(EspStatus, "ESP status   %-24s Uptime      %s",
         installing ? "Installing firmware" : wifiAPActive ? "Wi-Fi setup" : "Running", uptime);
+#if CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER && !CONFIG_FREERTOS_SMP
+    static int64_t cpuSampleAt = 0;
+    static configRUN_TIME_COUNTER_TYPE previousIdle[2] = {};
+    static unsigned cpuBusy[2] = {};
+    static bool cpuSampleReady = false;
+    const int64_t cpuNow = esp_timer_get_time();
+    const int64_t cpuElapsed = cpuNow - cpuSampleAt;
+    if (!visible || cpuElapsed >= 2000000) {
+        // Sample only the two idle counters. No task enumeration or stack scan.
+        cpuSampleReady = visible && cpuSampleAt && cpuElapsed <= 5000000;
+        for (int core = 0; core < 2; ++core) {
+            const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
+            const auto idleDelta = static_cast<configRUN_TIME_COUNTER_TYPE>(idle - previousIdle[core]);
+            if (cpuSampleReady) {
+                const auto idlePercent = (uint64_t(idleDelta) * 100 + cpuElapsed / 2) / cpuElapsed;
+                cpuBusy[core] = 100 - std::min<uint64_t>(idlePercent, 100);
+            }
+            previousIdle[core] = idle;
+        }
+        cpuSampleAt = cpuNow;
+    }
+    if (cpuSampleReady) {
+        row(CpuLoad, "CPU load     Core 0 %3u%%             Core 1 %3u%%", cpuBusy[0], cpuBusy[1]);
+    } else {
+        row(CpuLoad, "CPU load     Sampling...");
+    }
+#else
+    row(CpuLoad, "CPU load     Unavailable");
+#endif
     if (!audioInitialized) {
         row(AudioStatus, "I2S status   Initialization failed");
     } else if (audio.i2sOutputRate) {
