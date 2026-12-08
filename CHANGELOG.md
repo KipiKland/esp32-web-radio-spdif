@@ -2,6 +2,26 @@
 
 Notable user-facing changes are recorded here. Versions follow Semantic Versioning.
 
+## [1.8.0] - 2026-12-08
+
+### Radio and Wi-Fi
+
+- Use M3U, M3U8, and XSPF playlist links as station URLs. When a playlist offers alternative streams, the radio tries them in order until one plays. HLS streams use the HLS player.
+- Import M3U station lists in web Settings. Station imports and backup restores save their changes once playback is idle.
+- Live streams build up a larger audio buffer at startup. If Wi-Fi briefly drops, the radio can keep playing buffered audio while it reconnects.
+
+### SD card and touchscreen
+
+- Press Home to switch between Radios, SD Card, and Settings. When the card contains supported audio, swipe through folders and tracks and tap a track to play it.
+- Upload songs from the web player, resume interrupted uploads, or delete tracks. Uploads and deletions are available while playback is idle.
+- The touchscreen and web player share a folder index for faster browsing. Cover art is cached in memory, and both players show sample-rate and bit-depth badges for lossless tracks.
+
+### Settings and diagnostics
+
+- See startup progress and refreshed touchscreen controls. Settings adds confirmation prompts for restarting, clearing saved Wi-Fi credentials, and restoring the default station list.
+- Firmware checks wait for idle playback. The touchscreen update progress flickers less, and the web interface shows the date of an available update alongside its version.
+- Enable **Serial diagnostics** in web Settings to see live playback stats, buffer levels, Wi-Fi details, playlist attempts, and CPU load for each ESP32 core in the USB serial monitor.
+
 ## [1.7.0] - 2026-12-01
 
 ### Web interface
