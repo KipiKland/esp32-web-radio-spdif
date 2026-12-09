@@ -2,6 +2,20 @@
 
 Notable user-facing changes are recorded here. Versions follow Semantic Versioning.
 
+## [1.9.0] - 2026-12-09
+
+### Playback and touchscreen
+
+- Add gloss-enamel codec, sample-rate and bit-depth badges, including an Opus badge.
+- Add touchscreen transport controls, SD pause and resume, folder navigation, a larger volume slider, and a mute toggle. Playback and volume state are shared with the web player.
+- Reject SD files above 96 kHz and show a brief message. A file rejected during the header check leaves the current audio playing.
+- Add a Restart button with confirmation in touchscreen Settings.
+
+### Web interface and documentation
+
+- Display the live diagnostics dashboard in Settings. Save the independent web and serial diagnostics choices across restarts.
+- Update the README with current interface previews, the new icon set, and an English wiring diagram with the WM8805 and SPI microSD module.
+
 ## [1.8.0] - 2026-12-08
 
 ### Radio and Wi-Fi

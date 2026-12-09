@@ -529,7 +529,7 @@ function applyDiagnosticsSettings(result){
   serialDiagnostics.checked=result.enabled;
   webDiagnostics.checked=result.webEnabled;
   serialDiagnostics.disabled=webDiagnostics.disabled=Boolean(result.setup);
-  if(result.webEnabled&&diagnosticsMetrics.hidden)diagnosticsMetrics.textContent="Loading diagnostics?";
+  if(result.webEnabled&&diagnosticsMetrics.hidden)diagnosticsMetrics.textContent="Loading diagnostics";
   diagnosticsMetrics.hidden=!result.webEnabled;
   refreshDiagnostics();
 }

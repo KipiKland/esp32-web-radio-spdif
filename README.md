@@ -12,10 +12,10 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 ### Radio and touchscreen
 
 - Plays compatible MP3, AAC, and Ogg internet-radio streams over Wi-Fi at 48 kHz I²S output.
-- Plays SD FLAC and ALAC at their native sample rates up to 96 kHz/24-bit through the WM8805 optical output. 192kHz even supported by WM8805 requires a different MLCK and my DAC could not lock in, still to be investigated.
-- Displays the selected station, stream title and artist metadata when provided by the stream, connection status, codec, clock and station artwork.
-- Browse and select stations on the touchscreen. Playback status and volume are also available there.
-- A physical touchscreen control opens the Wi-Fi reset confirmation. A neighbouring update control can check for or install a published firmware update.
+- Plays SD FLAC and ALAC at their native sample rates up to 96 kHz. SD files above 96 kHz are rejected with a brief message.
+- Shows the station or track, artwork, metadata, and gloss-enamel codec, sample-rate, and bit-depth badges.
+- Use Previous and Next to change stations or move through tracks in the current SD folder. Use Play/Pause for SD playback, Stop to end playback, and Volume for the slider and Mute.
+- Touchscreen Settings provides Wi-Fi reset, firmware updates, and a Restart button with confirmation.
 
 ### Browser interface
 
@@ -27,29 +27,29 @@ Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Sett
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
 - **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
-- **Diagnostics:** enable optional serial diagnostics, including system, memory, flash and filesystem information.
+- **Diagnostics:** see live playback, buffer, Wi-Fi, CPU, memory, and storage metrics in Settings. The web and USB serial switches are independent and saved across restarts. Both are available during Wi-Fi setup and default to off once setup completes.
 - **Firmware updates:** view the installed firmware version and release date, and check the latest stable GitHub release automatically about once an hour or on demand. Installation requires confirmation, stops playback, and displays a progress modal on the touchscreen and web interface until the radio restarts.
 
 The browser pages are embedded in firmware and gzip-compressed at build time. They are served compressed when supported by the browser and uncompressed otherwise.
 
-### Screenshots
+### Web interface in v1.9.0
 
 <p>
-  <img src="docs/web-radio-v1.6.png" alt="Desktop Radio tab with the current station, playback controls, and station grid" width="900">
+  <img src="docs/web-radio-v1.9.png" alt="Radio tab with a gloss-enamel MP3 badge, playback controls, and the station grid" width="900">
 </p>
 <p>
-  <img src="docs/web-sd-v1.6.png" alt="SD Card tab on a phone-sized screen with album artwork, track progress, playback controls, and the file list" width="320">
-  <img src="docs/web-settings-v1.6.png" alt="Desktop Settings tab showing hostname, firmware updates, and diagnostics" width="540">
+  <img src="docs/web-sd-v1.9.png" alt="SD Card tab on a phone-sized screen with FLAC, 96 kHz, and 24-bit badges, cover art, and track progress" width="320">
+  <img src="docs/web-settings-v1.9.png" alt="Settings tab with the live diagnostic dashboard and independent web and serial diagnostics switches" width="540">
 </p>
-<p><em>v1.6.0 web interface with sample station and track data.</em></p>
+<p><em>Current web pages rendered with sample station, track, and diagnostic data.</em></p>
 
-### Touchscreen controls
+### Playback icons and touchscreen controls
 
-<p>
-  <img src="docs/ESP_page2_radio_selection.png" alt="Touchscreen station selection screen with horizontally browsable radio stations" width="420">
-  <img src="docs/ESP_page3_reset_updates.png" alt="Touchscreen page with Wi-Fi reset and firmware update controls" width="420">
-</p>
-<p><em>Swipe through station cards and tap one to play. The controls on the third page can reset saved Wi-Fi details or check for a firmware update and offer installation.</em></p>
+<img src="docs/icons/gloss-enamel/codec-aac.png" alt="AAC"> <img src="docs/icons/gloss-enamel/codec-alac.png" alt="ALAC"> <img src="docs/icons/gloss-enamel/codec-flac.png" alt="FLAC"> <img src="docs/icons/gloss-enamel/codec-mp3.png" alt="MP3"> <img src="docs/icons/gloss-enamel/codec-ogg.png" alt="Ogg"> <img src="docs/icons/gloss-enamel/codec-opus.png" alt="Opus"> <img src="docs/icons/gloss-enamel/sample-rate-96000hz.png" alt="96 kHz"> <img src="docs/icons/gloss-enamel/bit-depth-24bit.png" alt="24-bit">
+
+<img src="docs/touchscreen-controls-v1.9.png" alt="Gloss-enamel touchscreen icons for Previous, Play, Pause, Stop, Next, Volume, Mute, and Unmute" width="720">
+
+The bottom row stays available when the volume dialog is open. Press Home to browse stations, SD tracks, or device settings. The volume and mute state are shared with the web player.
 
 ### Serial diagnostics
 
@@ -100,9 +100,8 @@ The firmware uses these I2S pins. The table maps the project schematic's T-Displ
 | Audio data | P2-7 | GPIO 11 | CN3-6 SDATA |
 
 <p align="center">
-  <img src="docs/Schéma ESP32-S3 vers WM8805 et DAC.png" alt="Project wiring diagram for the T-Display-S3, WM8805 board and optical DAC" width="900">
+  <img src="docs/esp32-radio-wm8805-microsd-wiring.svg" alt="English wiring diagram showing the T-Display-S3 Touch connections to the WM8805 and SPI microSD modules" width="950">
 </p>
-<p align="center"><em>Project wiring diagram. The table above lists the signal names in English.</em></p>
 
 ### Soldering and connection steps
 
@@ -117,22 +116,22 @@ The project wiring uses GPIO 10 and GPIO 11 for I2S. Do not attach another perip
 
 ### Optional micro-SD wiring
 
-Connect the SPI micro-SD module with a common ground and 3.3 V power:
+Connect the SPI microSD module with a common ground and 3.3 V power. Use a module that accepts a 3.3 V supply and 3.3 V SPI signals.
 
-| SD module signal | ESP32-S3 GPIO |
-| --- | ---: |
-| CS | GPIO 43 |
-| CLK / SCK | GPIO 44 |
-| MOSI | GPIO 12 |
-| MISO | GPIO 13 |
-| VCC | 3.3 V |
-| GND | Common ground |
+| SD module signal | T-Display-S3 pin |
+| --- | --- |
+| CS | P1-10 / GPIO 43 |
+| CLK / SCK | P1-9 / GPIO 44 |
+| MOSI / DI | P2-6 / GPIO 12 |
+| MISO / DO | P2-5 / GPIO 13 |
+| VCC | P2-12 / 3.3 V |
+| GND | P2-2 / common ground |
 
 Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
 
 The player reads embedded JPEG or PNG covers up to 256 KiB from ID3 tags (including WAV ID3 chunks), FLAC picture blocks, MP4/M4A cover atoms, and Ogg Vorbis or Opus cover tags. For any SD track, a JPEG or PNG with the same base name in the same folder can supply a cover when embedded art is unavailable. For example, place `track.jpg` beside `track.caf`.
 
-For Apple Lossless, select the file in the web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.
+For Apple Lossless, select the file in the touchscreen or web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.
 
 ## First-time setup
 
@@ -160,7 +159,7 @@ For an already-running radio, the latest stable public GitHub release is checked
 - The boot splash shows progress while the radio prepares its first station cards, settings, audio, and the SD card. It opens the Radio page when Wi-Fi credentials are saved and Wi-Fi setup on first boot.
 - A shared SD directory index uses up to 512 KiB of PSRAM. Boot warms the root directory, and indexing continues in small steps while playback is idle. The touchscreen and web player reuse completed folder listings. Uploads and deletions invalidate the affected folder. Track audio stays on the SD card and tags are read as needed.
 - Station settings (including each station's volume) and station artwork are stored in LittleFS. Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
-- The current SD cover is held in PSRAM and served from memory to the web interface. The touchscreen also keeps one decoded playback image in PSRAM for redraws. The SD cover is limited to 256 KiB and the decoded image uses about 33 KiB.
+- The current SD cover is held in PSRAM and served from memory to the web interface. The touchscreen also keeps one decoded playback image in PSRAM for redraws. The SD cover is limited to 256 KiB and the decoded image uses about 12 KiB.
 - Settings exports a complete `.bak` file with a versioned manifest and original JPEG/PNG artwork bytes. The browser builds the archive and restores artwork one image at a time; backups are not stored on the radio, avoiding duplicate LittleFS use. The radio-specific `.bak` format can be restored from Settings; older station-only JSON backups remain restorable.
 - Settings can import a plain M3U file with HTTP or HTTPS radio URLs as individual stations. The device stages the station list and backup artwork in PSRAM during playback. It saves them to flash when playback is idle, even if the browser is closed.
 - The custom partition table reserves two application slots for OTA and a separate filesystem partition for radio data.

@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1030" height="668" viewBox="0 0 1030 668" role="img" aria-labelledby="title desc">
+<title id="title">ESP32 web radio wiring</title>
+<desc id="desc">LILYGO T-Display-S3 Touch connections to the WM8805 optical interface and optional SPI microSD module.</desc>
+<style>
+text{font-family:system-ui,Arial,sans-serif;fill:#172735}.title{font-size:30px;font-weight:750;fill:#fff}.subtitle{font-size:15px;fill:#d4e1ef}.heading{font-size:20px;font-weight:700}.pin{font-size:16px;font-weight:600}.note{font-size:14px}.wire{stroke-width:3;fill:none}.chip{font-size:14px;font-weight:700;text-anchor:middle}.card{fill:#fff;stroke:#abc0d0;stroke-width:1.5}
+</style>
+<rect width="1030" height="668" fill="#f3f7fa" rx="14"/>
+<rect x="16" y="16" width="998" height="82" rx="10" fill="#162c45"/>
+<text x="38" y="52" class="title">ESP32 web radio wiring</text>
+<text x="39" y="77" class="subtitle">LILYGO T-Display-S3 Touch | WM8805 optical audio | optional SPI microSD</text>
+<rect x="30" y="122" width="286" height="486" rx="12" class="card"/>
+<rect x="561" y="122" width="264" height="230" rx="12" class="card"/>
+<rect x="561" y="377" width="264" height="231" rx="12" class="card"/>
+<text x="49" y="153" class="heading">LILYGO T-Display-S3 Touch</text>
+<text x="580" y="153" class="heading">WM8805 audio interface</text>
+<text x="580" y="408" class="heading">SPI microSD module</text>
+<path d="M 825 239 H 849" stroke="#394968" stroke-width="4"/>
+<path d="M 849 233 L 859 239 L 849 245 Z" fill="#394968"/>
+<rect x="859" y="207" width="140" height="64" rx="9" class="card"/>
+<text x="929" y="232" class="pin" text-anchor="middle">Optical DAC</text>
+<text x="929" y="253" class="note" text-anchor="middle">TOSLINK input</text>
+<text x="911" y="192" class="note" text-anchor="middle">Optical S/PDIF</text>
+
+<path d="M316 184H561" class="wire" stroke="#536371"/>
+<circle cx="316" cy="184" r="4.5" fill="#536371"/>
+<circle cx="561" cy="184" r="4.5" fill="#536371"/>
+<text x="293" y="189" class="pin" text-anchor="end">P2-2  GND</text>
+<rect x="381" y="173" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="189" class="chip" style="fill:#536371">GND</text>
+<text x="581" y="189" class="pin">CN3-1  GND</text>
+<path d="M316 213H561" class="wire" stroke="#bb4353"/>
+<circle cx="316" cy="213" r="4.5" fill="#bb4353"/>
+<circle cx="561" cy="213" r="4.5" fill="#bb4353"/>
+<text x="293" y="218" class="pin" text-anchor="end">P2-1  5 V</text>
+<rect x="381" y="202" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="218" class="chip" style="fill:#bb4353">5 V</text>
+<text x="581" y="218" class="pin">CN3-2  VDD (5 V)</text>
+<path d="M316 242H561" class="wire" stroke="#775ba8"/>
+<circle cx="316" cy="242" r="4.5" fill="#775ba8"/>
+<circle cx="561" cy="242" r="4.5" fill="#775ba8"/>
+<text x="293" y="247" class="pin" text-anchor="end">P2-11  GPIO 1</text>
+<rect x="381" y="231" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="247" class="chip" style="fill:#775ba8">MCLK</text>
+<text x="581" y="247" class="pin">CN3-3  MCLK</text>
+<path d="M316 271H561" class="wire" stroke="#287657"/>
+<circle cx="316" cy="271" r="4.5" fill="#287657"/>
+<circle cx="561" cy="271" r="4.5" fill="#287657"/>
+<text x="293" y="276" class="pin" text-anchor="end">P2-10  GPIO 2</text>
+<rect x="381" y="260" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="276" class="chip" style="fill:#287657">LRCK / WS</text>
+<text x="581" y="276" class="pin">CN3-4  LRCK / WS</text>
+<path d="M316 300H561" class="wire" stroke="#a76121"/>
+<circle cx="316" cy="300" r="4.5" fill="#a76121"/>
+<circle cx="561" cy="300" r="4.5" fill="#a76121"/>
+<text x="293" y="305" class="pin" text-anchor="end">P2-8  GPIO 10</text>
+<rect x="381" y="289" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="305" class="chip" style="fill:#a76121">BCLK</text>
+<text x="581" y="305" class="pin">CN3-5  BCLK</text>
+<path d="M316 329H561" class="wire" stroke="#255da4"/>
+<circle cx="316" cy="329" r="4.5" fill="#255da4"/>
+<circle cx="561" cy="329" r="4.5" fill="#255da4"/>
+<text x="293" y="334" class="pin" text-anchor="end">P2-7  GPIO 11</text>
+<rect x="381" y="318" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="334" class="chip" style="fill:#255da4">SDATA</text>
+<text x="581" y="334" class="pin">CN3-6  SDATA</text>
+<path d="M316 439H561" class="wire" stroke="#536371"/>
+<circle cx="316" cy="439" r="4.5" fill="#536371"/>
+<circle cx="561" cy="439" r="4.5" fill="#536371"/>
+<text x="293" y="444" class="pin" text-anchor="end">P2-2  GND</text>
+<rect x="381" y="428" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="444" class="chip" style="fill:#536371">GND</text>
+<text x="581" y="444" class="pin">GND</text>
+<path d="M316 468H561" class="wire" stroke="#bb4353"/>
+<circle cx="316" cy="468" r="4.5" fill="#bb4353"/>
+<circle cx="561" cy="468" r="4.5" fill="#bb4353"/>
+<text x="293" y="473" class="pin" text-anchor="end">P2-12  3.3 V</text>
+<rect x="381" y="457" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="473" class="chip" style="fill:#bb4353">3.3 V</text>
+<text x="581" y="473" class="pin">VCC (3.3 V)</text>
+<path d="M316 497H561" class="wire" stroke="#775ba8"/>
+<circle cx="316" cy="497" r="4.5" fill="#775ba8"/>
+<circle cx="561" cy="497" r="4.5" fill="#775ba8"/>
+<text x="293" y="502" class="pin" text-anchor="end">P1-10  GPIO 43</text>
+<rect x="381" y="486" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="502" class="chip" style="fill:#775ba8">CS</text>
+<text x="581" y="502" class="pin">CS</text>
+<path d="M316 526H561" class="wire" stroke="#a76121"/>
+<circle cx="316" cy="526" r="4.5" fill="#a76121"/>
+<circle cx="561" cy="526" r="4.5" fill="#a76121"/>
+<text x="293" y="531" class="pin" text-anchor="end">P1-9  GPIO 44</text>
+<rect x="381" y="515" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="531" class="chip" style="fill:#a76121">SCK</text>
+<text x="581" y="531" class="pin">SCK / CLK</text>
+<path d="M316 555H561" class="wire" stroke="#255da4"/>
+<circle cx="316" cy="555" r="4.5" fill="#255da4"/>
+<circle cx="561" cy="555" r="4.5" fill="#255da4"/>
+<text x="293" y="560" class="pin" text-anchor="end">P2-6  GPIO 12</text>
+<rect x="381" y="544" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="560" class="chip" style="fill:#255da4">MOSI</text>
+<text x="581" y="560" class="pin">MOSI / DI</text>
+<path d="M316 584H561" class="wire" stroke="#287657"/>
+<circle cx="316" cy="584" r="4.5" fill="#287657"/>
+<circle cx="561" cy="584" r="4.5" fill="#287657"/>
+<text x="293" y="589" class="pin" text-anchor="end">P2-5  GPIO 13</text>
+<rect x="381" y="573" width="115" height="22" rx="6" fill="#f3f7fa"/>
+<text x="438.5" y="589" class="chip" style="fill:#287657">MISO</text>
+<text x="581" y="589" class="pin">MISO / DO</text>
+<path d="M49 361H293" stroke="#d3dfe9"/>
+<text x="49" y="638" class="note">Common ground on all boards | 3.3 V GPIO logic | Disconnect power before wiring</text>
+</svg>
