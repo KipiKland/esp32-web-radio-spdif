@@ -41,7 +41,9 @@ button:disabled{opacity:.6}
 .maintenance-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.8rem}
 #maintenanceStatus{margin:.7rem 0 0;color:var(--coral)}
 #maintenanceStatus:empty{display:none}
-#serialDiagnostics{width:auto;min-height:0}
+.diagnostics-toggles{display:flex;flex-wrap:wrap;gap:.6rem 1.25rem}
+.diagnostics-toggles input{width:auto;min-height:0}
+#diagnosticsMetrics{max-width:100%;overflow:auto;padding:.85rem;border-radius:.5rem;background:var(--surface);font-size:.85rem;line-height:1.5}
 dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
 dialog.update-modal::backdrop{background:#000b}
 dialog.update-modal h2{margin-bottom:.75rem}
@@ -103,7 +105,11 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 </div>
 <div class="panel">
   <h2>Diagnostics</h2>
-  <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
+  <div class="diagnostics-toggles">
+    <label><input id="webDiagnostics" type="checkbox" disabled> Diagnostics</label>
+    <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
+  </div>
+  <pre id="diagnosticsMetrics" aria-label="Live diagnostics" hidden></pre>
   <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
   <div class="maintenance-actions">
     <button type="button" data-maintenance="restart">Restart radio</button>
@@ -188,7 +194,11 @@ const firmwareUpdateModal=document.querySelector("#firmwareUpdateModal");
 const firmwareModalMessage=document.querySelector("#firmwareModalMessage");
 const firmwareProgress=document.querySelector("#firmwareProgress");
 const firmwareProgressText=document.querySelector("#firmwareProgressText");
-const diagnosticsToggle=document.querySelector("#serialDiagnostics");
+/* shared-diagnostics */
+const serialDiagnostics=document.querySelector("#serialDiagnostics");
+const webDiagnostics=document.querySelector("#webDiagnostics");
+const diagnosticsMetrics=document.querySelector("#diagnosticsMetrics");
+const refreshDiagnostics=createDiagnosticsPoll(diagnosticsMetrics,()=>!diagnosticsMetrics.hidden);
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const maintenanceButtons=document.querySelectorAll("[data-maintenance]");
 const maintenanceStatus=document.querySelector("#maintenanceStatus");
@@ -515,32 +525,40 @@ if(typeof IntersectionObserver==="undefined"){
   },{rootMargin:"300px 0px"});
   stationLoadObserver.observe(stationEditor);
 }
+function applyDiagnosticsSettings(result){
+  serialDiagnostics.checked=result.enabled;
+  webDiagnostics.checked=result.webEnabled;
+  serialDiagnostics.disabled=webDiagnostics.disabled=Boolean(result.setup);
+  if(result.webEnabled&&diagnosticsMetrics.hidden)diagnosticsMetrics.textContent="Loading diagnostics?";
+  diagnosticsMetrics.hidden=!result.webEnabled;
+  refreshDiagnostics();
+}
 async function loadDiagnostics(){
   const response=await fetch("/api/diagnostics",{cache:"no-store"});
   const result=await response.json();
-  if(!response.ok)throw new Error(result.error||"Could not load serial diagnostics");
-  diagnosticsToggle.checked=result.enabled;
-  diagnosticsToggle.disabled=false;
+  if(!response.ok)throw new Error(result.error||"Could not load diagnostics settings");
+  applyDiagnosticsSettings(result);
 }
-diagnosticsToggle.onchange=async()=>{
-  const enabled=diagnosticsToggle.checked;
-  diagnosticsToggle.disabled=true;
-  diagnosticsStatus.textContent="Saving…";
+async function saveDiagnostics(setting,checkbox){
+  const enabled=checkbox.checked;
+  serialDiagnostics.disabled=webDiagnostics.disabled=true;
+  diagnosticsStatus.textContent="Saving";
   try{
     const response=await fetch("/api/diagnostics",{method:"POST",
-      headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled})});
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({[setting]:enabled})});
     const result=await response.json();
-    if(!response.ok)throw new Error(result.error||"Could not save serial diagnostics");
-    diagnosticsToggle.checked=result.enabled;
-    diagnosticsStatus.textContent=result.enabled?"Serial diagnostics enabled.":"Serial diagnostics disabled.";
-    diagnosticsToggle.disabled=false;
+    if(!response.ok)throw new Error(result.error||"Could not save diagnostics settings");
+    applyDiagnosticsSettings(result);
+    diagnosticsStatus.textContent="";
   }catch(error){
-    diagnosticsToggle.checked=!enabled;
+    checkbox.checked=!enabled;
     diagnosticsStatus.textContent=error.message;
     try{await loadDiagnostics();}
-    catch{diagnosticsStatus.textContent+=" Reload the page to check the saved setting.";}
+    catch{diagnosticsStatus.textContent+=" Reload the page to check the saved settings.";}
   }
-};
+}
+serialDiagnostics.onchange=()=>saveDiagnostics("enabled",serialDiagnostics);
+webDiagnostics.onchange=()=>saveDiagnostics("webEnabled",webDiagnostics);
 async function loadHostname(){
   const response=await fetch("/api/hostname");
   const result=await response.json();

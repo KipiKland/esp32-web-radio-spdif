@@ -196,6 +196,7 @@ void publishState() {
     state.muted = playback.getMute();
     state.alacCanSeek = alacSdCanSeek();
     state.alacReadFailed = alacSdReadFailed();
+    state.sdSampleRateRejected = playback.sdSampleRateRejected.load(std::memory_order_acquire);
     portENTER_CRITICAL(&stateMux);
     publishedState = state;
     portEXIT_CRITICAL(&stateMux);
@@ -223,6 +224,7 @@ void playbackTask(void*) {
 }
 
 bool startAudioPlaybackTask() {
+    playback.sdSampleRateLimit = MAX_SD_SAMPLE_RATE;
     playback.m3uDiagnostic = recordM3uDiagnostic;
     playback.m3uDownload = downloadRadioPlaylist;
     commandQueue = xQueueCreateStatic(1, sizeof(QueuedCommand), commandStorage, &commandQueueStorage);

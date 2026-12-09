@@ -23,6 +23,27 @@ uint64_t be64(const uint8_t *p) {
     return uint64_t(be32(p)) << 32 | be32(p + 4);
 }
 
+bool readContainerInfo(File& input, bool caf, esp_extractor_handle_t& extractor,
+                       esp_extractor_stream_info_t& info) {
+    static const bool registered = esp_mp4_extractor_register() == ESP_EXTRACTOR_ERR_OK &&
+                                   esp_caf_extractor_register() == ESP_EXTRACTOR_ERR_OK;
+    if (!registered) return false;
+    esp_extractor_config_t config{};
+    config.type = caf ? ESP_EXTRACTOR_TYPE_CAF : ESP_EXTRACTOR_TYPE_MP4;
+    config.extract_mask = ESP_EXTRACT_MASK_AUDIO;
+    config.out_pool_size = 64 * 1024;
+    config.in_ctx = &input;
+    config.in_read_cb = [](void *p, uint32_t n, void *ctx) {
+        return int(static_cast<File *>(ctx)->read(static_cast<uint8_t *>(p), n));
+    };
+    config.in_seek_cb = [](uint32_t pos, void *ctx) { return static_cast<File *>(ctx)->seek(pos) ? 0 : -1; };
+    config.in_size_cb = [](void *ctx) { return uint32_t(static_cast<File *>(ctx)->size()); };
+    if (!input.seek(0) || esp_extractor_open(&config, &extractor) != ESP_EXTRACTOR_ERR_OK ||
+        esp_extractor_parse_stream(extractor) != ESP_EXTRACTOR_ERR_OK) return false;
+    return esp_extractor_get_stream_info(extractor, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &info)
+        == ESP_EXTRACTOR_ERR_OK;
+}
+
 bool readAt(File &f, uint32_t offset, uint8_t *p, size_t count) {
     return f.seek(offset) && f.read(p, count) == count;
 }
@@ -190,21 +211,8 @@ public:
         if (!input || input.read(signature, 8) != 8) return "Cannot read audio container";
         bool caf = !memcmp(signature, "caff", 4);
         seekable = !caf;
-        esp_extractor_config_t config{};
-        config.type = caf ? ESP_EXTRACTOR_TYPE_CAF : ESP_EXTRACTOR_TYPE_MP4;
-        config.extract_mask = ESP_EXTRACT_MASK_AUDIO;
-        config.out_pool_size = 64 * 1024;
-        config.in_ctx = &input;
-        config.in_read_cb = [](void *p, uint32_t n, void *ctx) {
-            return int(static_cast<File *>(ctx)->read(static_cast<uint8_t *>(p), n));
-        };
-        config.in_seek_cb = [](uint32_t pos, void *ctx) { return static_cast<File *>(ctx)->seek(pos) ? 0 : -1; };
-        config.in_size_cb = [](void *ctx) { return uint32_t(static_cast<File *>(ctx)->size()); };
-        if (!input.seek(0) || esp_extractor_open(&config, &extractor) != ESP_EXTRACTOR_ERR_OK ||
-            esp_extractor_parse_stream(extractor) != ESP_EXTRACTOR_ERR_OK) return "Cannot read MP4 or CAF audio track";
         esp_extractor_stream_info_t info{};
-        if (esp_extractor_get_stream_info(extractor, ESP_EXTRACTOR_STREAM_TYPE_AUDIO, 0, &info) != ESP_EXTRACTOR_ERR_OK)
-            return "No audio track in container";
+        if (!readContainerInfo(input, caf, extractor, info)) return "Cannot read container audio track";
         if (info.audio_info.format != ESP_EXTRACTOR_AUDIO_FORMAT_ALAC) return "Expected an Apple Lossless track";
         identifiedAlac = true;
         esp_alac_dec_cfg_t cfg{};
@@ -214,6 +222,7 @@ public:
         // samples per packet. Bound allocations before reading untrusted media.
         if (!info.spec_info || info.spec_info_len < 24) return "Missing ALAC configuration";
         auto cookie = info.spec_info + info.spec_info_len - 24;
+        if (be32(cookie + 20) > MAX_SD_SAMPLE_RATE) return SD_RATE_ERROR;
         uint32_t frames = be32(cookie);
         if (!frames || frames > 65536 || cookie[9] < 1 || cookie[9] > 2) return "Unsupported ALAC frame layout";
         if (esp_alac_dec_open(&cfg, sizeof(cfg), &decoder) != ESP_AUDIO_ERR_OK) return "Invalid ALAC configuration";
@@ -221,6 +230,7 @@ public:
         pcm = static_cast<uint8_t *>(ps_malloc(capacity));
         if (!pcm) return "Insufficient memory for ALAC";
         if (!nextFrame()) return "Could not decode first ALAC packet";
+        if (format.sample_rate > MAX_SD_SAMPLE_RATE) return SD_RATE_ERROR;
         if (!format.sample_rate || (format.channel != 1 && format.channel != 2) ||
             (format.bits_per_sample != 16 && format.bits_per_sample != 24 && format.bits_per_sample != 32))
             return "Unsupported ALAC PCM format";
@@ -332,14 +342,24 @@ private:
 };
 }
 
+uint32_t readSdContainerSampleRate(const char* path) {
+    File input = SD.open(path, FILE_READ);
+    uint8_t signature[4];
+    if (!input || input.read(signature, sizeof(signature)) != sizeof(signature)) return 0;
+    esp_extractor_handle_t extractor = nullptr;
+    esp_extractor_stream_info_t info{};
+    const bool read = readContainerInfo(input, !memcmp(signature, "caff", 4), extractor, info);
+    uint32_t rate = read ? info.audio_info.sample_rate : 0;
+    if (read && info.audio_info.format == ESP_EXTRACTOR_AUDIO_FORMAT_ALAC &&
+        info.spec_info && info.spec_info_len >= 24) {
+        rate = be32(info.spec_info + info.spec_info_len - 4);
+    }
+    if (extractor) esp_extractor_close(extractor);
+    return rate;
+}
+
 bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
                    const char *&error, uint32_t startSeconds) {
-    static const bool registered = esp_mp4_extractor_register() == ESP_EXTRACTOR_ERR_OK &&
-                                   esp_caf_extractor_register() == ESP_EXTRACTOR_ERR_OK;
-    if (!registered) {
-        error = allowM4aFallback ? nullptr : "ALAC container reader unavailable";
-        return false;
-    }
     auto file = std::make_shared<AlacFile>();
     bool identifiedAlac = false;
     error = file->prepare(path, identifiedAlac, startSeconds);

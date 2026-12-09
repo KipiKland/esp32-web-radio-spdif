@@ -29,6 +29,7 @@ struct AudioPlaybackState {
     bool muted = false;
     bool alacCanSeek = false;
     bool alacReadFailed = false;
+    bool sdSampleRateRejected = false;
 };
 
 bool startAudioPlaybackTask();

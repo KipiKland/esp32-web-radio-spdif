@@ -21,6 +21,8 @@ input,select{padding:.75rem;border:1px solid #536576;border-radius:.55rem;backgr
 button{padding:.75rem 1rem;border:0;border-radius:.55rem;background:#18a878;color:#fff;font-weight:700;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.6}
 .hint{font-size:.9rem}
+#setupDiagnostics summary{cursor:pointer;font-weight:600}
+#setupMetrics{overflow:auto;max-width:100%;font-size:.8rem;line-height:1.5}
 #wifiStatus{min-height:2.8em;margin-top:1rem;color:#8ce0be;line-height:1.45}
 @media(min-width:600px){body{padding-top:48px}.card{padding:1.4rem}}
 </style>
@@ -50,8 +52,17 @@ button:disabled{opacity:.6}
     <div id="wifiStatus" role="status" aria-live="polite"></div>
   </section>
   <p class="hint">During setup, your phone connects to the radio’s temporary open hotspot. Credentials are sent over this local connection.</p>
+  <details id="setupDiagnostics" class="card">
+    <summary>Diagnostics</summary>
+    <p>Web and serial diagnostics are enabled during Wi-Fi setup.</p>
+    <pre id="setupMetrics" aria-label="Live diagnostics">Loading diagnostics?</pre>
+  </details>
 </main>
 <script>
+/* shared-diagnostics */
+const setupDiagnostics=document.querySelector("#setupDiagnostics");
+const setupMetrics=document.querySelector("#setupMetrics");
+setupDiagnostics.ontoggle=createDiagnosticsPoll(setupMetrics,()=>setupDiagnostics.open);
 const wifiStatus=document.querySelector("#wifiStatus");
 const networks=document.querySelector("#wifiNetworks");
 const ssidInput=document.querySelector("#wifiSsid");
@@ -99,7 +110,7 @@ document.querySelector("#wifiConnect").onclick=async()=>{
         return;
       }
     }
-    wifiStatus.textContent="Still connecting. If this page disconnects, join your home Wi-Fi and check the device IP in Serial Monitor.";
+    wifiStatus.textContent="Still connecting. If this page disconnects, join your home Wi-Fi and look for the radio in your router?s connected devices.";
   }catch(error){
     wifiStatus.textContent=error.message;
   }finally{

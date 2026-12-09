@@ -20,6 +20,8 @@ for filename, symbol in (
     html = (web_dir / filename).read_text(encoding="utf-8")
     if "/* shared-tabs */" in html:
         html = html.replace("/* shared-tabs */", (web_dir / "tabs.css").read_text(encoding="utf-8"))
+    if "/* shared-diagnostics */" in html:
+        html = html.replace("/* shared-diagnostics */", (web_dir / "diagnostics.js").read_text(encoding="utf-8"))
     html = html.encode("utf-8")
     compressor = zlib.compressobj(level=9, wbits=16 + window_bits)
     gzip = compressor.compress(html) + compressor.flush()

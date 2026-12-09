@@ -530,3 +530,52 @@ patch("Audio.h", (
     bool m3uExhausted = false;""",
     ),
 ))
+
+# Reject local-file decoder rates before any PCM enters the output buffers.
+patch("Audio.h", (
+    (
+        (
+            """    bool connectHlsPlaylist(const char* url);
+    uint32_t sdSampleRateLimit = 0;
+    std::atomic<bool> sdSampleRateRejected = false;""",
+            "    bool connectHlsPlaylist(const char* url);",
+        ),
+        """    bool connectHlsPlaylist(const char* url);
+    uint32_t sdSampleRateLimit = 0;
+    std::atomic<bool> sdSampleRateRejected = false;
+    std::atomic<bool> sdPaused = false;""",
+    ),
+))
+
+patch("Audio.cpp", (
+    (
+        "int Audio::sendBytes(uint8_t* data, size_t len) {",
+        """int Audio::sendBytes(uint8_t* data, size_t len) {
+    if (m_dataMode == AUDIO_LOCALFILE &&
+        sdSampleRateRejected.load(std::memory_order_relaxed)) return 0;""",
+    ),
+    (
+        """        m_sbyt.f_setDecodeParamsOnce = false;
+        setDecoderItems();""",
+        """        m_sbyt.f_setDecodeParamsOnce = false;
+        if (m_dataMode == AUDIO_LOCALFILE && sdSampleRateLimit &&
+            m_decoder->getSampleRate() > sdSampleRateLimit) {
+            m_validSamples = 0;
+            sdSampleRateRejected.store(true, std::memory_order_release);
+            return 0;
+        }
+        setDecoderItems();""",
+    ),
+))
+
+# Keep the SD decoder and its buffered PCM intact while the player is paused.
+patch("Audio.cpp", (
+    (
+        "void Audio::playAudioData() {",
+        """void Audio::playAudioData() {
+    if (sdPaused.load(std::memory_order_acquire)) {
+        vTaskDelay(1);
+        return;
+    }""",
+    ),
+))

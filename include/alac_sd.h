@@ -3,6 +3,10 @@
 
 class Audio;
 
+constexpr uint32_t MAX_SD_SAMPLE_RATE = 96000;
+inline constexpr char SD_RATE_ERROR[] = "Cannot play files above 96 kHz";
+uint32_t readSdContainerSampleRate(const char* path);
+
 struct SdPcmFormat {
     uint32_t sampleRate;
     uint8_t bitDepth;

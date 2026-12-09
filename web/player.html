@@ -27,14 +27,8 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .badges{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin-top:.7rem}
 .badge{padding:.3rem .55rem;border-radius:999px;background:var(--surface);color:var(--muted);font-size:.82rem}
 .codec-badge{display:inline-flex;align-items:center;gap:.4rem}
-.codec-icon{width:40px;height:18px;object-fit:contain}
-.pcm-badge{display:inline-grid;place-items:center;min-height:18px;padding:0 .28rem;border-radius:.18rem;background:#c4c2bf;color:#212226;font-weight:700;font-variant-numeric:tabular-nums}
-#pcmRate[data-value="44.1"]{background:#ff9390}
-#pcmRate[data-value="48"]{background:#f6bf82}
-#pcmRate[data-value="96"]{background:#cfb6ef}
-#pcmDepth[data-value="16"]{background:#f1a6af}
-#pcmDepth[data-value="24"]{background:#f4c49e}
-#pcmDepth[data-value="32"]{background:#ddc1e9}
+.audio-badge-icon{width:54px;height:24px;object-fit:contain}
+.pcm-badge{display:inline-flex;align-items:center;white-space:nowrap;font-variant-numeric:tabular-nums}
 .track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:var(--muted);font-size:.85rem;font-variant-numeric:tabular-nums}
 .track-progress[hidden]{display:none}
 #trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
@@ -48,6 +42,7 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .transport-icon{position:relative;display:block;width:21px;height:21px}
 .transport-icon::before,.transport-icon::after{content:"";position:absolute}
 .icon-play::before{inset:2px 3px 2px 5px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
+.icon-pause{background:linear-gradient(to right,currentColor 0 32%,transparent 32% 68%,currentColor 68%)}
 .icon-stop::before{inset:4px;background:currentColor;border-radius:2px}
 .icon-next::before,.icon-prev::before{inset:3px 3px 3px 2px;background:currentColor;clip-path:polygon(0 0,72% 46%,72% 0,100% 0,100% 100%,72% 100%,72% 54%,0 100%)}
 .icon-prev{transform:scaleX(-1)}
@@ -162,7 +157,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
         <p id="artist" class="artist"></p>
         <div class="badges">
           <span id="playStatus" class="badge">Connecting…</span>
-          <span id="codec" class="badge codec-badge"><img id="codecIcon" class="codec-icon" alt="" hidden><span id="codecText">WAIT</span><span id="pcmRate" class="pcm-badge" role="img" hidden></span><span id="pcmDepth" class="pcm-badge" role="img" hidden></span></span>
+          <span id="codec" class="badge codec-badge"><img id="codecIcon" class="audio-badge-icon" alt="" hidden><span id="codecText">WAIT</span><span id="pcmRate" class="pcm-badge" hidden></span><span id="pcmDepth" class="pcm-badge" hidden></span></span>
         </div>
       </div>
     </div>
@@ -419,12 +414,20 @@ function renderStations(){
   });
   updateSelection();
 }
-function renderPcmBadge(selector,value,label,unit){
+function renderPcmBadge(selector,name,label){
   const badge=document.querySelector(selector);
-  badge.hidden=!value;
-  badge.dataset.value=value?String(value):"";
-  badge.textContent=badge.dataset.value;
-  badge.setAttribute("aria-label",value?`${label} ${value} ${unit}`:"");
+  if(badge.dataset.name===(name||"")&&badge.dataset.label===label)return;
+  badge.dataset.name=name||"";
+  badge.dataset.label=label;
+  badge.hidden=!label;
+  badge.textContent=label;
+  if(!name||!label)return;
+  const image=document.createElement("img");
+  image.className="audio-badge-icon";
+  image.alt=label;
+  image.onerror=()=>image.replaceWith(label);
+  image.src="/api/audio-badge?name="+encodeURIComponent(name);
+  badge.replaceChildren(image);
 }
 function updateSelection(){
   const radioSelected=!playerState.sdPlayback&&!playerState.stopped&&Boolean(playerState.stationId);
@@ -475,19 +478,18 @@ function updateSelection(){
   codecText.textContent=playerState.codec||"WAIT";
   const codecIcon=document.querySelector("#codecIcon");
   const iconType=playerState.codecIcon||"";
-  const hasPcm=playerState.sdPlayback&&(iconType==="flac"||iconType==="alac");
+  const hasPcm=playerState.sdPlayback&&Boolean(iconType);
   const sampleRate=hasPcm?playerState.sourceSampleRate:0;
   const bitDepth=hasPcm?playerState.sourceBitDepth:0;
   codecText.hidden=Boolean(sampleRate||bitDepth);
-  renderPcmBadge("#pcmRate",sampleRate?sampleRate/1000:0,"Sample rate","kHz");
-  renderPcmBadge("#pcmDepth",bitDepth,"Bit depth","bit");
+  renderPcmBadge("#pcmRate",playerState.sourceSampleRateIcon,sampleRate?`${sampleRate/1000} kHz`:"");
+  renderPcmBadge("#pcmDepth",playerState.sourceBitDepthIcon,bitDepth?`${bitDepth} bit`:"");
   if(codecIcon.dataset.type!==iconType){
     codecIcon.dataset.type=iconType;
     codecIcon.hidden=!iconType;
     codecIcon.alt=iconType.toUpperCase();
     if(iconType){
-      codecIcon.src="/api/codec-icon?codec="+encodeURIComponent(iconType);
-      codecIcon.onerror=()=>{codecIcon.hidden=true;};
+      codecIcon.src="/api/audio-badge?name=codec-"+encodeURIComponent(iconType);
     }else{
       codecIcon.removeAttribute("src");
     }
@@ -498,9 +500,15 @@ function updateSelection(){
   muteButton.setAttribute("aria-pressed",String(Boolean(playerState.muted)));
   muteButton.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
   updateVolumeControl();
+  const playLabel=view==="sd"&&playerState.sdPlayback&&!playerState.sdPaused?"Pause":"Play";
+  playButton.title=playLabel;
+  playButton.setAttribute("aria-label",playLabel);
+  const playIcon=playButton.firstElementChild;
+  playIcon.classList.toggle("icon-play",playLabel==="Play");
+  playIcon.classList.toggle("icon-pause",playLabel==="Pause");
   playButton.disabled=controlPending||(view==="sd"
-    ?Boolean(playerState.sdPlayback)||!sdStartTrack()
-    :radioSelected||!stations.length);
+    ?!playerState.sdPlayback&&(!playerState.canStartPlayback||!sdStartTrack())
+    :!playerState.canStartPlayback||!stations.length);
   stopButton.disabled=controlPending||!hasSelection;
   previousButton.disabled=controlPending||!adjacentSdTrack(-1);
   nextButton.disabled=controlPending||!adjacentSdTrack(1);
@@ -554,6 +562,7 @@ function changeVolume(value){
 function applyPlayerState(state,seekSeconds){
   syncTrackClock(state,seekSeconds);
   playerState=state;
+  if(state.sdPlaybackPath)lastSdTrack=state.sdPlaybackPath;
   renderFirmwareUpdateState(state);
   updateSelection();
   loadPlayingDirectory();
@@ -576,7 +585,8 @@ async function refreshPlayer(){
     const state=await requestJson("/api/player");
     if(version!==controlVersion)return;
     applyPlayerState(state);
-    if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
+    if(playerState.playbackNotice)message.textContent=playerState.playbackNotice;
+    else if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
     else message.textContent="";
     loadStations();
   }catch(error){message.textContent=error.message;}
@@ -593,7 +603,6 @@ async function sendControl(control,endpoint="/api/player"){
     const state=await postJson(endpoint,control);
     const seekSeconds=control.action==="seek"&&state.sdPlaybackId===control.sdPlaybackId
       ?control.seconds:undefined;
-    if(endpoint==="/api/sd/play")lastSdTrack=control.path;
     applyPlayerState(state,seekSeconds);
   }catch(error){message.textContent=error.message;}
   finally{
@@ -966,6 +975,7 @@ async function restoreSdUploadQueue(){
 restoreSdUploadQueue();
 playButton.onclick=()=>{
   if(view==="radio")sendControl({action:"play"});
+  else if(playerState.sdPlayback)sendControl({action:playerState.sdPaused?"resume":"pause"});
   else playSdTrack(sdStartTrack());
 };
 stopButton.onclick=()=>sendControl({action:"stop"});
