@@ -3,7 +3,7 @@
 A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S3 streams compatible internet-radio audio, shows playback information on its touchscreen, and sends digital I2S audio to a **WM8805 S/PDIF interface** for optical output.
 
 <p align="center">
-  <img src="docs/IMG_1864.png" alt="The completed ESP32 web radio connected to its WM8805 optical audio board" width="420">
+  <img src="docs/IMG_1861.png" alt="The completed ESP32 web radio connected to its WM8805 optical audio board" width="420">
 </p>
 <p align="center"><em>The assembled radio and optical audio interface.</em></p>
 
