@@ -507,7 +507,7 @@ function updateSelection(){
   playIcon.classList.toggle("icon-play",playLabel==="Play");
   playIcon.classList.toggle("icon-pause",playLabel==="Pause");
   playButton.disabled=controlPending||(view==="sd"
-    ?!playerState.sdPlayback&&(!playerState.canStartPlayback||!sdStartTrack())
+    ?!playerState.sdPlayback&&(!playerState.canStartPlayback||playerState.sdSelectionCleared||!sdStartTrack())
     :!playerState.canStartPlayback||!stations.length);
   stopButton.disabled=controlPending||!hasSelection;
   previousButton.disabled=controlPending||!adjacentSdTrack(-1);
@@ -562,7 +562,8 @@ function changeVolume(value){
 function applyPlayerState(state,seekSeconds){
   syncTrackClock(state,seekSeconds);
   playerState=state;
-  if(state.sdPlaybackPath)lastSdTrack=state.sdPlaybackPath;
+  if(state.sdSelectionCleared)lastSdTrack="";
+  else if(state.sdPlaybackPath)lastSdTrack=state.sdPlaybackPath;
   renderFirmwareUpdateState(state);
   updateSelection();
   loadPlayingDirectory();

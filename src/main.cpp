@@ -828,6 +828,10 @@ void requestPlayerStop() {
     radioPlaybackScreenPending = false;
     lastRadioAttempt = millis();
     streamStationName[0] = '\0';
+    if (mainShowsSd) {
+        sdPlaybackPath[0] = '\0';
+        sdPlaybackName[0] = '\0';
+    }
     finishSdPlayback("Playback stopped", false);
     playerStopPending = true;
 }
@@ -1062,7 +1066,12 @@ void drawSdPcmBadges(const SdPcmFormat& format, int x) {
     }
 }
 
+bool sdSelectionCleared() {
+    return mainShowsSd && !sdPlaybackPath[0];
+}
+
 void drawAudioInfo() {
+    if (sdSelectionCleared()) return;
     constexpr uint16_t BITRATES[] = {32, 64, 128, 160, 192, 224, 320};
     if ((!codecBadgeLocked || sdPlaybackActive) &&
         (selectedStationIndex >= 0 || sdPlaybackActive)) {
@@ -1252,6 +1261,7 @@ bool radioIsPlaying() {
 }
 
 const char* mainStationName() {
+    if (sdSelectionCleared()) return "No track selected";
     if (mainShowsSd) return trackTitle[0] ? trackTitle : sdPlaybackName;
     if (streamStationName[0]) return streamStationName;
     if (requestedStationIndex < radioStationCount) {
@@ -1261,7 +1271,8 @@ const char* mainStationName() {
 }
 
 void formatTrackCredit(char (&credit)[sizeof(artistMarquee.text)]) {
-    const char* artist = trackArtist[0] || sdPlaybackActive ? trackArtist : "Unknown";
+    const char* artist = trackArtist[0] || sdPlaybackActive || sdSelectionCleared()
+        ? trackArtist : "Unknown";
     const char* album = sdPlaybackActive ? trackAlbum : "";
     snprintf(credit, sizeof(credit), "%s%s%s", artist, *artist && *album ? " - " : "", album);
 }
@@ -1285,6 +1296,10 @@ bool playerCanStart() {
     return !playbackState.running && !playerStopPending;
 }
 
+bool mainPlayerCanStart() {
+    return playerCanStart() && (mainShowsSd ? !sdSelectionCleared() : radioStationCount > 0);
+}
+
 void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
     const int x = TRANSPORT_LEFT + index * TRANSPORT_BUTTON_STRIDE;
     display.pushImage(x + (TRANSPORT_BUTTON_WIDTH - TRANSPORT_ICON_WIDTH) / 2,
@@ -1295,7 +1310,7 @@ void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
 void updateTransportPlayButton(bool force = false) {
     if (currentScreen != SCREEN_MAIN) return;
     const lgfx::rgb565_t* icon = sdPlaybackActive && !sdPaused ? TRANSPORT_PAUSE :
-        (sdPaused || playerCanStart()) ? TRANSPORT_PLAY : TRANSPORT_PLAY_DISABLED;
+        (sdPaused || mainPlayerCanStart()) ? TRANSPORT_PLAY : TRANSPORT_PLAY_DISABLED;
     static const lgfx::rgb565_t* lastIcon = nullptr;
     if (!force && icon == lastIcon) return;
     drawTransportIcon(1, icon);
@@ -3534,6 +3549,7 @@ void sendPlayerState() {
     document["playing"] = radioIsPlaying() && !sdPaused;
     document["sdPlayback"] = sdPlaybackActive;
     document["sdPaused"] = sdPaused;
+    document["sdSelectionCleared"] = sdSelectionCleared();
     document["canStartPlayback"] = playerCanStart();
     document["sdWriteAvailable"] = canWriteSdCard();
     document["stationWriteAvailable"] = !stationImportPending && canWriteStationFlash() &&
@@ -6285,8 +6301,8 @@ void updateTouch() {
                 }
             } else if (button == 1) {
                 if (sdPlaybackActive) setSdPaused(!sdPaused);
-                else if (!playerCanStart()) return;
-                else if (mainShowsSd && sdPlaybackPath[0]) playSdFile(sdPlaybackPath);
+                else if (!mainPlayerCanStart()) return;
+                else if (mainShowsSd) playSdFile(sdPlaybackPath);
                 else if (radioStationCount) {
                     selectRadio(requestedStationIndex < radioStationCount ? requestedStationIndex : 0);
                 }
