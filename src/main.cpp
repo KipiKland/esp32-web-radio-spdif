@@ -2340,14 +2340,16 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
     filter["published_at"] = true;
     filter["draft"] = true;
     filter["prerelease"] = true;
-    filter["assets"] = true;
+    filter["assets"][0]["name"] = true;
+    filter["assets"][0]["browser_download_url"] = true;
 
     JsonDocument document;
     const DeserializationError parseError = deserializeJson(
         document, http.getStream(), DeserializationOption::Filter(filter));
     http.end();
     if (parseError) {
-        snprintf(error, errorCapacity, "Could not read the GitHub release data");
+        snprintf(error, errorCapacity,
+                 "Could not read GitHub release data: %s", parseError.c_str());
         return false;
     }
 
