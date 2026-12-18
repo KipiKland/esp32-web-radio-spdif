@@ -11,6 +11,8 @@
 namespace {
 constexpr char pcmPath[] = "/decoded-alac.wav";
 bool readFailed;
+std::atomic<bool> timeReads{false};
+std::atomic<uint32_t> readCount{0}, readMicros{0}, readBytes{0};
 constexpr char notAlac[] = "Expected an Apple Lossless track";
 uint32_t trackDuration;
 bool trackCanSeek;
@@ -35,7 +37,15 @@ bool readContainerInfo(File& input, bool caf, esp_extractor_handle_t& extractor,
     config.out_pool_size = 64 * 1024;
     config.in_ctx = &input;
     config.in_read_cb = [](void *p, uint32_t n, void *ctx) {
-        return int(static_cast<File *>(ctx)->read(static_cast<uint8_t *>(p), n));
+        const bool measure = timeReads.load(std::memory_order_relaxed);
+        const uint32_t start = measure ? micros() : 0;
+        const int got = int(static_cast<File *>(ctx)->read(static_cast<uint8_t *>(p), n));
+        if (measure && got > 0) {
+            readMicros.fetch_add(micros() - start, std::memory_order_relaxed);
+            readBytes.fetch_add(got, std::memory_order_relaxed);
+            readCount.fetch_add(1, std::memory_order_relaxed);
+        }
+        return got;
     };
     config.in_seek_cb = [](uint32_t pos, void *ctx) { return static_cast<File *>(ctx)->seek(pos) ? 0 : -1; };
     config.in_size_cb = [](void *ctx) { return uint32_t(static_cast<File *>(ctx)->size()); };
@@ -387,3 +397,8 @@ bool alacSdReadFailed() { return readFailed; }
 uint32_t alacSdDuration() { return trackDuration; }
 bool alacSdCanSeek() { return trackCanSeek; }
 SdPcmFormat alacSdPcmFormat() { return trackPcmFormat; }
+
+AlacReadStats alacReadStats() {
+    return {readCount.load(), readMicros.load(), readBytes.load()};
+}
+void setAlacTiming(bool enabled) { timeReads.store(enabled, std::memory_order_relaxed); }

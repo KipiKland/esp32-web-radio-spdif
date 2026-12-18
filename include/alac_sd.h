@@ -25,3 +25,8 @@ bool alacSdReadFailed();
 uint32_t alacSdDuration();
 bool alacSdCanSeek();
 SdPcmFormat alacSdPcmFormat();
+
+// A virtual WAV read includes decoding. Time the underlying container reads instead.
+struct AlacReadStats { uint32_t count, micros, bytes; };
+AlacReadStats alacReadStats();
+void setAlacTiming(bool enabled);

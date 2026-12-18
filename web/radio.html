@@ -43,7 +43,9 @@ button:disabled{opacity:.6}
 #maintenanceStatus:empty{display:none}
 .diagnostics-toggles{display:flex;flex-wrap:wrap;gap:.6rem 1.25rem}
 .diagnostics-toggles input{width:auto;min-height:0}
-#diagnosticsMetrics{max-width:100%;overflow:auto;padding:.85rem;border-radius:.5rem;background:var(--surface);font-size:.85rem;line-height:1.5}
+#dashboardSettings{margin-top:1rem}
+#dashboardSettings select{margin-top:.35rem}
+#dashboardSettings a{color:var(--coral);font-weight:650}
 dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
 dialog.update-modal::backdrop{background:#000b}
 dialog.update-modal h2{margin-bottom:.75rem}
@@ -78,6 +80,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   <h1>ESP32 Web Radio</h1>
   <nav class="page-tabs" aria-label="Main navigation">
     <a href="/">Radio</a><a href="/sd">SD Card</a><a href="/settings" aria-current="page">Settings</a>
+    <a href="/diagnostics" id="diagnosticsTab" hidden>Diagnostics</a>
   </nav>
 </header>
 <p>Manage your radio stations and device name. Changes are saved on the radio.</p>
@@ -103,13 +106,20 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   <p id="currentFirmware" role="status">Installed firmware: loading…</p>
   <div id="updateStatus" role="status" aria-live="polite">Checking update status…</div>
 </div>
-<div class="panel">
+<div class="panel" id="diagnostics">
   <h2>Diagnostics</h2>
   <div class="diagnostics-toggles">
-    <label><input id="webDiagnostics" type="checkbox" disabled> Diagnostics</label>
+    <label><input id="webDiagnostics" type="checkbox" disabled> Web diagnostics</label>
     <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
   </div>
-  <pre id="diagnosticsMetrics" aria-label="Live diagnostics" hidden></pre>
+  <div id="dashboardSettings" hidden>
+    <div class="diagnostics-toggles">
+      <label>Refresh interval<select id="refreshInterval"><option value="0">Auto</option><option value="1">1 second</option><option value="2">2 seconds</option><option value="5">5 seconds</option></select></label>
+      <label>History window<select id="historyWindow"><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option></select></label>
+    </div>
+    <p>These preferences apply to this browser. Monitoring slows down when the audio buffer runs low.</p>
+    <a href="/diagnostics">Open live dashboard &rarr;</a>
+  </div>
   <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
   <div class="maintenance-actions">
     <button type="button" data-maintenance="restart">Restart radio</button>
@@ -194,11 +204,17 @@ const firmwareUpdateModal=document.querySelector("#firmwareUpdateModal");
 const firmwareModalMessage=document.querySelector("#firmwareModalMessage");
 const firmwareProgress=document.querySelector("#firmwareProgress");
 const firmwareProgressText=document.querySelector("#firmwareProgressText");
-/* shared-diagnostics */
 const serialDiagnostics=document.querySelector("#serialDiagnostics");
 const webDiagnostics=document.querySelector("#webDiagnostics");
-const diagnosticsMetrics=document.querySelector("#diagnosticsMetrics");
-const refreshDiagnostics=createDiagnosticsPoll(diagnosticsMetrics,()=>!diagnosticsMetrics.hidden);
+const dashboardSettings=document.querySelector("#dashboardSettings");
+for(const [id,fallback] of [["refreshInterval","0"],["historyWindow","5"]]){
+  const select=document.getElementById(id);
+  try{select.value=localStorage.getItem(id)||fallback;}catch{select.value=fallback;}
+  select.onchange=()=>{
+    try{localStorage.setItem(id,select.value);}
+    catch{diagnosticsStatus.textContent="Browser storage unavailable.";}
+  };
+}
 const diagnosticsStatus=document.querySelector("#diagnosticsStatus");
 const maintenanceButtons=document.querySelectorAll("[data-maintenance]");
 const maintenanceStatus=document.querySelector("#maintenanceStatus");
@@ -529,9 +545,8 @@ function applyDiagnosticsSettings(result){
   serialDiagnostics.checked=result.enabled;
   webDiagnostics.checked=result.webEnabled;
   serialDiagnostics.disabled=webDiagnostics.disabled=Boolean(result.setup);
-  if(result.webEnabled&&diagnosticsMetrics.hidden)diagnosticsMetrics.textContent="Loading diagnostics";
-  diagnosticsMetrics.hidden=!result.webEnabled;
-  refreshDiagnostics();
+  dashboardSettings.hidden=!result.webEnabled;
+  document.querySelector("#diagnosticsTab").hidden=!result.webEnabled;
 }
 async function loadDiagnostics(){
   const response=await fetch("/api/diagnostics",{cache:"no-store"});

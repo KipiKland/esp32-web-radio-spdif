@@ -1,0 +1,575 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#26292d">
+<title>Diagnostics | ESP32 Web Radio</title>
+<style>
+/* shared-tabs */
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{--green:#67dfb2;--amber:#ffbd6a;--red:#ff6579;--blue:#77c5ff;--violet:#bc9fff;--soft:#a3aab2;--bg:#191c1f;font-variant-numeric:tabular-nums}
+body{max-width:1232px;margin:auto;padding:24px clamp(14px,3vw,34px) 64px}
+.page-header{padding-bottom:20px;border-bottom:1px solid #ffffff16;margin-bottom:26px}
+a{color:var(--coral)}
+h2,h3,p,dl,dd{margin:0}
+h2{font-size:clamp(1.6rem,4vw,2.1rem);line-height:1.15;letter-spacing:-.04em}
+h3,summary{font-weight:650;font-size:1rem;letter-spacing:-.015em}
+button,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--surface);border-radius:10px;min-height:38px;padding:8px 13px;font-size:.83rem;font-weight:600;cursor:pointer;touch-action:manipulation}
+button:hover,select:hover{border-color:var(--soft)}
+button:focus-visible,select:focus-visible,canvas:focus-visible,summary:focus-visible{outline:2px solid var(--coral);outline-offset:3px}
+button:disabled{opacity:.45;cursor:default}
+svg{display:block}
+button svg{width:16px;height:16px;display:inline-block;vertical-align:-3px;margin-right:7px}
+.flex,.actions,.head,.chips,.range,.key,.stat,.row,dt{display:flex;align-items:center;gap:9px}
+.head,.row{justify-content:space-between}
+.head,.actions,.chips,.key{flex-wrap:wrap}
+.head{gap:14px}
+.subtitle,small,.empty,.hint{color:var(--soft);font-size:.8rem;line-height:1.45}
+.subtitle{margin-top:8px}
+.status{color:var(--green);font-size:.82rem;font-weight:650;display:inline-flex;align-items:center;gap:9px;margin-right:6px}
+.status:before,.dot{content:"";display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;flex:none}
+.status:before{box-shadow:0 0 0 4px color-mix(in srgb,currentColor 11%,transparent)}
+#notice{margin:18px 0 0;padding:14px 16px;background:#392f26;color:var(--amber);border-radius:12px;font-size:.9rem}
+#overview,.charts,.resources,.output{display:grid;gap:16px;margin-top:18px}
+#overview{grid-template-columns:1.4fr .82fr 1fr;margin-top:22px}
+.charts,.output{grid-template-columns:repeat(2,minmax(0,1fr))}
+.resources{grid-template-columns:repeat(3,minmax(0,1fr))}
+article,details{min-width:0;border-radius:18px;background:var(--bg);border:1px solid #ffffff0c;padding:20px;box-shadow:0 3px 7px #0000000a}
+article h3{display:flex;align-items:center;gap:9px}
+article h3 svg{color:var(--soft);width:18px;height:18px}
+.label,.chip,.tag,.section{font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--soft)}
+.chip,.tag{font-size:.67rem;border-radius:6px;padding:5px 8px;background:#ffffff0c;letter-spacing:.05em;color:#dae0e5}
+.tag{background:#67dfb214;color:var(--green)}
+#playback{background:radial-gradient(ellipse at top left,#ff8c8111,transparent 75%),var(--bg);display:flex;flex-direction:column;justify-content:space-between;gap:14px}
+#track{display:flex;gap:16px;align-items:center}
+#cover{position:relative;width:clamp(76px,8vw,104px);aspect-ratio:1;flex:none;border-radius:13px;overflow:hidden;background:linear-gradient(145deg,#fd5368,#ffb294);display:grid;place-items:center}
+#cover:before{content:"";width:82%;height:82%;border-radius:50%;background:radial-gradient(circle,#242424 0 4%,#ff9b83 5% 21%,transparent 22%),repeating-radial-gradient(#262329 0 2px,#3b3539 2px 3px);box-shadow:1px 4px 8px #522a3870}
+#cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)}
+#track>div+div{min-width:0}
+#title{font-weight:700;font-size:1.16rem;letter-spacing:-.024em;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
+#artist,#album{font-size:.83rem;color:var(--muted);margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#album{color:var(--soft);font-size:.77rem}
+.chip{text-transform:none}.chips{gap:6px}.chip:first-child{color:var(--coral);background:#ff939012}
+.progress{height:6px;background:#393e44;border-radius:20px;overflow:hidden;margin:7px 0}
+.progress i{display:block;width:0;height:100%;border-radius:20px;background:var(--tint,var(--coral));transition:width .55s}
+.dials{display:flex;justify-content:space-evenly;align-items:center;gap:10px;margin:13px 0}
+.dial{position:relative;max-width:122px;width:100%;color:var(--tint)}
+.dial svg{width:100%;transform:rotate(-90deg);overflow:visible}
+.dial circle{fill:none;stroke-width:8;stroke-linecap:round}
+.dial .base{stroke:#30363b}
+.arc{stroke:currentColor;stroke-dasharray:100;stroke-dashoffset:100;transition:stroke-dashoffset .6s,stroke .6s}
+.dial>div{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
+.dial b{font-size:clamp(1.1rem,2.1vw,1.65rem);color:var(--ink);letter-spacing:-.04em}
+.dial small{font-size:.7rem}
+.gauges{display:flex;flex-direction:column;justify-content:space-between}
+.gauges>small{text-align:center}
+#reserve{font-weight:650;font-size:.77rem}
+#history{margin-top:30px}
+.section{margin:30px 0 0}
+.range{gap:3px;border-radius:12px;background:var(--bg);padding:4px}
+.range button{border:0;background:transparent;color:var(--soft);padding:5px 13px;min-height:32px}
+.range button[aria-pressed=true]{background:#414348;color:var(--ink);box-shadow:0 1px 4px #0002}
+.chart{position:relative}
+.key{gap:6px 16px;margin:10px 0 6px}
+.key button{border:none;min-height:32px;display:flex;align-items:center;gap:6px;padding:0;background:none;font-weight:500;color:var(--muted)}
+.key b{color:var(--ink)}
+.key button[aria-pressed=false]{opacity:.5;text-decoration:line-through}
+.plot{position:relative}
+canvas{width:100%;height:164px;display:block;touch-action:pan-y}
+.tooltip{position:absolute;top:0;background:#30353b;border:1px solid #ffffff26;box-shadow:0 5px 16px #0004;border-radius:9px;padding:8px 11px;font-size:.75rem;white-space:pre-line;line-height:1.6;pointer-events:none}
+.stats{margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:.73rem;line-height:1.5;color:var(--soft)}
+.stat{display:grid;grid-template-columns:1.3fr repeat(3,1fr);gap:4px}
+.stat span:not(:first-child){text-align:right}
+.stat span{overflow-wrap:anywhere}
+.stat+.stat{color:#e0e2e5;margin-top:3px}
+dl{font-size:.82rem;line-height:1.4;margin-top:14px}
+dl .row{align-items:baseline;padding:7px 0;border-bottom:1px solid #ffffff0b}
+dl .row:last-child{border:0}
+dt{flex:none;color:var(--soft)}
+dd{text-align:right;overflow-wrap:anywhere;font-weight:550}
+.meter{margin-top:19px;font-size:.84rem}
+.meter b{color:var(--tint)}
+.meter .progress{height:8px;margin:8px 0}
+#sdUsage{display:flex;gap:16px;align-items:center;margin:15px 0}
+#sdUsage .dial{max-width:85px}
+#sdUsage b{font-size:1.05rem}
+#capacity{font-size:.87rem;line-height:1.75}
+#signal{margin:15px 0;display:flex;align-items:center;justify-content:space-between;color:var(--soft);font-size:.8rem;gap:4px}
+#signal span{color:var(--ink);padding:6px 8px;border-radius:7px;background:var(--surface)}
+#signal i{flex:1;height:1px;background:var(--line)}
+#signal i:after{content:"";display:block;width:5px;height:5px;border-radius:100%;background:var(--green);margin:-2px auto}
+#signal.off i:after{background:var(--soft)}
+#events,details{margin-top:16px}
+#log{max-height:325px;overflow:auto;margin-top:12px}
+.entry{display:grid;grid-template-columns:76px 75px minmax(0,1fr);gap:8px;font-size:.81rem;align-items:baseline;border-top:1px solid var(--line);padding:10px 0;overflow-wrap:anywhere}
+.entry time{color:var(--soft)}
+.entry strong{font-size:.73rem}
+summary{cursor:pointer}
+#playlist{font-size:.84rem;overflow-wrap:anywhere;white-space:pre-wrap;color:var(--muted);line-height:1.7;margin-top:15px}
+footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
+@media(max-width:1000px){#overview,.resources{grid-template-columns:repeat(2,minmax(0,1fr))}#playback,#cardPanel{grid-column:1/-1}#playback{display:grid;grid-template-columns:1.2fr 1fr;align-items:center}#playback>.row{grid-column:1/-1}#track{grid-row:2/4}#cardPanel dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 20px}}
+@media(max-width:780px){.charts,.output{grid-template-columns:minmax(0,1fr)}article,details{padding:16px}body{padding-top:16px}.page-header{margin-bottom:20px}.stat{font-size:.71rem}}
+@media(max-width:590px){.resources,#cardPanel dl{grid-template-columns:minmax(0,1fr)}#playback{display:flex;align-items:stretch}#overview{grid-template-columns:1fr 1.18fr;gap:10px}.gauges{padding:12px;gap:4px}.gauges h3{font-size:.87rem}.gauges .row{flex-wrap:wrap;gap:3px}.dials{gap:5px;margin:8px 0}.dial{max-width:90px}.dial b{font-size:1rem}.dial small{font-size:.62rem}.gauges>small{font-size:.7rem}#cpu .dial b{font-size:clamp(.7rem,3.2vw,1rem)}.actions{gap:6px}button,select{padding:8px 10px}.entry{grid-template-columns:72px auto}.entry>span{grid-column:1/-1}.section,#history{margin-top:24px}.charts,.resources,.output{gap:12px;margin-top:12px}}
+@media(max-width:365px){#overview{grid-template-columns:minmax(0,1fr)}.dial{max-width:108px}#cpu .dial b{font-size:1rem}button,select{font-size:.76rem}.stat{font-size:.66rem}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header class="page-header"><h1>ESP32 Web Radio</h1>
+<nav class="page-tabs" aria-label="Main navigation">
+<a href="/">Radio</a><a href="/sd">SD Card</a><a href="/settings">Settings</a><a aria-current="page" href="/diagnostics">Diagnostics</a>
+</nav></header>
+<main>
+<div class="head"><div><h2>System diagnostics</h2><p class="subtitle" id="meta">ESP32-S3</p></div>
+<div class="actions"><span class="status" id="live" role="status">Connecting</span>
+<button id="pause" aria-label="Pause monitoring"><svg viewBox="0 0 16 16" fill="currentColor"><path id="pauseIcon" d="M3 2h4v12H3zm6 0h4v12H9z"/></svg><span id="pauseText">Pause</span></button>
+<button id="export" disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 2v11m-5-5 5 5 5-5M3 13v4h14v-4"/></svg>Export CSV</button></div></div>
+<div id="notice" role="alert" hidden></div>
+<div id="dashboard">
+<section id="overview" aria-label="Current playback">
+<article id="playback">
+<div class="row"><span class="label" id="source">Audio playback</span><span class="tag" id="state">Waiting</span></div>
+<div id="track"><div id="cover"></div><div><div id="title">Waiting for audio</div><p id="artist"></p><p id="album"></p></div></div>
+<div class="chips" id="chips"></div><div id="position"><div class="progress"><i id="progress"></i></div><div class="row"><small id="elapsed"></small><small id="duration"></small></div></div>
+</article>
+<article class="gauges"><div class="row"><h3>Input buffer</h3><span id="reserve"></span></div><div class="dials" id="bufferDial"></div><small id="bufferSize">Waiting for playback</small></article>
+<article class="gauges" id="cpu"><h3>Processor</h3><div class="dials" id="cpuDials"></div><small>ESP32-S3 &middot; Dual core</small></article>
+</section>
+<div class="head" id="history"><h3>Performance history</h3><div class="range" aria-label="History window"><button data-min="1">1 min</button><button data-min="5">5 min</button><button data-min="15">15 min</button></div></div>
+<div class="charts" id="charts"></div>
+<div class="section">Device resources</div>
+<section class="resources">
+<article><h3>Memory</h3><div id="ramMeters"></div><dl id="ramInfo"></dl></article>
+<article><h3>Flash storage</h3><div id="flashMeters"></div><dl id="flashInfo"></dl></article>
+<article id="cardPanel"><div class="row"><h3>SD card</h3><span class="tag" id="cardState">Checking</span></div>
+<div id="sdUsage"><div id="sdDial"></div><div id="capacity"></div></div><dl id="cardInfo"></dl></article>
+</section>
+<section class="output">
+<article><div class="row"><h3>Digital audio path</h3><span class="tag" id="i2s"></span></div>
+<div id="signal"><span id="input">Input</span><i></i><span>Decoder</span><i></i><span>I²S</span><i></i><span>WM8805</span></div>
+<dl id="audioInfo"></dl><p class="hint">Configured optical output. Receiver lock is not measured.</p></article>
+<article><h3>Network &amp; clock</h3><dl id="network"></dl></article>
+</section>
+<article id="events"><div class="head"><h3>Event log</h3><div class="actions"><select id="severity" aria-label="Filter events"><option value="">All events</option><option>Info</option><option>Warning</option><option>Error</option></select><button id="clear">Clear</button><button id="exportLog">Export log</button></div></div>
+<div id="log"></div></article>
+<details><summary>Playlist diagnostics &middot; M3U / XSPF</summary><div id="playlist"></div></details>
+<footer>Measurements and events stay in this tab for up to 15 minutes. Pause stops monitoring only. Tap a chart for values or select a legend item to hide a curve. <a href="/settings#diagnostics">Monitoring settings</a></footer>
+</div>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const colors={green:"#67dfb2",amber:"#ffbd6a",red:"#ff6579",blue:"#77c5ff",violet:"#bc9fff",coral:"#ff9390",soft:"#a3aab2"};
+const finite=Number.isFinite, dash="—";
+const show=(id,text)=>{$(id).textContent=text??dash};
+function element(tag,text,cls){
+  const node=document.createElement(tag);
+  if(text!=null)node.textContent=text;
+  if(cls)node.className=cls;
+  return node;
+}
+function pref(key,allowed,fallback){
+  try{
+    const value=Number(localStorage.getItem(key));
+    return allowed.includes(value)?value:fallback;
+  }catch{return fallback;}
+}
+function clock(sec){
+  if(!finite(sec))return dash;
+  sec=Math.max(0,Math.floor(sec));
+  const pad=n=>String(n).padStart(2,"0");
+  return (sec>=3600?Math.floor(sec/3600)+":":"")+pad(Math.floor(sec/60)%60)+":"+pad(sec%60);
+}
+function size(kib){
+  if(!finite(kib))return dash;
+  return kib>=1048576?(kib/1048576).toFixed(2)+" GiB":kib>=1024?(kib/1024).toFixed(1)+" MiB":Math.round(kib)+" KiB";
+}
+const pct=(n,d)=>finite(n)&&d?Math.min(100,Math.max(0,100*n/d)):null;
+const rate=n=>n?+(n/1000).toFixed(3)+" kHz":dash;
+const fmt=(v,u="")=>finite(v)?+(v.toFixed(v>=100?0:1))+u:dash;
+const warn=v=>!finite(v)?colors.soft:v>=95?colors.red:v>=80?colors.amber:colors.green;
+const delta=(x,y)=>(x-y)>>>0;
+const tag=(id,text,color)=>{show(id,text);$(id).style.color=color;$(id).style.background=color+"14";};
+function dial(container,label){
+  const d=element("div",null,"dial");
+  d.innerHTML='<svg viewBox="0 0 110 110" aria-hidden="true"><circle class="base" cx="55" cy="55" r="48"/><circle class="arc" cx="55" cy="55" r="48" pathLength="100"/></svg><div><b>—</b><small></small></div>';
+  $(container).append(d);
+  d.querySelector("small").textContent=label;
+  return (v,color)=>{
+    d.style.setProperty("--tint",color);
+    d.querySelector(".arc").style.strokeDashoffset=100-(v||0);
+    d.querySelector("b").textContent=finite(v)?Math.round(v)+"%":dash;
+  };
+}
+const bufferDial=dial("bufferDial","Filled"),cpu0=dial("cpuDials","Core 0"),cpu1=dial("cpuDials","Core 1"),sdDial=dial("sdDial","Used");
+function meter(container,label,tint){
+  const box=element("div",null,"meter");
+  box.innerHTML='<div class="row"><span></span><b></b></div><div class="progress"><i></i></div><small></small>';
+  box.querySelector("span").textContent=label;
+  $(container).append(box);
+  return (used,total)=>{
+    const v=pct(used,total);
+    box.style.setProperty("--tint",v>=90?warn(v):tint);
+    box.querySelector("b").textContent=fmt(v,"%");
+    box.querySelector("i").style.width=(v||0)+"%";
+    box.querySelector("small").textContent=finite(v)?size(used)+" / "+size(total):"Waiting for an idle reading";
+  };
+}
+const ram=meter("ramMeters","Internal RAM",colors.violet),ps=meter("ramMeters","PSRAM",colors.blue),
+      flash=meter("flashMeters","Firmware slot",colors.coral),fs=meter("flashMeters","LittleFS",colors.amber);
+function list(id,data){
+  $(id).replaceChildren(...Object.entries(data).map(([label,value])=>{
+    const row=element("div",null,"row");
+    row.append(element("dt",label),element("dd",value??dash));
+    return row;
+  }));
+}
+
+let samples=[],events=[],previous=null,sequence=0,coverUrl="",historyMinutes=pref("historyWindow",[1,5,15],5);
+let paused=false,stopped=false,timer,controller,interval=2,gap=true;
+function derive(d,old,t){
+  const s={...d,t,gap,buffer:pct(d.filled,d.capacity),ramUsed:pct(d.ram-d.free,d.ram),psUsed:pct(d.psram-d.psFree,d.psram)};
+  const dt=old?delta(d.ms,old.ms)/1000:0;
+  const continuous=old&&!gap&&dt>0&&dt<15&&d.playing&&old.playing&&
+    d.track===old.track&&d.station===old.station&&d.sd===old.sd&&d.codec===old.codec&&
+    (!d.sd||Math.abs(d.elapsed-old.elapsed-dt)<3);
+  if(continuous){
+    s.input=delta(d.inBytes,old.inBytes)/dt/1024;
+    s.consumption=delta(d.outBytes,old.outBytes)/dt/1024;
+    if(d.sd){
+      const reads=delta(d.reads,old.reads);
+      s.readSpeed=delta(d.readBytes,old.readBytes)/dt/1024;
+      if(reads)s.latency=delta(d.readUs,old.readUs)/reads/1000;
+    }
+  }
+  // ALAC feeds a virtual PCM stream. Its compressed file rate is not a
+  // valid denominator for the input ring. Use measured ring consumption.
+  if(d.playing&&finite(s.buffer)&&!d.tail){
+    const bytesPerSecond=d.sd?s.consumption*1024:d.bitrate/8||s.consumption*1024;
+    if(bytesPerSecond>0)s.reserve=d.filled/bytesPerSecond;
+    const critical=finite(s.reserve)?s.reserve<(d.sd ? 0.25 : 1):s.buffer<10;
+    const low=finite(s.reserve)?s.reserve<(d.sd?1:3):s.buffer<25;
+    s.level=critical?"critical":low?"low":"normal";
+  }
+  s.dmaMark=old&&d.dma>old.dma;
+  return s;
+}
+function playback(s){
+  const active=s.playing||s.paused;
+  show("meta","ESP32-S3  ·  v"+s.version+"  ·  Uptime "+clock(s.uptime));
+  show("source",s.sd?"SD playback":"Web radio");
+  tag("state",s.status,s.playing?colors.green:s.paused?colors.amber:colors.soft);
+  show("title",active?s.title||s.name:"No active playback");
+  show("artist",active?s.artist||(!s.sd&&s.title?s.name:""):s.name);
+  show("album",s.sd?s.album:"");
+  const url=active&&s.cover!=null?(s.sd?"/api/sd/artwork?v="+s.cover:"/api/icon?id="+s.station+"&v="+s.cover):"";
+  if(coverUrl!==url&&(!url||s.level!=="critical")){
+    coverUrl=url;$("cover").replaceChildren();
+    if(url){
+      const img=element("img");img.alt="";img.onerror=()=>img.remove();img.src=url;$("cover").append(img);
+    }
+  }
+  const badges=[s.codec,s.bits?s.bits+" bit":"",s.rate?rate(s.rate):"",s.bitrate&&s.codec!=="ALAC"?Math.round(s.bitrate/1000)+" kb/s":""];
+  $("chips").replaceChildren(...badges.filter(Boolean).map(v=>element("span",v,"chip")));
+  $("progress").parentElement.hidden=!s.sd;
+  $("progress").style.width=(pct(s.elapsed,s.duration)||0)+"%";
+  show("elapsed",s.sd?clock(s.elapsed):s.muted?"Muted":"Volume "+s.volume+" / "+s.steps);
+  show("duration",s.sd?clock(s.duration||null):"S/PDIF optical");
+  const color=s.level==="critical"?colors.red:s.level==="low"?colors.amber:active?colors.green:colors.soft;
+  bufferDial(s.buffer,color);
+  show("reserve",s.tail?"Fully buffered":finite(s.reserve)?"~"+fmt(s.reserve," s"):s.level==="critical"?"Critical":s.level==="low"?"Low":"");
+  $("reserve").style.color=color;
+  show("bufferSize",s.capacity?size(s.filled/1024)+" / "+size(s.capacity/1024):"Waiting for playback");
+  cpu0(s.cpu0,s.cpu0>=80?warn(s.cpu0):colors.blue);
+  cpu1(s.cpu1,s.cpu1>=80?warn(s.cpu1):colors.violet);
+}
+function resources(s){
+  ram(s.ram-s.free,s.ram);ps(s.psram-s.psFree,s.psram);
+  flash(s.image,s.slot);fs(s.fsUsed,s.fs);
+  list("ramInfo",{"Min. free RAM":size(s.minFree),"Min. free PSRAM":size(s.minPs)});
+  list("flashInfo",{"Physical flash":size(s.flash),"Space readings":s.image==null?"Waiting for idle":s.playing||s.paused?"Cached":"At idle"});
+  const card=s.total>0;
+  tag("cardState",s.card,s.card==="error"?colors.red:card?colors.green:colors.soft);
+  $("sdUsage").hidden=!card;
+  sdDial(pct(s.used,s.total),colors.coral);
+  $("capacity").replaceChildren(element("div",size(s.used/1024)+" used"),element("div",size((s.total-s.used)/1024)+" free"));
+  list("cardInfo",{...(card?{"Capacity":size(s.cardSize/1024),"SPI bus":s.spi+" MHz","Indexed folders":s.folders+" / "+s.limit,"SD reads":fmt(s.readSpeed," KiB/s"),"Mean read time":finite(s.latency)&&s.latency<1?Math.round(s.latency*1000)+" \u00b5s":fmt(s.latency," ms"),"Generation":s.generation}:{}),"Errors / mount attempts":s.errors+" / "+s.attempts,"Last event":s.cardEvent});
+  const ok=s.i2s==="Ready";
+  tag("i2s","I²S "+s.i2s,ok?colors.green:colors.red);
+  show("input",s.sd?"SD":"Radio");$("signal").classList.toggle("off",!s.playing||!ok);
+  list("audioInfo",{"Volume":s.muted?"Muted":s.volume+" / "+s.steps,"Source":rate(s.rate)+(s.bits?" · "+s.bits+" bit":""),"S/PDIF output":ok?rate(s.output):dash,
+    "Master clock":!s.mclk?"Disabled":s.output&&ok?+(s.output*256/1e6).toFixed(6)+" MHz · 256 × Fs":dash,
+    "Rate conversion":s.rate&&s.output&&ok?s.rate===s.output?"Same rate":"Different rates":dash,
+    "Input underruns":s.underruns,"DMA recoveries":s.dma,"Last recovery":s.dma?clock(s.uptime-s.dmaTime)+" ago":"None"});
+  list("network",{"Wi-Fi":s.wifi,"Signal strength":fmt(s.rssi," dBm"),"Device IP":s.ip,
+    "NTP":s.ntp?"Synchronized":"Waiting for sync","Last sync":s.ntp?new Date(s.ntp*1000).toLocaleString():dash,
+    "NTP server":s.server,"Peer IP":s.peer,"Uptime":clock(s.uptime)});
+  show("playlist",s.playlist||s.stream?[s.playlist,"Attempt "+s.attempt+" · "+s.result,s.stream,...(s.prior||[]).map(row=>row.join(" · "))].filter(Boolean).join("\n"):"No playlist attempt recorded.");
+}
+
+const charts=[];
+function series(field,title,color,unit="%"){return {field,title,color,unit,visible:true};}
+function chart(title,lines){
+  const card=element("article",null,"chart");
+  const key=element("div",null,"key"),plot=element("div",null,"plot"),canvas=element("canvas"),tip=element("div",null,"tooltip"),stats=element("div",null,"stats");
+  canvas.tabIndex=0;canvas.setAttribute("aria-label",title+" history. Use arrow keys to inspect samples.");
+  tip.hidden=true;
+  plot.append(canvas,tip);card.append(element("h3",title),key,plot,stats);$("charts").append(card);
+  let data=[],cursor=null,left=34,right=0,start=0,end=0;
+  const x=t=>left+(t-start)/(end-start)*(right-left);
+  for(const l of lines){
+    const b=element("button"),dot=element("span",null,"dot");
+    dot.style.color=l.color;
+    l.value=element("b",dash);b.append(dot,l.title,l.value);
+    b.setAttribute("aria-pressed","true");key.append(b);
+    b.onclick=()=>{
+      if(l.visible&&lines.filter(a=>a.visible).length===1)return;
+      l.visible=!l.visible;b.setAttribute("aria-pressed",String(l.visible));draw();
+    };
+  }
+  function draw(){
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    if(!w||!h)return;
+    const scale=Math.min(2,devicePixelRatio||1);
+    canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
+    const c=canvas.getContext("2d");c.scale(scale,scale);
+    const top=12,bottom=h-24;
+    end=data.at(-1)?.t||Date.now();start=end-historyMinutes*60000;
+    const dual=lines[1].unit!==lines[0].unit;
+    left=lines[0].unit==="%"?32:44;
+    right=w-(dual?46:10);
+    const maxFor=l=>{
+      if(l.unit==="%")return 100;
+      let max=1;
+      for(const row of data)if(finite(row[l.field]))max=Math.max(max,row[l.field]);
+      const step=10**Math.floor(Math.log10(max));
+      return Math.ceil(max/step)*step;
+    };
+    const maxima=lines.map(maxFor);
+    if(!dual)maxima.fill(Math.max(...maxima));
+    const y=(v,i)=>bottom-(bottom-top)*v/maxima[i];
+    c.font="11px system-ui";c.lineWidth=1;c.textBaseline="middle";
+    for(let k=0;k<=4;k++){
+      const pos=bottom-(bottom-top)*k/4;
+      c.strokeStyle="#ffffff14";c.beginPath();c.moveTo(left,pos);c.lineTo(right,pos);c.stroke();
+      c.textAlign="right";c.fillStyle="#a3aab2";
+      c.fillText(fmt(k*maxima[0]/4,lines[0].unit==="%"?"%":""),left-6,pos);
+      if(dual&&lines[1].visible){
+        c.textAlign="left";c.fillStyle=lines[1].color;
+        c.fillText(fmt(k*maxima[1]/4,"s"),right+5,pos);
+      }
+    }
+    c.fillStyle="#a3aab2";
+    const ticks=w<340?2:4;
+    for(let i=0;i<=ticks;i++){
+      const sec=(ticks-i)*historyMinutes*60/ticks;
+      c.textAlign=i===0?"left":i===ticks?"right":"center";
+      c.fillText(!sec?"Now":sec%60?"−"+sec+"s":"−"+sec/60+"m",left+(right-left)*i/ticks,h-7);
+    }
+    let any=false;
+    for(const [i,l] of lines.entries()){
+      if(!l.visible)continue;
+      const gradient=c.createLinearGradient(0,top,0,bottom);
+      gradient.addColorStop(0,l.color+"35");gradient.addColorStop(1,l.color+"00");
+      let points=[];
+      function flush(){
+        if(!points.length)return;
+        any=true;
+        c.beginPath();c.moveTo(...points[0]);
+        for(const p of points)c.lineTo(...p);
+        c.lineWidth=2;c.strokeStyle=l.color;c.lineJoin="round";c.stroke();
+        const last=points.at(-1);
+        c.lineTo(last[0],bottom);c.lineTo(points[0][0],bottom);c.closePath();c.fillStyle=gradient;c.fill();
+        c.beginPath();c.arc(...last,3,0,Math.PI*2);c.fillStyle=l.color;c.fill();points=[];
+      }
+      for(const row of data){
+        if(row.gap||!finite(row[l.field]))flush();
+        if(finite(row[l.field]))points.push([x(row.t),y(row[l.field],i)]);
+      }
+      flush();
+    }
+    if(!any){
+      c.textAlign="center";c.fillStyle="#bdc4cc";
+      c.fillText(data.length<2?"Collecting samples…":"No active readings",(left+right)/2,h/2);
+    }
+    c.lineWidth=1;c.setLineDash([3,4]);
+    for(const row of data)if(row.dmaMark){
+      const mark=x(row.t);c.strokeStyle=colors.red;c.beginPath();c.moveTo(mark,top);c.lineTo(mark,bottom);c.stroke();
+      c.fillStyle=colors.red;c.fillRect(mark-3,top-2,6,6);
+    }
+    const focus=data[cursor];tip.hidden=!focus;
+    if(focus){
+      const px=x(focus.t);c.strokeStyle="#ffffff99";c.beginPath();c.moveTo(px,top);c.lineTo(px,bottom);c.stroke();
+      tip.textContent=[new Date(focus.t).toLocaleTimeString(),...lines.filter(l=>l.visible).map(l=>l.title+"  "+fmt(focus[l.field],l.unit)),focus.dmaMark?"DMA recovery":""].filter(Boolean).join("\n");
+      tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,px+12+tip.offsetWidth>w?px-tip.offsetWidth-12:px+12))+"px";
+    }
+  }
+  function stat(values){
+    const row=element("div",null,"stat");
+    row.append(...values.map(v=>element("span",v)));return row;
+  }
+  function update(rows){
+    if(cursor!=null&&rows.length)cursor=rows.indexOf(data[cursor]);
+    if(cursor<0)cursor=null;
+    data=rows;
+    stats.replaceChildren(stat(["Series","Min","Average","Max"]));
+    for(const l of lines){
+      l.value.textContent=fmt(data.at(-1)?.[l.field],l.unit);
+      const v=data.map(d=>d[l.field]).filter(finite);
+      const figures=v.length?[Math.min(...v),v.reduce((a,b)=>a+b,0)/v.length,Math.max(...v)]:[null,null,null];
+      stats.append(stat([l.title,...figures.map(n=>fmt(n,l.unit))]));
+    }
+    draw();
+  }
+  function inspect(e){
+    if(!data.length)return;
+    const at=start+(e.clientX-canvas.getBoundingClientRect().left-left)/(right-left)*(end-start);
+    cursor=0;
+    for(let i=1;i<data.length;i++)if(Math.abs(data[i].t-at)<Math.abs(data[cursor].t-at))cursor=i;
+    draw();
+  }
+  canvas.onpointerdown=inspect;
+  canvas.onpointermove=e=>{if(e.pointerType==="mouse"||e.buttons)inspect(e);};
+  canvas.onpointerleave=e=>{if(e.pointerType==="mouse"){cursor=null;draw();}};
+  canvas.onblur=()=>{cursor=null;draw();};
+  canvas.onkeydown=e=>{
+    if(e.key==="Escape"){cursor=null;draw();return;}
+    if(!data.length||!["ArrowLeft","ArrowRight"].includes(e.key))return;
+    e.preventDefault();cursor=Math.min(data.length-1,Math.max(0,(cursor??data.length-1)+(e.key==="ArrowLeft"?-1:1)));draw();
+  };
+  new ResizeObserver(draw).observe(plot);
+  charts.push(update);
+}
+chart("Audio buffer",[series("buffer","Filled",colors.green),series("reserve","Reserve",colors.amber," s")]);
+chart("Processor load",[series("cpu0","Core 0",colors.blue),series("cpu1","Core 1",colors.violet)]);
+chart("Memory usage",[series("ramUsed","RAM",colors.violet),series("psUsed","PSRAM",colors.blue)]);
+chart("Audio throughput",[series("input","Input",colors.green," KiB/s"),series("consumption","Consumed",colors.coral," KiB/s")]);
+function historyRows(){return samples.filter(s=>s.t>=samples.at(-1).t-historyMinutes*60000);}
+function refreshCharts(){
+  const rows=historyRows();
+  for(const update of charts)update(rows);
+  for(const b of document.querySelectorAll("[data-min]"))b.setAttribute("aria-pressed",String(+b.dataset.min===historyMinutes));
+}
+for(const b of document.querySelectorAll("[data-min]"))b.onclick=()=>{
+  historyMinutes=+b.dataset.min;
+  try{localStorage.setItem("historyWindow",historyMinutes);}catch{}
+  refreshCharts();
+};
+function log(t,text,level){
+  const msg=text.trim();
+  if(!msg)return;
+  level??=/fail|error|invalid|unable|corrupt/i.test(msg)?"Error":/warning|timeout|removed|retry|underrun|recovery/i.test(msg)?"Warning":"Info";
+  events.push({t,text:msg,level});
+}
+function renderLog(){
+  const filtered=events.filter(e=>!$("severity").value||e.level===$("severity").value);
+  $("exportLog").disabled=!filtered.length;
+  $("clear").disabled=!events.length;
+  $("log").replaceChildren(...filtered.slice().reverse().map(e=>{
+    const row=element("div",null,"entry"),badge=element("strong",e.level);
+    badge.style.color=e.level==="Error"?colors.red:e.level==="Warning"?colors.amber:colors.blue;
+    row.append(element("time",new Date(e.t).toLocaleTimeString([],{hour12:false})),badge,element("span",e.text));return row;
+  }));
+  if(!filtered.length)$("log").append(element("p","No matching events in this session.","empty"));
+}
+$("severity").onchange=renderLog;
+$("clear").onclick=()=>{events=[];renderLog();};
+function exportCsv(name,rows){
+  const quote=v=>{
+    let text=String(v??"");
+    if(typeof v==="string"&&/^\s*[=+@-]/.test(text))text="'"+text;
+    return '"'+text.replaceAll('"','""')+'"';
+  };
+  const url=URL.createObjectURL(new Blob([rows.map(row=>row.map(quote).join(",")).join("\r\n")],{type:"text/csv;charset=utf-8"}));
+  const a=element("a");a.href=url;a.download=name+"-"+Date.now()+".csv";a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+$("exportLog").onclick=()=>exportCsv("radio-events",[["time","level","event"],...events.filter(e=>!$("severity").value||e.level===$("severity").value).map(e=>[new Date(e.t).toISOString(),e.level,e.text])]);
+$("export").onclick=()=>{
+  const fields=["uptime","status","name","codec","rate","bits","output","buffer","reserve","filled","capacity","cpu0","cpu1","ramUsed","psUsed","input","consumption","readSpeed","latency","dma","underruns","rssi","card","errors","attempts"];
+  exportCsv("radio-metrics",[["time","uptime_s","status","source","codec","source_Hz","bits","output_Hz","buffer_pct","reserve_s","filled_bytes","capacity_bytes","core0_pct","core1_pct","ram_pct","psram_pct","input_KiB_s","consumed_KiB_s","sd_KiB_s","mean_read_ms","dma_recoveries","input_underruns","wifi_dBm","sd_status","sd_errors","mount_attempts"],...historyRows().map(s=>[new Date(s.t).toISOString(),...fields.map(k=>s[k])])]);
+};
+
+function accept(d,now=Date.now()){
+  if(previous&&(d.uptime<previous.uptime||d.seq<sequence)){
+    previous=null;sequence=0;gap=true;samples=[];events=[];log(now,"Device session restarted");
+  }
+  const s=derive(d,previous,now);
+  if(sequence&&d.seq-sequence>d.events.length)log(now,"Some device events expired between samples","Warning");
+  for(const [stamp,message] of d.events){
+    const age=delta(d.ms,stamp);
+    if(age<900000)log(now-age,message);
+  }
+  sequence=d.seq;
+  if(s.dmaMark)log(now,"DMA recovery · "+s.dma+" total","Warning");
+  if(previous&&s.underruns>previous.underruns)log(now,"Input buffer underrun · "+s.underruns+" total","Warning");
+  if(s.level&&s.level!==previous?.level){
+    if(s.level!=="normal")log(now,"Audio buffer "+s.level,s.level==="critical"?"Error":"Warning");
+    else if(previous?.level)log(now,"Audio buffer recovered","Info");
+  }
+  if(s.playing&&(!previous?.playing||previous.track!==s.track||previous.station!==s.station))
+    log(now,"Playing · "+s.name,"Info");
+  if(previous&&previous.output!==s.output&&s.output)log(now,"I²S output · "+rate(s.output),"Info");
+  if(previous&&previous.status!==s.status&&!s.playing)log(now,s.status);
+  events=events.filter(e=>now-e.t<=900000).sort((a,b)=>a.t-b.t).slice(-300);
+  delete s.events;
+  previous=s;gap=false;
+  samples.push(s);
+  while(samples.length>910||now-samples[0].t>900000)samples.shift();
+  playback(s);resources(s);refreshCharts();renderLog();
+  $("export").disabled=false;
+  const choice=pref("refreshInterval",[0,1,2,5],0);
+  interval=s.level==="critical"?5:choice||(s.playing?2:1);
+}
+function live(label,color=colors.green){show("live",label);$("live").style.color=color;}
+function notice(text){$("notice").hidden=!text;show("notice",text||"");}
+function suspend(){
+  clearTimeout(timer);
+  controller?.abort();controller=null;gap=true;
+}
+function shutdown(message){
+  suspend();stopped=true;samples=[];events=[];previous=null;sequence=0;
+  $("dashboard").hidden=true;$("export").disabled=true;$("pause").disabled=true;
+  refreshCharts();renderLog();live("Offline",colors.soft);notice(message);
+}
+async function poll(){
+  if(paused||stopped||document.hidden||controller)return;
+  const req=new AbortController();controller=req;
+  const timeout=setTimeout(()=>req.abort(),4500);
+  try{
+    const response=await fetch("/api/diagnostics/live?after="+sequence,{cache:"no-store",signal:req.signal});
+    if(controller!==req)return;
+    if(response.status===403){shutdown("Web diagnostics are disabled. Enable them in Settings to monitor this device.");return;}
+    if(!response.ok)throw Error("Unavailable");
+    const data=await response.json();
+    if(controller!==req)return;
+    if(data.installing){shutdown("Firmware installation in progress. Reopen Diagnostics after the radio restarts.");return;}
+    accept(data);notice("");live("Live · "+interval+" s");
+  }catch(error){
+    if(controller!==req)return;
+    gap=true;interval=5;live("Retrying",colors.amber);
+    notice("Live data unavailable. Retrying in 5 seconds.");
+  }finally{
+    clearTimeout(timeout);
+    if(controller===req){
+      controller=null;
+      if(!paused&&!stopped&&!document.hidden)timer=setTimeout(poll,interval*1000);
+    }
+  }
+}
+$("pause").onclick=()=>{
+  paused=!paused;
+  show("pauseText",paused?"Resume":"Pause");
+  $("pause").setAttribute("aria-label",paused?"Resume monitoring":"Pause monitoring");
+  $("pauseIcon").setAttribute("d",paused?"M4 2L14 8L4 14Z":"M3 2h4v12H3zm6 0h4v12H9z");
+  if(paused){suspend();live("Paused",colors.amber);notice("");}
+  else{live("Connecting");poll();}
+};
+document.addEventListener("visibilitychange",()=>document.hidden?suspend():poll());
+window.addEventListener("pagehide",suspend);
+window.addEventListener("pageshow",e=>{if(e.persisted)poll();});
+refreshCharts();renderLog();poll();
+</script>
+</body></html>

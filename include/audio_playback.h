@@ -11,6 +11,8 @@ struct AudioPlaybackState {
     uint32_t bitrate = 0;
     uint32_t bufferFilled = 0;
     uint32_t bufferCapacity = 0;
+    uint32_t incomingBytes = 0, consumedBytes = 0, inputUnderruns = 0;
+    uint32_t readCount = 0, readMicros = 0, readBytes = 0;
     uint32_t dmaBacklogRecoveries = 0;
     uint32_t dmaRecoveryUptimeSeconds = 0;
     uint32_t duration = 0;
@@ -25,6 +27,7 @@ struct AudioPlaybackState {
     uint8_t bitsPerSample = 0;
     uint8_t volume = 0;
     uint8_t volumeSteps = 21;
+    uint8_t sdReadMisses = 0;
     bool sdBuffered = false;
     bool sdDrained = false;
     bool running = false;
@@ -34,6 +37,8 @@ struct AudioPlaybackState {
     bool sdSampleRateRejected = false;
 };
 
+// Expire the extra read timing automatically when the page is closed.
+void requestReadTiming(bool enabled);
 bool startAudioPlaybackTask();
 AudioPlaybackState audioPlaybackState();
 void setAudioFeeding(bool enabled);

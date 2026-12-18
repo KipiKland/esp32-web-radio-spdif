@@ -107,6 +107,7 @@ void sendPlainHtml(WebServer& server, const WebPage& page) {
 void sendRadioWebPage(WebServer& server, RadioWebPage pageType) {
     const auto& page = pageType == RadioWebPage::WiFiSetup ? WIFI_SETUP_PAGE :
                        pageType == RadioWebPage::Settings ? RADIO_PAGE :
+                       pageType == RadioWebPage::Diagnostics ? DIAGNOSTICS_PAGE :
                        PLAYER_PAGE;
     server.sendHeader("Cache-Control", "private, max-age=60");
     server.sendHeader("Vary", "Accept-Encoding");

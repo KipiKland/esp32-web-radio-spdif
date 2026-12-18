@@ -15,7 +15,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 - Plays SD FLAC and ALAC at their native sample rates up to 96 kHz. SD files above 96 kHz are rejected with a brief message.
 - Shows the station or track, artwork, metadata, and gloss-enamel codec, sample-rate, and bit-depth badges.
 - Use Previous and Next to change stations or move through tracks in the current SD folder. Use Play/Pause for SD playback, Stop to end playback, and Volume for the slider and Mute.
-- Touchscreen Settings provides Wi-Fi reset, firmware updates, and a Restart button with confirmation.
+- Touchscreen Settings provides SD card ejection, Wi-Fi reset, firmware updates, and a Restart button with confirmation.
 
 ### Browser interface
 
@@ -27,7 +27,7 @@ Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Sett
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
 - **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
 - **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
-- **Diagnostics:** see live playback, buffer, Wi-Fi, CPU, memory, and storage metrics in Settings. The web and USB serial switches are independent and saved across restarts. Both are available during Wi-Fi setup and default to off once setup completes.
+- **Diagnostics:** enable **Web diagnostics** in Settings to open the graphical **Diagnostics** tab at `/diagnostics`. The web and USB serial switches are independent and saved across restarts. Both are available during Wi-Fi setup and default to off once setup completes.
 - **Firmware updates:** view the installed firmware version and release date, and check the latest stable GitHub release automatically about once an hour or on demand. Installation requires confirmation, stops playback, and displays a progress modal on the touchscreen and web interface until the radio restarts.
 
 The browser pages are embedded in firmware and gzip-compressed at build time. They are served compressed when supported by the browser and uncompressed otherwise.
@@ -39,7 +39,7 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 </p>
 <p>
   <img src="docs/web-sd-v1.9.png" alt="SD Card tab on a phone-sized screen with FLAC, 96 kHz, and 24-bit badges, cover art, and track progress" width="320">
-  <img src="docs/web-settings-v1.9.png" alt="Settings tab with the live diagnostic dashboard and independent web and serial diagnostics switches" width="540">
+  <img src="docs/web-diagnostics.png" alt="Diagnostics tab showing simulated SD playback, live gauges and history charts" width="540">
 </p>
 <p><em>Current web pages rendered with sample station, track, and diagnostic data.</em></p>
 
@@ -51,11 +51,21 @@ The browser pages are embedded in firmware and gzip-compressed at build time. Th
 
 The bottom row stays available when the volume dialog is open. Press Home to browse stations, SD tracks, or device settings. The volume and mute state are shared with the web player.
 
+### Web diagnostics
+
+Under **Settings > Diagnostics**, enable **Web diagnostics** and select the **Diagnostics** tab. The page works offline on the local network. Use the chart legends to hide individual lines and inspect points by touch, mouse or arrow keys. Pause freezes sampling without pausing playback. Export the selected 1, 5 or 15 minutes of measurements and the event log as separate CSV files.
+
+The browser keeps the history and up to 300 events until you reload or leave the page. The device keeps only the latest eight web events, so long gaps can miss events. Refresh and history preferences are local to the browser. Automatic sampling runs every second when idle and every two seconds during playback. Critical buffer levels slow sampling to every five seconds. Hidden tabs stop polling.
+
+Reserve is an estimate. SD uses recent consumption and radio prefers the stream bitrate. Low and critical warnings start below 1 and 0.25 seconds for SD, or 3 and 1 seconds for radio. When the rate is unknown the thresholds are 25% and 10% full. An input underrun means the decoder ran out of input. It does not prove an audible dropout. The signal path shows the configured output and I2S state. The device cannot verify optical receiver lock.
+
+Run `python test/diagnostics_browser.py` with Chrome installed to check the page at four widths using simulated data. Set `CHROME` to the browser executable if needed.
+
 ### Serial diagnostics
 
 The PlatformIO monitor passes ANSI cursor commands through in raw mode. If you already have the monitor open, close it and reopen it in the VS Code integrated terminal so it picks up the project settings.
 
-Enable **Serial diagnostics** under **Settings > Diagnostics** and open the USB serial port at 115200 baud in an ANSI/VT100-compatible terminal. Use a window at least 80 columns wide and 32 rows tall. The fixed dashboard updates playback, codec, bit depth, sample rate, MCLK, input buffer, and DMA recovery details in place. It shows the station for web radio and the file name and elapsed time for SD playback. Both modes show the Wi-Fi status and device IP. The NTP peer IP comes from the last successful time sync. ESP status, internal RAM, PSRAM, flash, filesystem, and NTP have dedicated rows. The last diagnostic event stays visible until another event replaces it. The M3U/XSPF section shows the latest resolved stream URL and its result, plus two earlier attempts. Long URLs are shortened. Firmware image size and filesystem usage are sampled while playback is idle.
+Enable **Serial diagnostics** under **Settings > Diagnostics** and open the USB serial port at 115200 baud in an ANSI/VT100-compatible terminal. Use a window at least 80 columns wide and 37 rows tall. The SD rows report state, SPI speed, mount generation, space, indexed folders, errors, mount attempts and the last card event using cached data. The fixed dashboard updates playback, codec, bit depth, sample rate, MCLK, input buffer, and DMA recovery details in place. It shows the station for web radio and the file name and elapsed time for SD playback. Both modes show the Wi-Fi status and device IP. The NTP peer IP comes from the last successful time sync. ESP status, internal RAM, PSRAM, flash, filesystem, and NTP have dedicated rows. The last diagnostic event stays visible until another event replaces it. The M3U/XSPF section shows the latest resolved stream URL and its result, plus two earlier attempts. Long URLs are shortened. Firmware image size and filesystem usage are sampled while playback is idle.
 
 ## Hardware
 
@@ -127,7 +137,19 @@ Connect the SPI microSD module with a common ground and 3.3 V power. Use a modul
 | VCC | P2-12 / 3.3 V |
 | GND | P2-2 / common ground |
 
-Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
+Format the card as FAT32. Insert it before or after boot. The radio detects the card and mounts it in the background. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
+
+### Insertion, removal and ejection
+
+Use **Eject SD card** in touchscreen Settings or the web SD Card tab. Confirm if an SD track is playing. Finish or cancel any active upload first. Wait for **Safe to remove SD card** before removing it. Removing a card during a write can corrupt the filesystem. Internet radio stays selected when a card is inserted or ejected. Removing the source of a playing SD track stops that track without starting an internet station.
+
+With the default SPI wiring, idle checks run about every two seconds, or every five seconds during internet radio when its buffer allows. A low buffer can delay detection. During active SD playback the firmware monitors existing file reads. A fully buffered track can continue until the next card access. After ejection the firmware waits for two absence checks before allowing automatic remount. If you exchange cards too quickly for removal to be observed, use **Mount SD** on the device or **Mount SD card** in the browser.
+
+A reader with a dedicated active-low card detect switch can use a free input GPIO. Define SD_DETECT_PIN with that GPIO number in the board build flags. The firmware enables the internal pull-up. Leave it undefined for SPI-only detection.
+
+The browser keeps its upload queue in IndexedDB. Reinsert the original card and select **Resume upload**. A new mount invalidates old playback and write requests. A fingerprint of the card CID binds the queue to the original card. If the CID cannot be read, resumption is limited to that mount. Cancel the old queue and select the files again after remounting. The device can resume the last interrupted file at its confirmed offset when the session, card and partial file size still match. An unexpected removal can leave a hidden .radio-upload-*.part file.
+
+### Folder playback
 
 SD playback advances automatically in natural filename order within the current folder (2 before 10) and stops after its last track. Stop cancels the pending transition. A short gap is possible while the next decoder and artwork load. Both interfaces use the same Previous and Next commands, even when browsing another folder.
 
@@ -161,7 +183,7 @@ For an already-running radio, the latest stable public GitHub release is checked
 ## Storage and notes
 
 - The boot splash shows progress while the radio prepares its first station cards, settings, audio, and the SD card. It opens the Radio page when Wi-Fi credentials are saved and Wi-Fi setup on first boot.
-- A shared SD directory index uses up to 512 KiB of PSRAM. Boot warms the root directory, and indexing continues in small steps while playback is idle. The touchscreen and web player reuse completed folder listings. Uploads and deletions invalidate the affected folder. Track audio stays on the SD card and tags are read as needed.
+- A shared SD directory index uses up to 512 KiB of PSRAM. After each mount, indexing starts at the root and progresses in small steps while playback is idle. The touchscreen and web player reuse completed folder listings. Uploads and deletions invalidate the affected folder. Track audio stays on the SD card and tags are read as needed.
 - Station settings (including each station's volume) and station artwork are stored in LittleFS. Wi-Fi credentials and time settings use ESP32 Preferences. Older station files without volume values load at the default level of 15.
 - The current SD cover is held in PSRAM and served from memory to the web interface. The touchscreen also keeps one decoded playback image in PSRAM for redraws. The SD cover is limited to 256 KiB and the decoded image uses about 12 KiB.
 - Settings exports a complete `.bak` file with a versioned manifest and original JPEG/PNG artwork bytes. The browser builds the archive and restores artwork one image at a time; backups are not stored on the radio, avoiding duplicate LittleFS use. The radio-specific `.bak` format can be restored from Settings; older station-only JSON backups remain restorable.

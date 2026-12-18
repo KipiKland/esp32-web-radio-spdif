@@ -165,6 +165,7 @@ StaticSemaphore_t replyStorage;
 SemaphoreHandle_t reply;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 AudioPlaybackState publishedState;
+std::atomic<uint32_t> timingUntil{0};
 
 void publishState() {
     AudioPlaybackState state;
@@ -173,6 +174,19 @@ void publishState() {
     state.bitrate = playback.getBitRate();
     state.bufferFilled = playback.inBufferFilled();
     state.bufferCapacity = playback.getInBufferSize();
+    state.incomingBytes = playback.incomingBytes();
+    state.consumedBytes = playback.consumedBytes();
+    state.inputUnderruns = playback.inputUnderruns.load(std::memory_order_relaxed);
+    auto until = timingUntil.load(std::memory_order_relaxed);
+    const bool timing = until && int32_t(until - millis()) > 0;
+    if (timing != playback.timeLocalReads) {
+        playback.timeLocalReads = timing;
+        setAlacTiming(timing);
+        if (!timing) timingUntil.compare_exchange_strong(until, 0);
+    }
+    state.readCount = playback.localReadCount;
+    state.readMicros = playback.localReadMicros;
+    state.readBytes = playback.localReadBytes;
     state.dmaBacklogRecoveries = playback.m_dmaBacklogRecoveries.load(std::memory_order_relaxed);
     // The audio worker is the sole publisher. Keep the last observed recovery
     // time even when the dashboard is disabled or the USB port is closed.
@@ -192,6 +206,7 @@ void publishState() {
     state.alacFormat = alacSdPcmFormat();
     state.volume = playback.getVolume();
     state.volumeSteps = playback.getVolumeSteps();
+    state.sdReadMisses = playback.sdReadMisses;
     state.sdBuffered = playback.sdBuffered();
     state.sdDrained = playback.sdDrained;
     state.running = playback.isRunning() || playback.m3uTrialActive();
@@ -223,6 +238,10 @@ void playbackTask(void*) {
         }
     }
 }
+}
+
+void requestReadTiming(bool enabled) {
+    timingUntil.store(enabled ? millis() + 12000 : 0, std::memory_order_relaxed);
 }
 
 bool startAudioPlaybackTask() {

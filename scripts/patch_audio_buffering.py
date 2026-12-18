@@ -583,11 +583,77 @@ patch("Audio.cpp", (
 # evt_eof also fires on header timeout. Only the drained local-file branch
 # may advance the album. Publish the flag together with isRunning().
 patch("Audio.h", (
-    (("    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;",
+    (("    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;\n    bool sdBuffered() const { return m_dataMode == AUDIO_LOCALFILE && m_f_allDataReceived; }",
+      "    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;",
       "    std::atomic<bool> sdPaused = false;"),
-     "    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;\n    bool sdBuffered() const { return m_dataMode == AUDIO_LOCALFILE && m_f_allDataReceived; }"),
+     "    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;\n    bool sdBuffered() const { return m_dataMode == AUDIO_LOCALFILE && m_f_allDataReceived; }\n    uint8_t sdReadMisses = 0;"),
 ))
 patch("Audio.cpp", (
     ("    exit:\n        ps_ptr<char> afn;",
      "        sdDrained = true;\n    exit:\n        ps_ptr<char> afn;"),
+))
+
+# Track short/failed local reads in the existing feed loop, without polling SPI.
+patch("Audio.cpp", (
+    ("    if (m_prlf.bytesAddedToBuffer > 0) { InBuff.bytesWritten(m_prlf.bytesAddedToBuffer); }",
+     """    if (m_prlf.bytesAddedToBuffer > 0) { InBuff.bytesWritten(m_prlf.bytesAddedToBuffer); }
+    if (m_prlf.bytesAddedToBuffer > 0 || m_audioFilePosition >= m_audioFileSize) sdReadMisses = 0;
+    else if (m_prlf.availableBytes && sdReadMisses < 255) ++sdReadMisses;"""),
+))
+
+# Header timeout clears m_f_running before stopSong(). A dangling VFS file
+# must never survive SD.end() and point at a subsequently mounted card.
+patch("Audio.cpp", (
+    ("""                m_audiofile.close();
+            }
+        }
+        m_dataMode = AUDIO_NONE;""",
+     """                m_audiofile.close();
+            }
+        } else if (m_audiofile) {
+            m_audiofile.close();
+        }
+        m_dataMode = AUDIO_NONE;"""),
+))
+
+# Count accepted bytes at the actual ring boundaries (including HLS).
+# Totals are modulo 2^32. The dashboard computes interval deltas.
+patch("Audio.h", (
+    ("    void bytesWritten(size_t bytes);",
+     """    void bytesWritten(size_t bytes);
+    std::atomic<uint32_t> incomingBytes{0}, consumedBytes{0};"""),
+    ("    uint32_t         inBufferFilled();",
+     """    uint32_t         inBufferFilled();
+    uint32_t incomingBytes() const { return InBuff.incomingBytes.load(std::memory_order_relaxed); }
+    uint32_t consumedBytes() const { return InBuff.consumedBytes.load(std::memory_order_relaxed); }
+    std::atomic<uint32_t> inputUnderruns{0};
+    bool inputStarved = false;
+    bool timeLocalReads = false;
+    uint32_t localReadCount = 0, localReadMicros = 0, localReadBytes = 0;"""),
+))
+patch("Audio.cpp", (
+    ("    m_writePtr += bytes;", """    m_writePtr += bytes;
+    incomingBytes.fetch_add(bytes, std::memory_order_relaxed);"""),
+    ("    m_readPtr += bytes;", """    m_readPtr += bytes;
+    consumedBytes.fetch_add(bytes, std::memory_order_relaxed);"""),
+    ("""    m_pad.bytesToDecode = InBuff.readSpace();
+    m_pad.bytesDecoded = 0;""",
+     """    m_pad.bytesToDecode = InBuff.readSpace();
+    m_pad.bytesDecoded = 0;
+    // An empty input ring while the decoder is requesting data. This
+    // measures starvation episodes, not physical losses of S/PDIF lock.
+    if (!m_pad.bytesToDecode && !m_f_firstPlayCall && !m_f_allDataReceived && !m_f_haveNewFilePos) {
+        if (!inputStarved) inputUnderruns.fetch_add(1, std::memory_order_relaxed);
+        inputStarved = true;
+    } else {
+        inputStarved = false;
+    }"""),
+    ("        readed_bytes = m_audiofile.read(buff + offset, len);",
+     """        const uint32_t started = timeLocalReads ? micros() : 0;
+        readed_bytes = m_audiofile.read(buff + offset, len);
+        if (timeLocalReads && readed_bytes > 0) {
+            localReadMicros += micros() - started;
+            localReadBytes += readed_bytes;
+            ++localReadCount;
+        }"""),
 ))

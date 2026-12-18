@@ -16,6 +16,7 @@ for filename, symbol in (
     ("wifi_setup.html", "WIFI_SETUP_PAGE"),
     ("radio.html", "RADIO_PAGE"),
     ("player.html", "PLAYER_PAGE"),
+    ("diagnostics.html", "DIAGNOSTICS_PAGE"),
 ):
     html = (web_dir / filename).read_text(encoding="utf-8")
     if "/* shared-tabs */" in html:

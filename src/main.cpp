@@ -36,6 +36,7 @@
 #include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
+#include "sd_media.h"
 #include "audio_playback.h"
 #include "serial_diagnostics.h"
 #include <mbedtls/base64.h>
@@ -229,6 +230,31 @@ constexpr size_t SD_PATH_MAX = 256;
 bool audioInitialized = false;
 AudioPlaybackState playbackState;
 bool sdCardReady = false;
+enum class CardState { Absent, Probing, Mounting, Ready, Removing, Ejected, Error };
+CardState cardState = CardState::Absent;
+bool sdWorkerReady = false, sdJobPending = false, sdEjected = false;
+bool sdEjectConfirm = false, sdSuspect = false;
+bool sdIndexing = false, sdRootPending = false;
+uint32_t sdGeneration = 0, sdNextCheck = 0, sdCheckFailures = 0, sdMountAttempts = 0;
+uint32_t sdConfirmTrack = 0;
+uint64_t sdIdentity = 0;
+uint32_t sdSpiMHz = 0;
+const char* sdLastEvent = "Waiting for SD";
+const char* sdStateName() {
+    switch (cardState) {
+        case CardState::Probing: return "probing";
+        case CardState::Mounting: return "mounting";
+        case CardState::Ready: return sdIndexing ? "indexing" : "ready";
+        case CardState::Removing: return "removing";
+        case CardState::Ejected: return "ejected";
+        case CardState::Error: return "error";
+        default: return "absent";
+    }
+}
+void removeSdMedia(bool eject);
+bool checkSdIdentity();
+void handleSdEject();
+void updateSdMedia(uint32_t now);
 uint64_t sdCardBytes = 0;
 uint64_t sdTotalBytes = 0;
 uint64_t sdUsedBytes = 0;
@@ -356,6 +382,15 @@ std::atomic<uint8_t> diagnosticsOutputs{SETUP_DIAGNOSTICS};
 namespace {
 portMUX_TYPE serialEventMux = portMUX_INITIALIZER_UNLOCKED;
 char serialEvent[128] = "";
+// Small handoff queue between the producers and browser polls. Longer
+// history belongs to the browser. No allocation or formatting under the lock.
+struct WebEvent {
+    uint32_t sequence, timestamp;
+    char text[sizeof(serialEvent)];
+};
+constexpr unsigned WEB_EVENT_COUNT = 8;
+WebEvent webEvents[WEB_EVENT_COUNT]{};
+uint32_t webSequence = 0;
 constexpr size_t M3U_URL_COLUMNS = 68;
 constexpr size_t M3U_URL_ROWS = 4;
 constexpr size_t M3U_DISPLAY_URL_LENGTH = M3U_URL_COLUMNS * M3U_URL_ROWS;
@@ -385,6 +420,12 @@ void recordSerialDiagnostic(const char* format, ...) {
     va_end(args);
     portENTER_CRITICAL(&serialEventMux);
     memcpy(serialEvent, message, sizeof(serialEvent));
+    if (diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS) {
+        auto& event = webEvents[webSequence % WEB_EVENT_COUNT];
+        event.sequence = ++webSequence;
+        event.timestamp = millis();
+        memcpy(event.text, message, sizeof(message));
+    }
     portEXIT_CRITICAL(&serialEventMux);
 }
 
@@ -615,9 +656,10 @@ constexpr uint16_t TOP_BAR_COLORS[] = {
     TFT_BLACK, BROWSER_CORAL, TFT_DARKGREY
 };
 
-constexpr uint32_t SD_RATE_NOTICE_MS = 3000;
-uint32_t sdRateNoticeStartedAt = 0;
-bool sdRateNoticeVisible = false;
+constexpr uint32_t SD_NOTICE_MS = 3000;
+uint32_t sdNoticeStartedAt = 0;
+bool sdNoticeVisible = false;
+const char* sdNotice = SD_RATE_ERROR;
 
 void drawTopBar() {
     constexpr int WIFI_BARS_X = 290;
@@ -643,8 +685,8 @@ void drawTopBar() {
     canvas->setFont(&lgfx::fonts::Font2);
     canvas->setTextSize(1);
     canvas->setTextColor(ink(BarCoral), ink(BarBlack));
-    if (sdRateNoticeVisible) {
-        canvas->drawString(SD_RATE_ERROR, (320 - canvas->textWidth(SD_RATE_ERROR)) / 2, 8);
+    if (sdNoticeVisible) {
+        canvas->drawString(sdNotice, (320 - canvas->textWidth(sdNotice)) / 2, 8);
     } else {
         canvas->drawString(headerClockText, 10, 8);
 
@@ -686,9 +728,10 @@ void drawTopBar() {
     }
 }
 
-void showSdRateNotice() {
-    sdRateNoticeStartedAt = millis();
-    sdRateNoticeVisible = true;
+void showSdNotice(const char* notice = SD_RATE_ERROR) {
+    sdNotice = notice;
+    sdNoticeStartedAt = millis();
+    sdNoticeVisible = true;
     drawTopBar();
 }
 
@@ -2441,7 +2484,7 @@ bool queueFirmwareUpdateCheck() {
 }
 
 bool queueFirmwareUpdateInstall() {
-    if (!firmwareUpdateTaskHandle || !WiFi.isConnected()) return false;
+    if (sdJobPending || !firmwareUpdateTaskHandle || !WiFi.isConnected()) return false;
 
     portENTER_CRITICAL(&firmwareUpdateMux);
     if (firmwareUpdate.state != FirmwareUpdateState::Available ||
@@ -2824,14 +2867,21 @@ struct SdUploadSession {
 };
 SdUploadSession sdUpload;
 SdUploadSession lastCompletedSdUpload;
+// Keep only the last interrupted session, never a live file handle.
+SdUploadSession interruptedUpload;
+uint64_t interruptedIdentity = 0;
 std::unique_ptr<uint8_t, decltype(&free)> sdUploadChunk(nullptr, &free);
 size_t sdUploadChunkSize = 0;
 bool sdUploadChunkComplete = false;
 
 void onSdContentsChanged(const char* path, bool uploaded);
 
+bool matchesSdSession() {
+    return sdCardReady && !sdSuspect && radioWebServer.arg("generation") == String(sdGeneration);
+}
+
 bool canWriteSdCard() {
-    return sdCardReady && wifiCredentialsConfigured && !wifiAPActive &&
+    return sdCardReady && !sdSuspect && wifiCredentialsConfigured && !wifiAPActive &&
         !sdPlaybackActive && !playbackState.running &&
         (radioPlaybackStopped || requestedStationIndex >= radioStationCount) &&
         getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Installing;
@@ -2842,15 +2892,16 @@ bool authorizeSdWrite() {
         sendJsonError(403, "SD write requests must come from the player");
         return false;
     }
-    if (!canWriteSdCard()) {
-        sendJsonError(409, sdCardReady ? "SD uploads and deletion require idle playback"
-                                      : "The SD card is not mounted");
+    if (!matchesSdSession() || !canWriteSdCard() || !checkSdIdentity()) {
+        sendJsonError(409, matchesSdSession() ? "SD uploads and deletion require idle playback"
+                                            : "SD card removed or changed");
         return false;
     }
     return true;
 }
 
 bool discardSdUpload() {
+    if (!sdCardReady || sdSuspect || !checkSdIdentity()) return false;
     if (sdUpload.id && SD.exists(sdUpload.temporary) && !SD.remove(sdUpload.temporary)) {
         sdUpload.cleanupPending = true;
         sdUpload.updatedAt = millis();
@@ -2863,7 +2914,7 @@ bool discardSdUpload() {
 
 void expireSdUpload(uint32_t now) {
     const uint32_t timeout = sdUpload.cleanupPending ? SD_UPLOAD_CLEANUP_RETRY_MS : SD_UPLOAD_TIMEOUT_MS;
-    if (sdUpload.id && now - sdUpload.updatedAt >= timeout && canWriteSdCard()) {
+    if (sdUpload.id && static_cast<int32_t>(now - sdUpload.updatedAt) >= int32_t(timeout) && canWriteSdCard()) {
         discardSdUpload();
     }
 }
@@ -2926,6 +2977,24 @@ void handleStartSdUpload() {
             sendJsonError(409, "Another SD upload is in progress");
         }
         return;
+    }
+    if (interruptedIdentity && interruptedIdentity == sdIdentity && sameUpload(interruptedUpload)) {
+        File part = SD.open(interruptedUpload.temporary, FILE_READ);
+        const bool intact = part && !part.isDirectory() && part.size() == interruptedUpload.received &&
+                            interruptedUpload.received < size;
+        part.close();
+        if (intact && !SD.exists(destination)) {
+            sdUpload = interruptedUpload;
+            do { sdUpload.id = esp_random(); } while (!sdUpload.id || sdUpload.id == interruptedUpload.id);
+            sdUpload.updatedAt = millis();
+            interruptedUpload = {};
+            interruptedIdentity = 0;
+            sendSdUploadPosition(sdUpload);
+            return;
+        }
+        // Never append to or delete a partial file whose size changed offline.
+        interruptedIdentity = 0;
+        interruptedUpload = {};
     }
     File directory = SD.open(folder, FILE_READ);
     if (!directory || !directory.isDirectory()) {
@@ -3006,7 +3075,7 @@ void handleSdUploadChunk() {
         file.write(chunk.get(), sdUploadChunkSize) == sdUploadChunkSize;
     file.close();
     if (!written) {
-        discardSdUpload();
+        if (checkSdIdentity()) discardSdUpload();
         sendJsonError(507, "Could not write the file to the SD card");
         return;
     }
@@ -3034,6 +3103,10 @@ void handleSdUploadChunk() {
 void handleCancelSdUpload() {
     if (radioWebServer.header("X-SD-Write") != "1") {
         sendJsonError(403, "SD write requests must come from the player");
+        return;
+    }
+    if (!matchesSdSession()) {
+        sendJsonError(409, "The SD card has changed");
         return;
     }
     bool cleanupPending = false;
@@ -3067,6 +3140,7 @@ void handleDeleteSdFile() {
         return;
     }
     if (!SD.remove(path)) {
+        checkSdIdentity();
         sendJsonError(500, "Could not delete the SD audio file");
         return;
     }
@@ -3223,8 +3297,7 @@ void initSdIndex() {
     }
     for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) sdIndexEntries.get()[i].parent = SD_INDEX_UNUSED;
     addSdIndexFolder("/");
-    const uint32_t started = millis();
-    while (!sdIndexFolders.get()[0].scanned && millis() - started < 40 && stepSdIndex()) {}
+    sdIndexing = true;
 }
 
 uint16_t readySdIndexFolder(const char* path) {
@@ -3534,6 +3607,8 @@ void handleGetSdListing() {
 
     JsonDocument document;
     document["mounted"] = sdCardReady;
+    document["generation"] = sdGeneration;
+    document["version"] = sdContentsVersion;
     document["path"] = path;
     document["cardBytes"] = sdCardBytes;
     const uint64_t totalBytes = sdTotalBytes;
@@ -3567,7 +3642,6 @@ void handleGetSdListing() {
             sendJsonError(503, page->error);
             return;
         }
-        document["version"] = sdContentsVersion;
         document["pending"] = !page->ready;
         document["more"] = page->more();
         document["truncated"] = page->truncated;
@@ -3600,8 +3674,8 @@ void handlePlaySdFile() {
         sendJsonError(409, "SD playback is unavailable during Wi-Fi setup");
         return;
     }
-    if (!sdCardReady) {
-        sendJsonError(409, "The SD card is not mounted");
+    if (!matchesSdSession()) {
+        sendJsonError(409, "The SD card has changed or is not mounted");
         return;
     }
 
@@ -3698,14 +3772,27 @@ void sendPlayerState() {
     document["album"] = sdPlaybackActive ? trackAlbum : "";
     document["title"] = trackTitle;
     document["status"] = sdPaused ? "Paused" : radioStatus;
-    if (sdRateNoticeVisible) document["playbackNotice"] = SD_RATE_ERROR;
+    if (sdNoticeVisible) document["playbackNotice"] = sdNotice;
     document["codec"] = codecBadgeText;
     const auto* codecIcon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
     document["codecIcon"] = codecIcon ? codecIcon->name + sizeof("codec-") - 1 : "";
     document["playing"] = radioIsPlaying() && !sdPaused;
+    document["webDiagnostics"] = bool(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS);
     document["sdPlayback"] = sdPlaybackActive;
     document["sdPaused"] = sdPaused;
     document["sdContentsVersion"] = sdContentsVersion;
+    document["sdState"] = sdStateName();
+    document["sdMounted"] = sdCardReady;
+    document["sdGeneration"] = sdGeneration;
+    document["sdIndexing"] = sdIndexing;
+    document["sdSpiMHz"] = sdSpiMHz;
+    document["sdCardBytes"] = sdCardBytes;
+    document["sdCanEject"] = sdCardReady && !sdSuspect && !sdUpload.id &&
+        update.state != FirmwareUpdateState::Installing;
+    char cardKey[24];
+    if (sdIdentity) snprintf(cardKey, sizeof(cardKey), "cid-%016llx", sdIdentity);
+    else snprintf(cardKey, sizeof(cardKey), "mount-%08lx", (unsigned long)sdGeneration);
+    document["sdCardKey"] = sdCardReady ? cardKey : "";
     document["sdNavigating"] = sdNavigationPending();
     document["sdSelectionCleared"] = sdSelectionCleared();
     document["canStartPlayback"] = playerCanStart();
@@ -3778,6 +3865,15 @@ void handlePlayerControl() {
     }
 
     const char* action = document["action"];
+    const bool trackCommand = !strcmp(action, "pause") || !strcmp(action, "resume") ||
+        !strcmp(action, "seek") || !strcmp(action, "next") || !strcmp(action, "previous") ||
+        (!strcmp(action, "stop") && (sdPlaybackActive || document["sdPlaybackId"].is<uint32_t>()));
+    if (trackCommand && (!sdPlaybackActive || sdSuspect ||
+        document["sdGeneration"].as<uint32_t>() != sdGeneration ||
+        document["sdPlaybackId"].as<uint32_t>() != sdPlaybackId)) {
+        sendJsonError(409, "The SD card or track has changed");
+        return;
+    }
     if (strcmp(action, "select") == 0) {
         const uint32_t stationId = document["id"] | 0U;
         const int stationIndex = stationId ? findStationIndex(stationId) : -1;
@@ -5019,6 +5115,7 @@ void handleSaveTimeSettings() {
 }
 
 void sendDiagnosticsMetrics();
+void sendDashboardMetrics();
 
 void sendDiagnosticsSettings() {
     const uint8_t outputs = diagnosticsOutputs.load(std::memory_order_relaxed);
@@ -5065,6 +5162,12 @@ void handleSaveDiagnosticsSettings() {
             return;
         }
         diagnosticsOutputs.store(outputs, std::memory_order_relaxed);
+        if (!(outputs & WEB_DIAGNOSTICS)) {
+            requestReadTiming(false);
+            portENTER_CRITICAL(&serialEventMux);
+            webSequence = 0;
+            portEXIT_CRITICAL(&serialEventMux);
+        }
     }
     sendDiagnosticsSettings();
 }
@@ -5140,6 +5243,14 @@ void startRadioWebServer() {
         sendRadioWebPage(radioWebServer,
                          wifiSetup ? RadioWebPage::WiFiSetup : RadioWebPage::Player);
     });
+    radioWebServer.on("/diagnostics", HTTP_GET, []() {
+        if (!(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS)) {
+            radioWebServer.sendHeader("Location", "/settings#diagnostics");
+            radioWebServer.send(303);
+            return;
+        }
+        sendRadioWebPage(radioWebServer, RadioWebPage::Diagnostics);
+    });
     radioWebServer.on("/settings", HTTP_GET, []() {
         if (wifiAPActive || !wifiCredentialsConfigured) {
             sendRadioWebPage(radioWebServer, RadioWebPage::WiFiSetup);
@@ -5165,6 +5276,7 @@ void startRadioWebServer() {
     radioWebServer.on("/api/hostname", HTTP_POST, handleSaveDeviceHostname);
     radioWebServer.on("/api/diagnostics", HTTP_GET, sendDiagnosticsSettings);
     radioWebServer.on("/api/diagnostics", HTTP_POST, handleSaveDiagnosticsSettings);
+    radioWebServer.on("/api/diagnostics/live", HTTP_GET, sendDashboardMetrics);
     radioWebServer.on("/api/diagnostics/metrics", HTTP_GET, sendDiagnosticsMetrics);
     radioWebServer.on("/api/diagnostics/maintenance", HTTP_POST, handleRadioMaintenance);
     radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
@@ -5177,6 +5289,7 @@ void startRadioWebServer() {
     radioWebServer.on("/api/player", HTTP_POST, handlePlayerControl);
     radioWebServer.on("/api/sd/list", HTTP_GET, handleGetSdListing);
     radioWebServer.on("/api/sd/play", HTTP_POST, handlePlaySdFile);
+    radioWebServer.on("/api/sd/eject", HTTP_POST, handleSdEject);
     radioWebServer.on("/api/sd/upload/start", HTTP_POST, handleStartSdUpload);
     radioWebServer.on("/api/sd/upload/chunk", HTTP_POST, handleSdUploadChunk, receiveSdUploadChunk);
     radioWebServer.on("/api/sd/upload", HTTP_DELETE, handleCancelSdUpload);
@@ -5698,9 +5811,16 @@ void resetSdBrowserFolder(uint32_t offset = 0) {
 }
 
 void updateSdBrowser(uint32_t now) {
-    if (!sdCardReady || !wifiCredentialsConfigured) return;
+    if (!sdCardReady || sdSuspect || !wifiCredentialsConfigured) return;
+    if (sdRootPending && !sdUpload.id && takeSdReadSlot(now)) {
+        sdRootPending = false;
+        File root = SD.open("/", FILE_READ);
+        if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
+        else checkSdIdentity();
+        return;
+    }
     if (!playbackState.running && !sdPlaybackActive && !sdUpload.id) {
-        stepSdIndex();
+        sdIndexing = stepSdIndex();
         if (sdMusicAvailable) sdMusicSearch.clear();
     }
     if (currentScreen == SCREEN_SD_BROWSER && sdBrowserLoading) {
@@ -5748,7 +5868,9 @@ void onSdContentsChanged(const char* path, bool uploaded) {
     for (auto& page : webPages) page.clear();
     touchPage.clear();
     invalidateSdIndexFolder(path);
+    sdIndexing = true;
     sdMusicSearch.clear();
+    sdRootPending = false;
     sdMusicAvailable = uploaded;
     if (!uploaded) {
         File root = SD.open("/", FILE_READ);
@@ -5873,8 +5995,9 @@ void drawSettingsConfirmation(bool restart) {
     display.setTextSize(1);
     display.setTextDatum(middle_center);
     display.setTextColor(TFT_WHITE, 0x2104);
-    display.drawString(restart ? "Restart?" : "Reset Wi-Fi?", 160, 61);
-    display.drawString(restart ? "Playback will stop during restart" : wifiResetFailed
+    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?", 160, 61);
+    display.drawString(sdEjectConfirm ? "Stop the track and eject the card?" :
+                       restart ? "Playback will stop during restart" : wifiResetFailed
                            ? "Could not erase credentials"
                            : "Erase saved network and password?",
                        160, 84);
@@ -5885,7 +6008,7 @@ void drawSettingsConfirmation(bool restart) {
     display.setTextColor(TFT_WHITE, 0x4208);
     display.drawString("Cancel", 96, 125);
     display.setTextColor(TFT_WHITE, 0xA000);
-    display.drawString(restart ? "Restart" : "Reset", 224, 125);
+    display.drawString(sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", 224, 125);
     display.setTextDatum(top_left);
 }
 
@@ -5980,6 +6103,11 @@ void drawWiFiSetupScreen() {
     }
 
     drawBrowserHeading("Settings");
+    if (sdCardReady || cardState == CardState::Ejected) {
+        display.fillRoundRect(197, 32, 112, 23, 9, BROWSER_PANEL);
+        display.setTextColor(TFT_WHITE, BROWSER_PANEL);
+        display.drawString(sdCardReady ? "Eject SD card" : "Mount SD", 207, 35);
+    }
     drawSettingsButton(WIFI_RESET_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Wi-Fi", "reset");
     const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
     const bool checking = update.state == FirmwareUpdateState::Checking;
@@ -6034,7 +6162,7 @@ void drawWiFiSetupScreen() {
     }
     display.clearClipRect();
 
-    if (wifiResetConfirmationVisible || restartConfirmationVisible) {
+    if (wifiResetConfirmationVisible || restartConfirmationVisible || sdEjectConfirm) {
         drawSettingsConfirmation(restartConfirmationVisible);
     } else if (firmwareInstallConfirmationVisible) {
         drawFirmwareInstallConfirmation();
@@ -6043,7 +6171,7 @@ void drawWiFiSetupScreen() {
 
 void refreshFirmwareUpdateDisplay() {
     if (currentScreen != SCREEN_WIFI_SETUP || wifiResetConfirmationVisible ||
-        restartConfirmationVisible) return;
+        restartConfirmationVisible || sdEjectConfirm) return;
 
     static bool hasPreviousState = false;
     static FirmwareUpdateState previousState = FirmwareUpdateState::Idle;
@@ -6087,6 +6215,7 @@ void toggleScreen() {
     } else {
 
         wifiResetConfirmationVisible = false;
+        sdEjectConfirm = false;
         wifiResetFailed = false;
         restartConfirmationVisible = false;
         firmwareInstallConfirmationVisible = false;
@@ -6204,9 +6333,25 @@ void selectRadio(size_t stationIndex) {
                   radioStations[stationIndex].name);
 }
 
+void rearmSdSlot() {
+    sdEjected = sdSuspect = false;
+    cardState = CardState::Absent;
+    sdNextCheck = millis();
+    if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
+}
+
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
     recordSerialDiagnostic("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
                   screenX, screenY, wifiResetConfirmationVisible);
+
+    if (sdEjectConfirm) {
+        if (screenY < 98 || screenY >= 153 || screenX < 34 || screenX >= 286) return;
+        sdEjectConfirm = false;
+        if (screenX >= 162 && sdCardReady && !sdUpload.id && !sdSuspect &&
+            (!sdPlaybackActive || sdPlaybackId == sdConfirmTrack)) removeSdMedia(true);
+        else drawWiFiSetupScreen();
+        return;
+    }
 
     if (restartConfirmationVisible) {
         if (screenY < 98 || screenY >= 153) return;
@@ -6278,6 +6423,18 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         return;
     }
 
+    if (screenY >= 31 && screenY < 57 && screenX >= 192 && screenX < 314) {
+        if (cardState == CardState::Ejected && !sdJobPending) rearmSdSlot();
+        else if (sdUpload.id) showSdNotice("Finish or cancel upload first");
+        else if (sdCardReady && !sdSuspect) {
+            if (sdPlaybackActive) {
+                sdEjectConfirm = true;
+                sdConfirmTrack = sdPlaybackId;
+                drawWiFiSetupScreen();
+            } else removeSdMedia(true);
+        }
+        return;
+    }
     if (screenX >= WIFI_RESET_BUTTON_X &&
         screenX < WIFI_RESET_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
         screenY >= WIFI_SETUP_BUTTON_Y &&
@@ -6837,25 +6994,225 @@ bool initAudio() {
     return audioInitialized;
 }
 
+void submitSdJob(SdMedia::Job job) {
+    sdJobPending = true;
+    SdMedia::submit(job);
+}
+
 void initSdCard() {
-    pinMode(PIN_SD_CS, OUTPUT);
-    digitalWrite(PIN_SD_CS, HIGH);
-    SPI.begin(PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
-    // High-resolution tracks can exhaust the throughput of a 4 MHz SPI bus.
-    for (const uint32_t frequency : {20000000u, 10000000u, 4000000u}) {
-        if (!SD.begin(PIN_SD_CS, SPI, frequency, "/sd", 10)) continue;
-        sdCardReady = true;
-        // Cache the FAT free-space scan before playback. Writes refresh it
-        // while idle so directory requests never hold up SD refills.
-        sdCardBytes = SD.cardSize();
-        sdTotalBytes = SD.totalBytes();
-        sdUsedBytes = SD.usedBytes();
-        recordSerialDiagnostic("[SD] Mounted at %lu MHz; card capacity is %llu MiB\n",
-                      static_cast<unsigned long>(frequency / 1000000),
-                      static_cast<unsigned long long>(sdCardBytes / (1024 * 1024)));
+    sdGeneration = esp_random();
+    sdWorkerReady = SdMedia::begin(PIN_SD_CS, PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI);
+    if (!sdWorkerReady) {
+        cardState = CardState::Error;
+        sdLastEvent = "SD task unavailable";
         return;
     }
-    recordSerialDiagnostic("[SD] Mount failed; check the card and SPI wiring");
+    cardState = CardState::Probing;
+    submitSdJob(SdMedia::Job::Probe);
+}
+
+void sdEvent(const char* text) {
+    sdLastEvent = text;
+    recordSerialDiagnostic("[SD] %s", text);
+    showSdNotice(text);
+    if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
+}
+
+bool checkSdIdentity() {
+    if (!sdCardReady) return false;
+    if (SdMedia::matches(sdIdentity)) {
+        sdSuspect = false;
+        return true;
+    }
+    ++sdCheckFailures;
+    sdSuspect = true;
+    sdNextCheck = millis() + 150;
+    return false;
+}
+
+// The only path to SD.end(). First revoke the session and close every FS
+// handle, including the virtual ALAC source owned by the audio task.
+void removeSdMedia(bool eject) {
+    if (!sdCardReady || sdJobPending) return;
+    sdCardReady = false;
+    cardState = CardState::Removing;
+    sdSuspect = sdEjectConfirm = false;
+    sdEjected = eject;
+    ++sdContentsVersion;
+    cancelSdNavigation();
+    if (sdPlaybackActive) {
+        requestPlayerStop();
+        completePlayerStop();
+    }
+    sdPlaybackName[0] = sdPlaybackPath[0] = 0;
+    sdArtwork.reset();
+    sdArtworkSize = 0;
+    sdPcmFormat = {};
+    sdIndexDirectory.close();
+    sdMusicSearch.clear();
+    sdIndexEntries.reset();
+    sdIndexFolders.reset();
+    sdIndexFolderCount = 0;
+    sdIndexScanningFolder = SD_INDEX_UNUSED;
+    sdRootPending = sdIndexing = sdMusicAvailable = false;
+    touchPage.clear();
+    for (auto& page : webPages) page.clear();
+    sdBrowserEntries.reset();
+    sdBrowserCapacity = sdBrowserCount = sdBrowserOffset = 0;
+    sdBrowserScrollPx = 0;
+    sdBrowserLoading = false;
+    sdBrowserError = nullptr;
+    strcpy(sdBrowserPath, "/");
+    // Never unlink the old card's partial file on a replacement card.
+    if (sdUpload.id && sdIdentity && !sdUpload.cleanupPending && sdUpload.token[0]) {
+        interruptedUpload = sdUpload;
+        interruptedIdentity = sdIdentity;
+    }
+    sdUpload = {};
+    lastCompletedSdUpload = {};
+    sdUploadChunk.reset();
+    sdUploadChunkComplete = false;
+    sdUploadChunkSize = 0;
+    sdIdentity = sdCardBytes = sdTotalBytes = sdUsedBytes = sdSpiMHz = 0;
+    if (currentScreen == SCREEN_SD_BROWSER) {
+        menuMotionActive = menuTouchActive = menuSnapActive = false;
+        if (radioIsPlaying()) drawMainScreen();
+        else drawMenuScreen();
+    } else if (currentScreen == SCREEN_MAIN && mainShowsSd) drawMainScreen();
+    sdEvent(eject ? "Ejecting SD card..." : "SD card removed");
+    submitSdJob(SdMedia::Job::Unmount);
+}
+
+void handleSdEject() {
+    if (rejectDuringFirmwareInstall()) return;
+    if (wifiAPActive || !wifiCredentialsConfigured || radioWebServer.header("X-SD-Write") != "1") {
+        sendJsonError(403, "Use the SD player to eject");
+        return;
+    }
+    if (radioWebServer.arg("mount") == "1" && cardState == CardState::Ejected &&
+        radioWebServer.arg("generation") == String(sdGeneration)) {
+        rearmSdSlot();
+        sendPlayerState();
+        return;
+    }
+    if (!matchesSdSession() || sdUpload.id ||
+        (sdPlaybackActive && radioWebServer.arg("track") != String(sdPlaybackId))) {
+        sendJsonError(409, "Card or playback changed, or an upload is active");
+        return;
+    }
+    removeSdMedia(true);
+    sendPlayerState();
+}
+
+void updateSdMedia(uint32_t now) {
+    if (!sdWorkerReady) return;
+    using namespace SdMedia;
+    const uint32_t period = playbackState.running && !sdPlaybackActive ? 5000 : 2000;
+    if (sdJobPending) {
+        Info info;
+        if (!poll(info)) return;
+        sdJobPending = false;
+        sdMountAttempts += info.attempts;
+        sdNextCheck = now + period;
+        switch (info.result) {
+            case Result::Unmounted:
+                cardState = sdEjected ? CardState::Ejected : CardState::Absent;
+                if (sdEjected) sdEvent("Safe to remove SD card");
+                else sdNextCheck = now + 250;
+                break;
+            case Result::Absent:
+                // Require two consecutive misses before rearming an ejected slot.
+                if (sdEjected && !sdSuspect) {
+                    sdSuspect = true;
+                    sdNextCheck = now + 200;
+                    break;
+                }
+                if (sdEjected) {
+                    sdLastEvent = "SD card removed";
+                    cardState = CardState::Absent;
+                    if (currentScreen == SCREEN_WIFI_SETUP) drawWiFiSetupScreen();
+                }
+                sdSuspect = sdEjected = false;
+                cardState = CardState::Absent;
+                break;
+            case Result::Present:
+                sdSuspect = false;
+                if (!sdEjected) {
+                    cardState = CardState::Mounting;
+                    sdNextCheck = now;
+                }
+                break;
+            case Result::Failed:
+                if (cardState != CardState::Error) sdEvent("SD card mount failed");
+                cardState = CardState::Error;
+                sdNextCheck = now + 10000;
+                break;
+            case Result::Mounted:
+                sdIdentity = info.identity;
+                sdSpiMHz = info.hz / 1000000;
+                sdCardBytes = info.capacity;
+                sdTotalBytes = info.total;
+                sdUsedBytes = info.used;
+                if (!++sdGeneration) ++sdGeneration;
+                ++sdContentsVersion;
+                sdCardReady = true;
+                cardState = CardState::Ready;
+                // No synchronous directory walk on insertion.
+                if (ESP.getFreePsram() > 1024 * 1024) initSdIndex();
+                sdRootPending = true;
+                sdEvent("SD card inserted");
+                break;
+        }
+        return;
+    }
+
+    const bool due = static_cast<int32_t>(now - sdNextCheck) >= 0;
+    if (!sdCardReady) {
+        if (!due || !sdReadBudget(now)) return;
+        if (cardState == CardState::Mounting && ESP.getMaxAllocHeap() < 12 * 1024) return;
+        if (cardState == CardState::Mounting) submitSdJob(Job::Mount);
+        else {
+            if (!sdEjected && cardState != CardState::Error) cardState = CardState::Probing;
+            submitSdJob(Job::Probe);
+        }
+        return;
+    }
+
+    static uint32_t failedTrack = 0, failedAt = 0, retryAt = 0;
+    if (sdSuspect) {
+        if (due && !checkSdIdentity()) removeSdMedia(false);
+        return;
+    }
+    const bool readFault = sdPlaybackActive && !sdPaused &&
+        (playbackState.sdReadMisses >= 2 || (sdAlacPlayback && playbackState.alacReadFailed));
+    if (detectPin() == 0) {
+        checkSdIdentity();
+        return;
+    }
+    if (readFault) {
+        if (!failedAt || failedTrack != sdPlaybackId) {
+            failedTrack = sdPlaybackId;
+            failedAt = retryAt = now;
+            ++sdCheckFailures;
+        }
+        if (static_cast<int32_t>(now - retryAt) < 0) return;
+        retryAt = now + 500;
+        if (!checkSdIdentity()) return;
+        // Let a transient read recover and keep playing all buffered audio.
+        if (now - failedAt >= 2000 && !playbackState.bufferFilled) {
+            stopPlayerAudio();
+            finishSdPlayback("SD read failed");
+            sdEvent("SD read failed");
+        }
+        return;
+    }
+    failedAt = 0;
+    // No periodic bus traffic while streaming SD audio. During a transfer
+    // the write path validates the card before each operation.
+    if (!due || (sdPlaybackActive && !sdPaused && playbackState.running) ||
+        (sdUpload.id && now - sdUpload.updatedAt < 2000) || !sdReadBudget(now)) return;
+    sdNextCheck = now + period;
+    checkSdIdentity();
 }
 
 uint32_t readSdWaveOrOggRate(const char* path) {
@@ -6896,12 +7253,14 @@ uint32_t readSdWaveOrOggRate(const char* path) {
 }
 
 const char* playSdFile(const char* path, bool automatic) {
-    if (!audioInitialized || !sdCardReady || !path || !path[0]) {
+    if (!audioInitialized || !sdCardReady || sdSuspect || !path || !path[0]) {
         return "SD audio is unavailable";
     }
 
     // All entry points (including automatic advance) validate before stopSong.
     if (!sdReadBudget(millis())) return "Audio buffer filling, try again shortly";
+    if ((!sdPlaybackActive || sdPaused || !playbackState.running) && !checkSdIdentity())
+        return "SD card unavailable";
     if (playbackState.running && (ESP.getFreePsram() < 256 * 1024 ||
                                   ESP.getMaxAllocHeap() < 12 * 1024))
         return "Not enough memory to prepare the track";
@@ -6931,11 +7290,11 @@ const char* playSdFile(const char* path, bool automatic) {
     AlacHandle prepared;
     if (mayBeAlac) {
         prepared = prepareAlacSd(path, m4a, error);
-        if (error == SD_RATE_ERROR) showSdRateNotice();
+        if (error == SD_RATE_ERROR) showSdNotice();
         if (error) return error;
     }
     if (sampleRate > MAX_SD_SAMPLE_RATE) {
-        showSdRateNotice();
+        showSdNotice();
         return SD_RATE_ERROR;
     }
 
@@ -6965,6 +7324,7 @@ const char* playSdFile(const char* path, bool automatic) {
     runPlayerCommand([&](Audio& audio) {
         audio.sdSampleRateRejected.store(false, std::memory_order_relaxed);
         audio.sdDrained = false;
+        audio.sdReadMisses = 0;
         openedAlac = prepared && startAlacSd(audio, prepared, error);
         if (!openedAlac && !error) {
             audio.setOutputSampleRate(flac ? Audio::SR_ORIGIN : Audio::SR_48000,
@@ -6973,11 +7333,12 @@ const char* playSdFile(const char* path, bool automatic) {
         }
         // Finish SD metadata and cover reads before feeding the new track.
         if (!error) setAudioFeeding(false);
+        else audio.stopSong();
     });
     sdAlacPlayback = openedAlac;
     if (error) {
         finishSdPlayback(error == SD_RATE_ERROR ? "Playback stopped" : error);
-        if (error == SD_RATE_ERROR) showSdRateNotice();
+        if (error == SD_RATE_ERROR) showSdNotice();
         return error;
     }
     sdPcmFormat = {};
@@ -7023,9 +7384,10 @@ void updateRadio() {
     if (sdPlaybackActive && playbackState.sdSampleRateRejected) {
         stopPlayerAudio();
         finishSdPlayback("Playback stopped");
-        showSdRateNotice();
+        showSdNotice();
         return;
     }
+    if (sdPlaybackActive && sdSuspect) return;
     if (sdPlaybackActive && sdAlacPlayback && playbackState.alacReadFailed) {
         stopPlayerAudio();
         finishSdPlayback("ALAC packet read or decode failed");
@@ -7034,6 +7396,7 @@ void updateRadio() {
     const uint32_t now = millis();
     if (sdPlaybackActive && !playbackState.running && !playbackState.sdDrained &&
         now - sdPlaybackStartedAt >= 2000) {
+        stopPlayerAudio();
         finishSdPlayback("SD playback failed");
     }
     if (!sdPlaybackActive && !radioPlaybackStopped && selectedStationIndex >= 0 &&
@@ -7157,7 +7520,7 @@ void drawBootSplash(const char* status, bool firstFrame = false) {
 // ==========================================
 void setup() {
 
-    Serial.setTxBufferSize(3072);
+    Serial.setTxBufferSize(4096);
     Serial.setTxTimeoutMs(0);
     Serial.begin(115200);
     if (loadSavedWiFiCredentials()) {
@@ -7194,13 +7557,6 @@ void setup() {
     drawBootSplash("Preparing audio and SD card");
     initAudio();
     initSdCard();
-    if (sdCardReady) {
-        initSdIndex();
-        if (!sdMusicAvailable) {
-            File root = SD.open("/", FILE_READ);
-            if (root && root.isDirectory()) sdMusicSearch.push_back(std::move(root));
-        }
-    }
 
     if (wifiCredentialsConfigured) {
         drawBootSplash("Preparing radio");
@@ -7237,10 +7593,23 @@ constexpr size_t diagnosticsContentWidth = 70;
     enum Row {
         Source, Station, Track, Codec, Depth, Mclk, Buffer, Position, Network, Dma,
         EspStatus, CpuLoad, AudioStatus, Ram, Psram, Flash, Filesystem, Ntp, NtpPeer, Event,
+        SdState, SdCapacity, SdStats, SdEvent,
         M3uPlaylist, M3uStatus, M3uUrl1, M3uUrl2, M3uUrl3, M3uUrl4, M3uPrior1, M3uPrior2, RowCount
     };
 using DiagnosticsRows = char[RowCount][diagnosticsContentWidth + 1];
 
+// Shared, rate-limited samples. JSON uses numeric values directly.
+struct StorageStats {
+    uint32_t sampledAt, filesystemSampledAt;
+    unsigned long freeHeap, totalHeap, minHeap;
+    unsigned long freePsram, totalPsram, minPsram;
+    unsigned long flash, image, appPartition;
+    unsigned long fsUsed, fsTotal;
+    bool sampled, imageSampled, fsSampled;
+};
+static StorageStats storage = {};
+int coreLoad[2] = {-1, -1};
+int32_t rssi = 0;
 const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
     constexpr size_t contentWidth = diagnosticsContentWidth;
     static DiagnosticsRows rows;
@@ -7344,7 +7713,6 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
 
     static uint32_t lastWifiSample = 0;
     static bool wasConnected = false;
-    static int32_t rssi = 0;
     if (wifiConnected && (!wasConnected || now - lastWifiSample >= 2000)) {
         rssi = WiFi.RSSI();
         lastWifiSample = now;
@@ -7385,7 +7753,7 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
     const int64_t cpuElapsed = cpuNow - cpuSampleAt;
     if (!cpuSampleAt || cpuElapsed >= 2000000) {
         // Sample only the two idle counters. No task enumeration or stack scan.
-        cpuSampleReady = cpuSampleAt && cpuElapsed <= 5000000;
+        cpuSampleReady = cpuSampleAt && cpuElapsed <= 12000000;
         for (int core = 0; core < 2; ++core) {
             const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
             const auto idleDelta = static_cast<configRUN_TIME_COUNTER_TYPE>(idle - previousIdle[core]);
@@ -7397,6 +7765,7 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         }
         cpuSampleAt = cpuNow;
     }
+    for (int i = 0; i < 2; ++i) coreLoad[i] = cpuSampleReady ? int(cpuBusy[i]) : -1;
     if (cpuSampleReady) {
         row(CpuLoad, "CPU load     Core 0 %3u%%             Core 1 %3u%%", cpuBusy[0], cpuBusy[1]);
     } else {
@@ -7414,15 +7783,6 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         row(AudioStatus, "I2S status   Ready");
     }
 
-    struct StorageStats {
-        uint32_t sampledAt, filesystemSampledAt;
-        unsigned long freeHeap, totalHeap, minHeap;
-        unsigned long freePsram, totalPsram, minPsram;
-        unsigned long flash, image, appPartition;
-        unsigned long fsUsed, fsTotal;
-        bool sampled, imageSampled, fsSampled;
-    };
-    static StorageStats storage = {};
     if (!storage.sampled || now - storage.sampledAt >= 2000) {
         storage.sampledAt = now;
         storage.sampled = true;
@@ -7495,6 +7855,17 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
     portEXIT_CRITICAL(&serialEventMux);
     event[strcspn(event, "\r\n")] = '\0';
     row(Event, "Last event   %s", event[0] ? event : "--");
+    unsigned indexed = 0;
+    for (uint16_t i = 0; i < sdIndexFolderCount; ++i)
+        if (sdIndexFolders.get()[i].ready) ++indexed;
+    row(SdState, "SD card      %-10s SPI %lu MHz   Generation %lu", sdStateName(),
+        (unsigned long)sdSpiMHz, (unsigned long)sdGeneration);
+    row(SdCapacity, "SD MiB       Card %llu    Used %llu    Free %llu",
+        sdCardBytes >> 20, sdUsedBytes >> 20, (sdTotalBytes - min(sdTotalBytes, sdUsedBytes)) >> 20);
+    row(SdStats, "SD index     %u/%u folders    Errors %lu    Mount attempts %lu",
+        indexed, unsigned(SD_INDEX_FOLDER_LIMIT), (unsigned long)sdCheckFailures,
+        (unsigned long)sdMountAttempts);
+    row(SdEvent, "SD event     %s", sdLastEvent);
     row(M3uPlaylist, "M3U/XSPF URL %s", m3u.playlist[0] ? m3u.playlist : "--");
     row(M3uStatus, "M3U attempt  #%lu %s", static_cast<unsigned long>(m3u.number), m3u.status);
     static_assert(M3U_URL_COLUMNS + 2 == contentWidth);
@@ -7514,6 +7885,172 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
 
     return rows;
 }
+}
+
+// Allocate response data in PSRAM so a slow client cannot consume audio DMA memory.
+class DashboardAllocator final : public ArduinoJson::Allocator {
+public:
+    void* allocate(size_t n) override { return ps_malloc(n); }
+    void deallocate(void* p) override { free(p); }
+    void* reallocate(void* p, size_t n) override { return ps_realloc(p, n); }
+};
+
+void sendDashboardMetrics() {
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    if (!(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS)) {
+        sendJsonError(403, "Web diagnostics are disabled");
+        return;
+    }
+    if (getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing) {
+        radioWebServer.send(200, "application/json", R"({"installing":true})");
+        return;
+    }
+    if (ESP.getFreePsram() < 256 * 1024) {
+        sendJsonError(503, "Monitoring deferred to protect audio");
+        return;
+    }
+    const uint32_t now = millis();
+    collectDiagnosticsRows(now, false);
+    const auto& a = playbackState;
+    const bool active = radioIsPlaying();
+    const bool sd = sdPlaybackActive;
+    const bool alac = sd && sdAlacPlayback;
+    requestReadTiming(sd && !sdPaused);
+    DashboardAllocator allocator;
+    JsonDocument d(&allocator);
+    d["ms"] = now;
+    d["uptime"] = esp_timer_get_time() / 1000000;
+    d["version"] = FIRMWARE_VERSION;
+    d["playing"] = active && !sdPaused;
+    d["paused"] = sdPaused;
+    d["status"] = sdPaused ? "Paused" : active ? "Playing" : radioPlaybackStopped ? "Stopped" : radioStatus;
+    d["sd"] = sd;
+    d["name"] = sd ? sdPlaybackName : mainStationName();
+    d["title"] = trackTitle;
+    d["artist"] = trackArtist;
+    d["album"] = trackAlbum;
+    d["volume"] = a.volume;
+    d["steps"] = a.volumeSteps;
+    d["muted"] = a.muted;
+    if (sd) {
+        d["track"] = sdPlaybackId;
+        d["elapsed"] = sdPlaybackOffset + a.elapsed;
+        d["duration"] = sdTrackDuration();
+        if (sdArtwork) d["cover"] = sdArtworkVersion;
+    } else if (selectedStationIndex >= 0 && size_t(selectedStationIndex) < radioStationCount) {
+        const auto& station = radioStations[selectedStationIndex];
+        d["station"] = station.id;
+        if (station.iconExtension) d["cover"] = station.iconVersion;
+    }
+    if (active) {
+        d["codec"] = alac ? "ALAC" : a.codec;
+        d["rate"] = sd && sdPcmFormat.sampleRate ? sdPcmFormat.sampleRate : a.sampleRate;
+        d["bits"] = sd && sdPcmFormat.bitDepth ? sdPcmFormat.bitDepth : a.bitsPerSample;
+        d["bitrate"] = a.bitrate;
+        d["output"] = a.i2sOutputRate;
+        d["filled"] = min(a.bufferCapacity, a.bufferFilled);
+        d["capacity"] = a.bufferCapacity;
+        d["tail"] = sd && a.sdBuffered;
+    }
+    d["i2s"] = !audioInitialized ? "Initialization failed" :
+        a.i2sOutputRate && (a.i2sClockResult != ESP_OK || a.i2sEnableResult != ESP_OK)
+        ? "Configuration failed" : "Ready";
+    d["mclk"] = PIN_MCLK >= 0;
+    d["inBytes"] = a.incomingBytes;
+    d["outBytes"] = a.consumedBytes;
+    d["underruns"] = a.inputUnderruns;
+    d["dma"] = a.dmaBacklogRecoveries;
+    d["dmaTime"] = a.dmaRecoveryUptimeSeconds;
+    if (coreLoad[0] >= 0) {
+        d["cpu0"] = coreLoad[0];
+        d["cpu1"] = coreLoad[1];
+    }
+    d["ram"] = storage.totalHeap;
+    d["free"] = storage.freeHeap;
+    d["minFree"] = storage.minHeap;
+    d["psram"] = storage.totalPsram;
+    d["psFree"] = storage.freePsram;
+    d["minPs"] = storage.minPsram;
+    d["flash"] = storage.flash;
+    d["slot"] = storage.appPartition;
+    if (storage.imageSampled) d["image"] = storage.image;
+    if (storage.fsSampled) {
+        d["fsUsed"] = storage.fsUsed;
+        d["fs"] = storage.fsTotal;
+    }
+    d["wifi"] = wifiAPActive ? "Setup hotspot" : wifiConnected ? "Connected" : "Disconnected";
+    if (wifiConnected) d["rssi"] = rssi;
+    if (wifiConnected || wifiAPActive) d["ip"] = (wifiAPActive ? WiFi.softAPIP() : WiFi.localIP()).toString();
+    portENTER_CRITICAL(&ntpSyncMux);
+    const NtpSyncRecord sync = lastNtpSync;
+    portEXIT_CRITICAL(&ntpSyncMux);
+    if (sync.count) {
+        d["ntp"] = sync.time;
+        d["peer"] = sync.peerIp;
+        d["server"] = sync.server;
+    }
+    d["card"] = sdUpload.id ? "writing" : sd && !sdPaused ? "reading" : sdStateName();
+    d["spi"] = sdSpiMHz;
+    d["generation"] = sdGeneration;
+    d["cardSize"] = sdCardBytes;
+    d["total"] = sdTotalBytes;
+    d["used"] = sdUsedBytes;
+    d["limit"] = SD_INDEX_FOLDER_LIMIT;
+    unsigned indexed = 0;
+    for (uint16_t i = 0; i < sdIndexFolderCount; ++i)
+        if (sdIndexFolders.get()[i].ready) ++indexed;
+    d["folders"] = indexed;
+    d["errors"] = sdCheckFailures;
+    d["attempts"] = sdMountAttempts;
+    d["cardEvent"] = sdLastEvent;
+    if (sd) {
+        const auto reads = alac ? alacReadStats() : AlacReadStats{a.readCount, a.readMicros, a.readBytes};
+        d["reads"] = reads.count;
+        d["readUs"] = reads.micros;
+        d["readBytes"] = reads.bytes;
+    }
+    const uint32_t after = strtoul(radioWebServer.arg("after").c_str(), nullptr, 10);
+    portENTER_CRITICAL(&serialEventMux);
+    const M3uDiagnostic playlist = m3uDiagnostic;
+    const uint32_t end = webSequence;
+    portEXIT_CRITICAL(&serialEventMux);
+    d["seq"] = end;
+    JsonArray events = d["events"].to<JsonArray>();
+    const unsigned available = min(end, uint32_t(WEB_EVENT_COUNT));
+    for (uint32_t index = end - available; index < end; ++index) {
+        if (after <= end && index < after) continue;
+        portENTER_CRITICAL(&serialEventMux);
+        WebEvent event = webEvents[index % WEB_EVENT_COUNT];
+        portEXIT_CRITICAL(&serialEventMux);
+        if (event.sequence != index + 1) continue;
+        auto pair = events.add<JsonArray>();
+        pair.add(event.timestamp);
+        pair.add(event.text);
+    }
+    if (playlist.number || playlist.playlist[0]) {
+        d["playlist"] = playlist.playlist;
+        d["stream"] = playlist.url;
+        d["attempt"] = playlist.number;
+        d["result"] = playlist.status;
+        auto prior = d["prior"].to<JsonArray>();
+        for (const auto& entry : playlist.earlier) if (entry.number) {
+            auto item = prior.add<JsonArray>();
+            item.add(entry.number);
+            item.add(entry.result);
+            item.add(entry.url);
+        }
+    }
+    const size_t length = measureJson(d);
+    std::unique_ptr<char, decltype(&free)> body(
+        length <= 8192 && !d.overflowed() ? static_cast<char*>(ps_malloc(length + 1)) : nullptr, &free);
+    if (!body) {
+        sendJsonError(503, "Insufficient diagnostics memory");
+        return;
+    }
+    serializeJson(d, body.get(), length + 1);
+    radioWebServer.setContentLength(length);
+    radioWebServer.send(200, "application/json", "");
+    radioWebServer.sendContent(body.get(), length);
 }
 
 void sendDiagnosticsMetrics() {
@@ -7572,7 +8109,7 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
 
     // Absolute cursor addresses keep every write inside the rectangle.
     // No producer other than this function writes application serial output.
-    static char frame[3072];
+    static char frame[4096];
     size_t length = 0;
     auto append = [&]<typename... Args>(const char* format, Args... args) {
         const size_t room = sizeof(frame) - length;
@@ -7634,11 +8171,12 @@ void loop() {
         else drawWiFiSetupScreen();
     }
 
-    if (sdRateNoticeVisible && millis() - sdRateNoticeStartedAt >= SD_RATE_NOTICE_MS) {
-        sdRateNoticeVisible = false;
+    if (sdNoticeVisible && millis() - sdNoticeStartedAt >= SD_NOTICE_MS) {
+        sdNoticeVisible = false;
         drawTopBar();
     }
 
+    updateSdMedia(now);
     // Touch: cycle through the available screens
     updateTouch();
     if (maintenanceRestartAt) return;
@@ -7647,10 +8185,10 @@ void loop() {
     // WiFi management
     updateWiFi();
     updateRadio();
-    updateSdNavigation(now);
+    if (!sdSuspect) updateSdNavigation(now);
     updateStationImport();
     updateSdBrowser(now);
-    updateWebPages(now);
+    if (sdCardReady && !sdSuspect) updateWebPages(now);
     expireSdUpload(now);
     updateAudioBufferBar(millis());
     updateSdProgress();

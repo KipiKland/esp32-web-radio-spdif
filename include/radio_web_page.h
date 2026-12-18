@@ -3,6 +3,7 @@
 class WebServer;
 
 enum class RadioWebPage {
+    Diagnostics,
     Player,
     Settings,
     WiFiSetup
