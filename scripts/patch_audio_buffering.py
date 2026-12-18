@@ -579,3 +579,15 @@ patch("Audio.cpp", (
     }""",
     ),
 ))
+
+# evt_eof also fires on header timeout. Only the drained local-file branch
+# may advance the album. Publish the flag together with isRunning().
+patch("Audio.h", (
+    (("    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;",
+      "    std::atomic<bool> sdPaused = false;"),
+     "    std::atomic<bool> sdPaused = false;\n    bool sdDrained = false;\n    bool sdBuffered() const { return m_dataMode == AUDIO_LOCALFILE && m_f_allDataReceived; }"),
+))
+patch("Audio.cpp", (
+    ("    exit:\n        ps_ptr<char> afn;",
+     "        sdDrained = true;\n    exit:\n        ps_ptr<char> afn;"),
+))

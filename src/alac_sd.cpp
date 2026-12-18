@@ -11,6 +11,7 @@
 namespace {
 constexpr char pcmPath[] = "/decoded-alac.wav";
 bool readFailed;
+constexpr char notAlac[] = "Expected an Apple Lossless track";
 uint32_t trackDuration;
 bool trackCanSeek;
 SdPcmFormat trackPcmFormat;
@@ -213,7 +214,10 @@ public:
         seekable = !caf;
         esp_extractor_stream_info_t info{};
         if (!readContainerInfo(input, caf, extractor, info)) return "Cannot read container audio track";
-        if (info.audio_info.format != ESP_EXTRACTOR_AUDIO_FORMAT_ALAC) return "Expected an Apple Lossless track";
+        if (info.audio_info.format != ESP_EXTRACTOR_AUDIO_FORMAT_ALAC) {
+            if (info.audio_info.sample_rate > MAX_SD_SAMPLE_RATE) return SD_RATE_ERROR;
+            return notAlac;
+        }
         identifiedAlac = true;
         esp_alac_dec_cfg_t cfg{};
         cfg.codec_spec_info = info.spec_info;
@@ -342,32 +346,31 @@ private:
 };
 }
 
-uint32_t readSdContainerSampleRate(const char* path) {
-    File input = SD.open(path, FILE_READ);
-    uint8_t signature[4];
-    if (!input || input.read(signature, sizeof(signature)) != sizeof(signature)) return 0;
-    esp_extractor_handle_t extractor = nullptr;
-    esp_extractor_stream_info_t info{};
-    const bool read = readContainerInfo(input, !memcmp(signature, "caff", 4), extractor, info);
-    uint32_t rate = read ? info.audio_info.sample_rate : 0;
-    if (read && info.audio_info.format == ESP_EXTRACTOR_AUDIO_FORMAT_ALAC &&
-        info.spec_info && info.spec_info_len >= 24) {
-        rate = be32(info.spec_info + info.spec_info_len - 4);
-    }
-    if (extractor) esp_extractor_close(extractor);
-    return rate;
+struct PreparedAlac {
+    std::shared_ptr<AlacFile> file = std::make_shared<AlacFile>();
+    fs::FS source{std::make_shared<TrackFs>(file)};
+};
+
+AlacHandle prepareAlacSd(const char* path, bool allowM4aFallback, const char*& error,
+                         uint32_t startSeconds) {
+    auto prepared = std::make_shared<PreparedAlac>();
+    bool identifiedAlac = false;
+    error = prepared->file->prepare(path, identifiedAlac, startSeconds);
+    if (!error) return prepared;
+    if (allowM4aFallback && !identifiedAlac && error == notAlac)
+        error = nullptr;
+    return {};
 }
 
-bool connectAlacSd(Audio &player, const char *path, bool allowM4aFallback,
-                   const char *&error, uint32_t startSeconds) {
-    auto file = std::make_shared<AlacFile>();
-    bool identifiedAlac = false;
-    error = file->prepare(path, identifiedAlac, startSeconds);
-    if (error) {
-        if (allowM4aFallback && !identifiedAlac) error = nullptr;
-        return false;
-    }
-    fs::FS source(std::make_shared<TrackFs>(file));
+bool connectAlacSd(Audio& player, const char* path, bool allowM4aFallback,
+                   const char*& error, uint32_t startSeconds) {
+    auto prepared = prepareAlacSd(path, allowM4aFallback, error, startSeconds);
+    return prepared && startAlacSd(player, prepared, error);
+}
+
+bool startAlacSd(Audio& player, const AlacHandle& prepared, const char*& error) {
+    auto& file = prepared->file;
+    auto& source = prepared->source;
     player.setOutputSampleRate(Audio::SR_ORIGIN, file->pcmFormat().sampleRate);
     if (player.connecttoFS(source, pcmPath)) {
         readFailed = false;

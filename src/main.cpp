@@ -11,6 +11,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <cstdarg>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -754,7 +755,8 @@ void setScreenMode(ScreenMode mode);
 void drawWiFiSetupScreen();
 bool radioIsPlaying();
 void selectRadio(size_t stationIndex);
-const char* playSdFile(const char* path);
+const char* playSdFile(const char* path, bool automatic = false);
+void cancelSdNavigation();
 bool prepareSdArtwork(const char* path);
 uint32_t sdTrackDuration();
 void requestAdjacentSdTrack(int direction);
@@ -796,6 +798,7 @@ bool setSdPaused(bool paused) {
         setAudioFeeding(!paused);
     });
     sdPaused = paused;
+    if (paused) cancelSdNavigation();
     drawTransport();
     return true;
 }
@@ -3268,12 +3271,15 @@ struct SdNavigation {
     uint32_t lastRead;
     int direction;
     int rejectedDirection;
+    bool automatic;
+    bool ready;
 };
 
 SdNavigation sdNavigation{};
 
 bool sdNavigationPending() {
-    return sdNavigation.direction != 0 && sdNavigation.trackId == sdPlaybackId && sdPlaybackActive;
+    return sdPlaybackActive && sdNavigation.trackId == sdPlaybackId && sdNavigation.direction &&
+           (!sdNavigation.automatic || playbackState.sdDrained);
 }
 
 void considerSdNeighbor(const SdIndexEntry& entry) {
@@ -3288,19 +3294,45 @@ void considerSdNeighbor(const SdIndexEntry& entry) {
     strlcpy(sdNavigation.candidate, entry.path, sizeof(sdNavigation.candidate));
 }
 
-void finishSdNavigation() {
-    sdNavigation.directory.close();
-    const int direction = sdNavigation.direction;
-    sdNavigation.direction = 0;
-    sdNavigation.rejectedDirection = 0;
-    if (sdNavigation.candidate[0] && playSdFile(sdNavigation.candidate) == SD_RATE_ERROR) {
-        sdNavigation.rejectedDirection = direction;
-    }
+// Only spend spare SPI bandwidth. Radio needs no SD refills, but a low
+// network buffer still takes priority over optional UI work.
+bool sdReadBudget(uint32_t now) {
+    if (!playbackState.running || sdPaused || (sdPlaybackActive && playbackState.sdBuffered)) return true;
+    if (!playbackState.bufferCapacity) return false;
+    if (!sdPlaybackActive) return playbackState.bufferFilled >=
+        min(playbackState.bufferCapacity / 2, std::max<uint32_t>(16 * 1024, playbackState.bitrate / 4));
+    if (static_cast<int32_t>(now - sdPlaybackStartedAt) < 500) return false;
+    const uint32_t reserve = min(playbackState.bufferCapacity / 2,
+        std::max<uint32_t>(64 * 1024, playbackState.bitrate / 4));
+    return playbackState.bufferFilled >= reserve;
 }
 
-void requestAdjacentSdTrack(int direction) {
+bool takeSdReadSlot(uint32_t now) {
+    static uint32_t lastRead;
+    if (!sdReadBudget(now)) return false;
+    if (playbackState.running && !sdPaused) {
+        if (now - lastRead < (sdPlaybackActive ? 40u : 10u)) return false;
+        lastRead = now;
+    }
+    return true;
+}
+
+void finishSdNavigation() {
+    sdNavigation.directory.close();
+    sdNavigation.ready = true;
+}
+
+void cancelSdNavigation() {
+    sdNavigation.directory.close();
+    sdNavigation.direction = 0;
+    sdNavigation.rejectedDirection = 0;
+}
+
+void beginSdNavigation(int direction, bool automatic) {
     sdNavigation.directory.close();
     sdNavigation.direction = direction;
+    sdNavigation.automatic = automatic;
+    sdNavigation.ready = false;
     const bool skipRejected = sdNavigation.trackId == sdPlaybackId &&
                               sdNavigation.rejectedDirection == direction;
     strlcpy(sdNavigation.searchFrom, skipRejected ? sdNavigation.candidate : sdPlaybackPath,
@@ -3322,20 +3354,47 @@ void requestAdjacentSdTrack(int direction) {
     finishSdNavigation();
 }
 
-void updateSdNavigation(uint32_t now) {
-    if (!sdNavigation.direction) return;
-    if (!sdPlaybackActive || sdNavigation.trackId != sdPlaybackId) {
-        sdNavigation.directory.close();
-        sdNavigation.direction = 0;
+void requestAdjacentSdTrack(int direction) {
+    if (sdNavigation.trackId == sdPlaybackId && sdNavigation.direction == direction &&
+        sdNavigation.automatic) {
+        sdNavigation.automatic = false;
         return;
     }
-    if (now - sdNavigation.lastRead < 80) return;
-    const uint32_t duration = sdTrackDuration();
-    const bool nearEnd = duration && duration <= sdPlaybackOffset + playbackState.elapsed + 2;
-    const uint32_t twoSecondsOfInput = std::max<uint32_t>(16 * 1024, playbackState.bitrate / 4);
-    const uint32_t reserve = min(playbackState.bufferCapacity / 2, twoSecondsOfInput);
-    if (!sdPaused && !nearEnd && (!reserve || playbackState.bufferFilled < reserve)) return;
+    beginSdNavigation(direction, false);
+}
 
+void updateSdNavigation(uint32_t now) {
+    if (!sdPlaybackActive || playerStopPending) {
+        if (sdNavigation.direction) cancelSdNavigation();
+        return;
+    }
+    if (!playbackState.running && !playbackState.sdDrained) return;
+    if (sdPaused && !sdNavigationPending()) return;
+    if (sdNavigation.trackId != sdPlaybackId || !sdNavigation.direction)
+        beginSdNavigation(1, true);
+
+    const bool ended = playbackState.sdDrained && !playbackState.running && !sdPaused;
+    if (sdNavigation.ready) {
+        if (sdNavigation.automatic && !ended) return;
+        if (!sdNavigation.candidate[0]) {
+            sdNavigation.direction = 0;
+            if (ended) finishSdPlayback("SD playback finished");
+            return;
+        }
+        if (!sdReadBudget(now)) return;
+        const int direction = sdNavigation.direction;
+        sdNavigation.direction = 0;
+        const char* error = playSdFile(sdNavigation.candidate, sdNavigation.automatic);
+        if (error && sdPlaybackActive) {
+            recordSerialDiagnostic("[SD] %s: %s", sdNavigation.candidate, error);
+            // Advance the search key even when a bad file is skipped at EOF.
+            if (ended || error == SD_RATE_ERROR) sdNavigation.rejectedDirection = direction;
+            if (ended) beginSdNavigation(1, true);
+        }
+        return;
+    }
+    if (playbackState.running && !sdPaused && now - sdNavigation.lastRead < 80) return;
+    if (!takeSdReadSlot(now)) return;
     sdNavigation.lastRead = now;
     if (!sdNavigation.directory) {
         sdNavigation.directory = SD.open(sdNavigation.folder, FILE_READ);
@@ -3348,6 +3407,117 @@ void updateSdNavigation(uint32_t now) {
         case SdListingRead::End: finishSdNavigation(); break;
         default: break;
     }
+}
+
+constexpr size_t SD_PAGE_SIZE = 32;
+
+// A persistent directory cursor makes forward paging linear. Read one extra
+// entry to distinguish a full last page from a page with a successor.
+struct SdPage {
+    char path[SD_PATH_MAX] = {};
+    File directory;
+    std::unique_ptr<SdIndexEntry, decltype(&free)> entries{nullptr, &free};
+    uint32_t offset = 0, skip = 0, lastRequest = 0;
+    size_t count = 0;
+    bool ready = false, truncated = false;
+    const char* error = nullptr;
+
+    bool more() const { return count > SD_PAGE_SIZE; }
+
+    void complete() {
+        // Keep the lookahead entry in its original slot for the next page.
+        auto* first = entries.get();
+        std::sort(first, first + min(count, SD_PAGE_SIZE),
+            [](const SdIndexEntry& a, const SdIndexEntry& b) {
+                if (a.directory != b.directory) return a.directory;
+                return compareSdTrackPaths(a.path, b.path) < 0;
+            });
+        ready = true;
+    }
+
+    void clear() {
+        directory.close();
+        path[0] = 0;
+        entries.reset();
+        count = 0;
+        ready = truncated = false;
+        error = nullptr;
+    }
+
+    void request(const char* folder, uint32_t start) {
+        lastRequest = millis();
+        const bool same = !strcmp(path, folder);
+        if (same && start == offset && !error) return;
+        const bool forward = same && directory && more() && start == offset + SD_PAGE_SIZE;
+        if (!forward) directory.close();
+        if (!entries && ESP.getFreePsram() >= 256 * 1024) entries.reset(static_cast<SdIndexEntry*>(
+            ps_malloc((SD_PAGE_SIZE + 1) * sizeof(SdIndexEntry))));
+        strlcpy(path, folder, sizeof(path));
+        offset = start;
+        count = 0;
+        skip = start;
+        ready = truncated = false;
+        error = nullptr;
+        if (!entries) {
+            error = "Not enough memory for folder";
+            return;
+        }
+        const uint16_t cached = readySdIndexFolder(path);
+        if (cached != SD_INDEX_UNUSED) {
+            directory.close();
+            truncated = sdIndexFolders.get()[cached].truncated;
+            for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT && !more(); ++i) {
+                const auto& entry = sdIndexEntries.get()[i];
+                if (entry.parent != cached) continue;
+                if (skip) --skip;
+                else entries.get()[count++] = entry;
+            }
+            complete();
+        } else if (forward) {
+            entries.get()[0] = entries.get()[SD_PAGE_SIZE];
+            count = 1;
+            skip = 0;
+        }
+    }
+
+    void step(uint32_t now) {
+        if (!path[0] || ready || error || !takeSdReadSlot(now)) return;
+        if (!directory) {
+            directory = SD.open(path, FILE_READ);
+            if (!directory || !directory.isDirectory()) {
+                directory.close();
+                error = "Could not open folder";
+            }
+            return;
+        }
+        switch (readSdListingEntry(directory, path, entries.get()[count])) {
+            case SdListingRead::Entry:
+                if (skip) --skip;
+                else ++count;
+                if (more()) complete();
+                break;
+            case SdListingRead::End:
+                directory.close();
+                complete();
+                break;
+            case SdListingRead::TooLong: truncated = true; break;
+            default: break;
+        }
+    }
+};
+
+SdPage webPages[2], touchPage;
+uint32_t sdContentsVersion = 0;
+
+void updateWebPages(uint32_t now) {
+    static unsigned next;
+    for (auto& page : webPages) {
+        if (page.path[0] && now - page.lastRequest > 30000) page.clear();
+    }
+    auto& page = webPages[next];
+    page.step(now);
+    webPages[next ^ 1].step(now);
+    next ^= 1;
 }
 
 void handleGetSdListing() {
@@ -3376,13 +3546,34 @@ void handleGetSdListing() {
     JsonArray entries = document["entries"].to<JsonArray>();
 
     if (sdCardReady) {
-        constexpr size_t maxEntries = 128;
-        size_t count = 0;
-        auto appendEntry = [&](const SdIndexEntry& entry) {
-            if (count >= maxEntries) {
-                document["truncated"] = true;
-                return false;
+        const long offset = radioWebServer.arg("offset").toInt();
+        if (offset < 0 || offset % SD_PAGE_SIZE) {
+            sendJsonError(400, "Invalid page offset");
+            return;
+        }
+        SdPage* page = &webPages[0];
+        for (auto& slot : webPages) {
+            if (strcmp(slot.path, path) == 0 && slot.offset == uint32_t(offset)) {
+                page = &slot;
+                break;
             }
+            if (!strcmp(slot.path, path) && slot.offset + SD_PAGE_SIZE == offset && slot.more())
+                page = &slot;
+            else if (strcmp(page->path, path) && (!slot.path[0] ||
+                     millis() - slot.lastRequest > millis() - page->lastRequest)) page = &slot;
+        }
+        page->request(path, offset);
+        if (page->error) {
+            sendJsonError(503, page->error);
+            return;
+        }
+        document["version"] = sdContentsVersion;
+        document["pending"] = !page->ready;
+        document["more"] = page->more();
+        document["truncated"] = page->truncated;
+        document["pageSize"] = SD_PAGE_SIZE;
+        for (size_t i = 0; page->ready && i < min(page->count, SD_PAGE_SIZE); ++i) {
+            const auto& entry = page->entries.get()[i];
             const char* slash = strrchr(entry.path, '/');
             JsonObject item = entries.add<JsonObject>();
             item["name"] = String(slash ? slash + 1 : entry.path);
@@ -3391,35 +3582,6 @@ void handleGetSdListing() {
             item["size"] = entry.size;
             item["playable"] = !entry.directory;
             item["playing"] = sdPlaybackActive && strcmp(entry.path, sdPlaybackPath) == 0;
-            ++count;
-            return true;
-        };
-
-        const uint16_t cached = readySdIndexFolder(path);
-        if (cached != SD_INDEX_UNUSED) {
-            document["truncated"] = sdIndexFolders.get()[cached].truncated;
-            for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
-                const auto& entry = sdIndexEntries.get()[i];
-                if (entry.parent == cached && !appendEntry(entry)) break;
-            }
-        } else {
-            if (sdPlaybackActive || (playbackState.running && playbackState.bufferCapacity &&
-                playbackState.bufferFilled < playbackState.bufferCapacity / 2)) {
-                sendJsonError(503, "Folder is not cached yet. Retry when playback is idle.");
-                return;
-            }
-            File directory = SD.open(path, FILE_READ);
-            if (!directory || !directory.isDirectory()) {
-                sendJsonError(404, "SD card directory not found");
-                return;
-            }
-            SdIndexEntry entry = {};
-            for (;;) {
-                const auto status = readSdListingEntry(directory, path, entry);
-                if (status == SdListingRead::End) break;
-                if (status == SdListingRead::TooLong) document["truncated"] = true;
-                if (status == SdListingRead::Entry && !appendEntry(entry)) break;
-            }
         }
     }
 
@@ -3455,16 +3617,8 @@ void handlePlaySdFile() {
         sendJsonError(400, "Invalid SD card file path");
         return;
     }
-    File file = SD.open(path, FILE_READ);
-    if (!file || file.isDirectory()) {
-        file.close();
-        sendJsonError(404, "SD card file not found");
-        return;
-    }
-    const bool playable = file.size() > 0 && isSupportedSdAudioFile(path);
-    file.close();
-    if (!playable) {
-        sendJsonError(415, "This file format is not supported or the file is empty");
+    if (!isSupportedSdAudioFile(path)) {
+        sendJsonError(415, "Unsupported audio format");
         return;
     }
     if (const char* error = playSdFile(path)) {
@@ -3551,6 +3705,8 @@ void sendPlayerState() {
     document["playing"] = radioIsPlaying() && !sdPaused;
     document["sdPlayback"] = sdPlaybackActive;
     document["sdPaused"] = sdPaused;
+    document["sdContentsVersion"] = sdContentsVersion;
+    document["sdNavigating"] = sdNavigationPending();
     document["sdSelectionCleared"] = sdSelectionCleared();
     document["canStartPlayback"] = playerCanStart();
     document["sdWriteAvailable"] = canWriteSdCard();
@@ -3644,6 +3800,12 @@ void handlePlayerControl() {
         }
         radioPlaybackStopped = false;
         selectRadio(stationIndex);
+    } else if (strcmp(action, "previous") == 0 || strcmp(action, "next") == 0) {
+        if (!sdPlaybackActive || document["sdPlaybackId"].as<uint32_t>() != sdPlaybackId) {
+            sendJsonError(409, "The SD track has changed");
+            return;
+        }
+        requestAdjacentSdTrack(strcmp(action, "next") == 0 ? 1 : -1);
     } else if (strcmp(action, "stop") == 0) {
         requestPlayerStop();
     } else if (strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0) {
@@ -5454,7 +5616,7 @@ void readSdBrowserTags(SdBrowserEntry& entry) {
 }
 
 std::vector<File> sdMusicSearch;
-File sdBrowserDirectory;
+uint32_t sdBrowserOffset = 0;
 char sdBrowserPath[SD_PATH_MAX] = "/";
 std::unique_ptr<SdBrowserEntry, decltype(&free)> sdBrowserEntries(nullptr, &free);
 size_t sdBrowserCount = 0;
@@ -5466,7 +5628,7 @@ const char* sdBrowserError = nullptr;
 bool appendSdBrowserEntry(const char* path, bool directory) {
     if (sdBrowserCount == sdBrowserCapacity) {
         // Keep browsing allocations in PSRAM and leave room for playback buffers.
-        constexpr size_t maxEntries = 512 * 1024 / sizeof(SdBrowserEntry);
+        constexpr size_t maxEntries = SD_PAGE_SIZE;
         const size_t capacity = min(maxEntries, sdBrowserCapacity ? sdBrowserCapacity * 2 : 16);
         if (capacity == sdBrowserCapacity) return false;
         auto* entries = static_cast<SdBrowserEntry*>(ps_malloc(capacity * sizeof(SdBrowserEntry)));
@@ -5508,20 +5670,16 @@ void drawBrowserHeading(const char* title) {
 }
 
 int sdBrowserCardY() {
-    return strcmp(sdBrowserPath, "/") == 0 ? MENU_CARD_Y : SD_FOLDER_CARD_Y;
+    return sdBrowserOffset || touchPage.more() || strcmp(sdBrowserPath, "/")
+        ? SD_FOLDER_CARD_Y : MENU_CARD_Y;
 }
 
-void resetSdBrowserFolder() {
-    sdBrowserDirectory.close();
-    sdBrowserScrollPx = 0;
-    sdBrowserCount = 0;
-    sdBrowserLoading = true;
-    sdBrowserError = nullptr;
-    const uint16_t cached = readySdIndexFolder(sdBrowserPath);
-    if (cached == SD_INDEX_UNUSED) return;
-    for (size_t i = 0; i < SD_INDEX_ENTRY_LIMIT; ++i) {
-        const auto& entry = sdIndexEntries.get()[i];
-        if (entry.parent == cached && !appendSdBrowserEntry(entry.path, entry.directory)) {
+void publishTouchPage() {
+    if (!touchPage.ready && !touchPage.error) return;
+    sdBrowserError = touchPage.error;
+    for (size_t i = 0; i < min(touchPage.count, SD_PAGE_SIZE); ++i) {
+        const auto& entry = touchPage.entries.get()[i];
+        if (!appendSdBrowserEntry(entry.path, entry.directory)) {
             sdBrowserError = "Folder listing reached memory limit";
             break;
         }
@@ -5529,11 +5687,27 @@ void resetSdBrowserFolder() {
     sdBrowserLoading = false;
 }
 
+void resetSdBrowserFolder(uint32_t offset = 0) {
+    sdBrowserOffset = offset;
+    sdBrowserScrollPx = 0;
+    sdBrowserCount = 0;
+    sdBrowserLoading = true;
+    sdBrowserError = nullptr;
+    touchPage.request(sdBrowserPath, offset);
+    publishTouchPage();
+}
+
 void updateSdBrowser(uint32_t now) {
     if (!sdCardReady || !wifiCredentialsConfigured) return;
     if (!playbackState.running && !sdPlaybackActive && !sdUpload.id) {
         stepSdIndex();
         if (sdMusicAvailable) sdMusicSearch.clear();
+    }
+    if (currentScreen == SCREEN_SD_BROWSER && sdBrowserLoading) {
+        touchPage.step(now);
+        publishTouchPage();
+        if (!sdBrowserLoading) drawSdBrowserScreen();
+        return;
     }
     if (sdMusicSearch.empty() && currentScreen != SCREEN_SD_BROWSER) return;
 
@@ -5545,25 +5719,14 @@ void updateSdBrowser(uint32_t now) {
         for (size_t i = first; i < min(sdBrowserCount, first + MENU_VISIBLE_STATIONS); ++i) {
             SdBrowserEntry& entry = sdBrowserEntries.get()[i];
             if (entry.directory || entry.tagsRead) continue;
+            if (!takeSdReadSlot(now)) return;
             readSdBrowserTags(entry);
             drawSdBrowserScreen();
             return;
         }
     }
-    if (sdMusicSearch.empty() && !sdBrowserLoading) return;
-
-    // The audio task shares the SPI card. Give it priority when the input
-    // buffer is filling, and space directory reads further apart for SD audio.
-    if (sdPlaybackActive &&
-        (!playbackState.running || !playbackState.bufferCapacity ||
-         playbackState.bufferFilled < playbackState.bufferCapacity / 2)) return;
-
-    static uint32_t lastRead = 0;
-    if (sdPlaybackActive && now - lastRead < 80u) return;
-    lastRead = now;
-    bool directory = false;
-
-    if (!sdMusicSearch.empty() && (currentScreen != SCREEN_SD_BROWSER || !sdBrowserLoading)) {
+    if (!sdMusicSearch.empty() && takeSdReadSlot(now)) {
+        bool directory = false;
         const String path = sdMusicSearch.back().getNextFileName(&directory);
         if (path.isEmpty()) {
             sdMusicSearch.pop_back();
@@ -5576,37 +5739,14 @@ void updateSdBrowser(uint32_t now) {
                 sdMusicSearch.clear();
             }
         }
-        return;
     }
-
-    if (!sdBrowserDirectory) {
-        sdBrowserDirectory = SD.open(sdBrowserPath, FILE_READ);
-        if (!sdBrowserDirectory || !sdBrowserDirectory.isDirectory()) {
-            sdBrowserDirectory.close();
-            sdBrowserError = "Could not open folder";
-            sdBrowserLoading = false;
-            drawSdBrowserScreen();
-        }
-        return;
-    }
-
-    const String path = sdBrowserDirectory.getNextFileName(&directory);
-    if (!path.isEmpty()) {
-        if (!isVisibleSdEntry(path, directory)) return;
-        if (appendSdBrowserEntry(path.c_str(), directory)) {
-            const size_t first = static_cast<size_t>(sdBrowserScrollPx / MENU_CARD_STRIDE);
-            if (sdBrowserCount <= first + MENU_VISIBLE_STATIONS + 1) drawSdBrowserScreen();
-            return;
-        }
-        sdBrowserError = "Folder listing reached memory limit";
-    }
-    sdBrowserDirectory.close();
-    sdBrowserLoading = false;
-    drawSdBrowserScreen();
 }
 }
 
 void onSdContentsChanged(const char* path, bool uploaded) {
+    ++sdContentsVersion;
+    for (auto& page : webPages) page.clear();
+    touchPage.clear();
     invalidateSdIndexFolder(path);
     sdMusicSearch.clear();
     sdMusicAvailable = uploaded;
@@ -5652,7 +5792,7 @@ void drawMenuScreen(bool reusePreparedTiles) {
 void drawSdBrowserScreen() {
     if (currentScreen != SCREEN_SD_BROWSER) {
         setScreenMode(SCREEN_SD_BROWSER);
-        if (!sdBrowserCount && !sdBrowserDirectory && !sdBrowserError) resetSdBrowserFolder();
+        if (!sdBrowserCount && !sdBrowserLoading && !sdBrowserError) resetSdBrowserFolder();
     }
     const int displayCardY = sdBrowserCardY();
     const int origin = menuCarouselFrameReady ? 31 : 0;
@@ -5666,13 +5806,21 @@ void drawSdBrowserScreen() {
     target.setTextSize(1);
     target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
     if (displayCardY == SD_FOLDER_CARD_Y) {
-        target.setClipRect(12, 31 - origin, 226, 22);
+        const bool paged = sdBrowserOffset || touchPage.more();
+        target.setClipRect(12, 31 - origin, paged ? 114 : 226, 22);
         const char* folderLabel = sdBrowserCount && sdBrowserError
             ? sdBrowserError : sdEntryName(sdBrowserPath);
         target.drawString(folderLabel, 12, 34 - origin);
         target.clearClipRect();
-        target.fillRoundRect(250, 32 - origin, 57, 22, 9, BROWSER_PANEL);
-        target.drawString("Up", 271, 35 - origin);
+        if (paged) {
+            if (sdBrowserOffset) target.drawString("<", 140, 35 - origin);
+            target.drawString(String(1 + sdBrowserOffset / SD_PAGE_SIZE), 173, 35 - origin);
+            if (touchPage.more()) target.drawString(">", 222, 35 - origin);
+        }
+        if (strcmp(sdBrowserPath, "/")) {
+            target.fillRoundRect(250, 32 - origin, 57, 22, 9, BROWSER_PANEL);
+            target.drawString("Up", 271, 35 - origin);
+        }
     }
     if (!sdBrowserCount || (sdBrowserError && displayCardY != SD_FOLDER_CARD_Y)) {
         const char* message = sdBrowserError ? sdBrowserError :
@@ -6174,7 +6322,11 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
 }
 
 void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
-    if (x >= 250 && x < 307 && y >= 31 && y < sdBrowserCardY() &&
+    if (y >= 31 && y < sdBrowserCardY() && x >= 124 && x < 246 && !sdBrowserLoading) {
+        if (x < 164 && sdBrowserOffset) resetSdBrowserFolder(sdBrowserOffset - SD_PAGE_SIZE);
+        else if (x >= 206 && touchPage.more()) resetSdBrowserFolder(sdBrowserOffset + SD_PAGE_SIZE);
+        else return;
+    } else if (x >= 250 && x < 307 && y >= 31 && y < sdBrowserCardY() &&
         strcmp(sdBrowserPath, "/") != 0) {
         char* slash = strrchr(sdBrowserPath, '/');
         if (slash == sdBrowserPath) ++slash;
@@ -6190,10 +6342,7 @@ void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
                 drawMainScreen();
                 return;
             }
-            File track = SD.open(entry.path, FILE_READ);
-            const bool playable = track && !track.isDirectory() && track.size() > 0;
-            track.close();
-            const char* error = playable ? playSdFile(entry.path) : "File missing or empty";
+            const char* error = playSdFile(entry.path);
             if (!error || error == SD_RATE_ERROR) return;
             sdBrowserError = error;
         }
@@ -6694,7 +6843,7 @@ void initSdCard() {
     SPI.begin(PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI, PIN_SD_CS);
     // High-resolution tracks can exhaust the throughput of a 4 MHz SPI bus.
     for (const uint32_t frequency : {20000000u, 10000000u, 4000000u}) {
-        if (!SD.begin(PIN_SD_CS, SPI, frequency)) continue;
+        if (!SD.begin(PIN_SD_CS, SPI, frequency, "/sd", 10)) continue;
         sdCardReady = true;
         // Cache the FAT free-space scan before playback. Writes refresh it
         // while idle so directory requests never hold up SD refills.
@@ -6746,11 +6895,21 @@ uint32_t readSdWaveOrOggRate(const char* path) {
     return 0;
 }
 
-const char* playSdFile(const char* path) {
+const char* playSdFile(const char* path, bool automatic) {
     if (!audioInitialized || !sdCardReady || !path || !path[0]) {
         return "SD audio is unavailable";
     }
 
+    // All entry points (including automatic advance) validate before stopSong.
+    if (!sdReadBudget(millis())) return "Audio buffer filling, try again shortly";
+    if (playbackState.running && (ESP.getFreePsram() < 256 * 1024 ||
+                                  ESP.getMaxAllocHeap() < 12 * 1024))
+        return "Not enough memory to prepare the track";
+    File probe = SD.open(path, FILE_READ);
+    uint8_t signature[12];
+    if (!probe || probe.isDirectory() || probe.read(signature, sizeof(signature)) != sizeof(signature))
+        return "Missing or unreadable SD track";
+    probe.close();
     String suffix(path);
     suffix.toLowerCase();
     const bool flac = suffix.endsWith(".flac");
@@ -6758,8 +6917,23 @@ const char* playSdFile(const char* path) {
     const bool m4a = suffix.endsWith(".m4a");
     const bool mayBeAlac = m4a || suffix.endsWith(".alac") || suffix.endsWith(".caf");
     uint32_t sampleRate = flacFormat.sampleRate;
-    if (mayBeAlac) sampleRate = readSdContainerSampleRate(path);
-    else if (suffix.endsWith(".wav") || suffix.endsWith(".ogg")) sampleRate = readSdWaveOrOggRate(path);
+    if (flac && !sampleRate) return "Invalid FLAC header";
+    if ((suffix.endsWith(".ogg") || suffix.endsWith(".opus")) && memcmp(signature, "OggS", 4))
+        return "Invalid Ogg header";
+    if (suffix.endsWith(".mp3") || suffix.endsWith(".aac")) {
+        if (memcmp(signature, "ID3", 3) && memcmp(signature, "ADIF", 4) &&
+            (signature[0] != 0xff || (signature[1] & 0xe0) != 0xe0))
+            return "Invalid MP3 or AAC header";
+    }
+    if (suffix.endsWith(".wav") || suffix.endsWith(".ogg")) sampleRate = readSdWaveOrOggRate(path);
+    if (suffix.endsWith(".wav") && !sampleRate) return "Invalid WAV header";
+    const char* error = nullptr;
+    AlacHandle prepared;
+    if (mayBeAlac) {
+        prepared = prepareAlacSd(path, m4a, error);
+        if (error == SD_RATE_ERROR) showSdRateNotice();
+        if (error) return error;
+    }
     if (sampleRate > MAX_SD_SAMPLE_RATE) {
         showSdRateNotice();
         return SD_RATE_ERROR;
@@ -6787,11 +6961,11 @@ const char* playSdFile(const char* path) {
     pendingSdArtist[0] = '\0';
     pendingSdAlbum[0] = '\0';
     portEXIT_CRITICAL(&audioInfoMux);
-    const char *error = nullptr;
     bool openedAlac = false;
     runPlayerCommand([&](Audio& audio) {
         audio.sdSampleRateRejected.store(false, std::memory_order_relaxed);
-        openedAlac = mayBeAlac && connectAlacSd(audio, path, m4a, error);
+        audio.sdDrained = false;
+        openedAlac = prepared && startAlacSd(audio, prepared, error);
         if (!openedAlac && !error) {
             audio.setOutputSampleRate(flac ? Audio::SR_ORIGIN : Audio::SR_48000,
                                       flacFormat.sampleRate);
@@ -6821,7 +6995,8 @@ const char* playSdFile(const char* path) {
     sdPlaybackActive = true;
     radioPlaybackScreenPending = false;
     setRadioStatus("Playing from SD card");
-    drawMainScreen();
+    if (!automatic || currentScreen == SCREEN_MAIN) drawMainScreen();
+    else if (currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 
     sdPlaybackStartedAt = millis();
     runPlayerCommand([](Audio&) { setAudioFeeding(true); });
@@ -6857,9 +7032,9 @@ void updateRadio() {
     }
     updateAudioMetadata();
     const uint32_t now = millis();
-    if (sdPlaybackActive && !playbackState.running &&
+    if (sdPlaybackActive && !playbackState.running && !playbackState.sdDrained &&
         now - sdPlaybackStartedAt >= 2000) {
-        finishSdPlayback("SD playback finished");
+        finishSdPlayback("SD playback failed");
     }
     if (!sdPlaybackActive && !radioPlaybackStopped && selectedStationIndex >= 0 &&
         !playbackState.running && playbackState.radioPlaylistFailure) {
@@ -7475,6 +7650,7 @@ void loop() {
     updateSdNavigation(now);
     updateStationImport();
     updateSdBrowser(now);
+    updateWebPages(now);
     expireSdUpload(now);
     updateAudioBufferBar(millis());
     updateSdProgress();

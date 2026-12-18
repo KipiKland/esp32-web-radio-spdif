@@ -192,6 +192,8 @@ void publishState() {
     state.alacFormat = alacSdPcmFormat();
     state.volume = playback.getVolume();
     state.volumeSteps = playback.getVolumeSteps();
+    state.sdBuffered = playback.sdBuffered();
+    state.sdDrained = playback.sdDrained;
     state.running = playback.isRunning() || playback.m3uTrialActive();
     state.muted = playback.getMute();
     state.alacCanSeek = alacSdCanSeek();

@@ -74,6 +74,7 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .toolbar{display:flex;gap:.5rem;flex-wrap:wrap}
 #sdCapacity{margin:.5rem 0;color:var(--muted);font-size:.875rem}
 #sdPath{margin:.65rem 0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
+#sdPages:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap}
 #sdFiles{display:grid;gap:.4rem;margin:.7rem 0 0;padding:0;list-style:none}
 .file{display:flex;align-items:center;justify-content:space-between;gap:.7rem;padding:.5rem .65rem;border:1px solid var(--line);border-radius:.7rem;background:var(--surface);min-width:0}
 .file::before{content:"";width:.75rem;height:.75rem;flex:none;border-radius:4px;background:var(--gradient)}
@@ -205,6 +206,11 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
       <button id="sdDiscardUpload" type="button" hidden>Cancel upload</button>
     </div>
     <p id="sdStatus" role="status" aria-live="polite"></p>
+    <div id="sdPages" class="toolbar" hidden>
+      <button type="button" id="pageBack">Previous page</button>
+      <span id="pageNumber"></span>
+      <button type="button" id="pageForward">Next page</button>
+    </div>
     <ul id="sdFiles"></ul>
   </section>
 </main>
@@ -259,8 +265,12 @@ let sdPath="/";
 let lastSdTrack="";
 let directoryVersion=0;
 let displayedDirectory=null;
-let playingDirectory=null;
-let playingDirectoryRequest=null;
+let sdOffset=0;
+const sdPages=document.querySelector("#sdPages");
+const pageBack=document.querySelector("#pageBack");
+const pageForward=document.querySelector("#pageForward");
+pageBack.onclick=()=>loadDirectory(sdPath,sdOffset-displayedDirectory.pageSize);
+pageForward.onclick=()=>loadDirectory(sdPath,sdOffset+displayedDirectory.pageSize);
 let sdWritePending=false;
 let sdUploadQueue=null;
 let sdUploadController=null;
@@ -510,8 +520,8 @@ function updateSelection(){
     ?!playerState.sdPlayback&&(!playerState.canStartPlayback||playerState.sdSelectionCleared||!sdStartTrack())
     :!playerState.canStartPlayback||!stations.length);
   stopButton.disabled=controlPending||!hasSelection;
-  previousButton.disabled=controlPending||!adjacentSdTrack(-1);
-  nextButton.disabled=controlPending||!adjacentSdTrack(1);
+  previousButton.disabled=nextButton.disabled=controlPending||view!=="sd"||
+    !playerState.sdPlayback||playerState.sdNavigating;
   updateSdRows();
   if(view==="radio"&&!initialSelectionApplied&&radioSelected){
     const selected=stationList.querySelector(".selected");
@@ -566,7 +576,8 @@ function applyPlayerState(state,seekSeconds){
   else if(state.sdPlaybackPath)lastSdTrack=state.sdPlaybackPath;
   renderFirmwareUpdateState(state);
   updateSelection();
-  loadPlayingDirectory();
+  if(view==="sd"&&displayedDirectory?.mounted&&state.sdContentsVersion!==undefined&&
+     displayedDirectory.version!==state.sdContentsVersion)loadDirectory(sdPath,sdOffset);
 }
 function loadStations(){
   if(view!=="radio"||stationsRequest||
@@ -587,11 +598,12 @@ async function refreshPlayer(){
     if(version!==controlVersion)return;
     applyPlayerState(state);
     if(playerState.playbackNotice)message.textContent=playerState.playbackNotice;
+    else if(playerState.sdNavigating)message.textContent="Finding track...";
     else if(!playerState.wifiConnected&&!playerState.sdPlayback)message.textContent="Waiting for Wi-Fi connection.";
     else message.textContent="";
     loadStations();
   }catch(error){message.textContent=error.message;}
-  finally{window.setTimeout(refreshPlayer,2000);}
+  finally{window.setTimeout(refreshPlayer,document.hidden?3000:playerState.sdNavigating?250:650);}
 }
 async function sendControl(control,endpoint="/api/player"){
   if(controlPending)return;
@@ -617,36 +629,19 @@ function parentDirectory(path){
 function directoryUrl(path){
   return path==="/" ? "/sd" : "/sd?"+new URLSearchParams({path});
 }
-async function fetchDirectory(path){
-  const result=await requestJson("/api/sd/list?"+new URLSearchParams({path}));
-  const entries=(result.entries||[]).sort((a,b)=>
-    Number(b.directory)-Number(a.directory)||a.name.localeCompare(b.name,undefined,{numeric:true}));
-  return {...result,entries,tracks:entries.filter(entry=>entry.playable&&!entry.directory)};
+async function fetchDirectory(path,offset,version){
+  while(version===directoryVersion){
+    const result=await requestJson("/api/sd/list?"+new URLSearchParams({path,offset}));
+    if(!result.pending){
+      const entries=result.entries||[];
+      return {...result,entries,tracks:entries.filter(entry=>entry.playable&&!entry.directory)};
+    }
+    await new Promise(resolve=>window.setTimeout(resolve,350));
+  }
 }
 function sdStartTrack(){
   const tracks=displayedDirectory?.tracks;
   return tracks?.find(entry=>entry.path===lastSdTrack)||tracks?.[0];
-}
-function adjacentSdTrack(direction){
-  const path=playerState.sdPlaybackPath;
-  if(view!=="sd"||!playerState.sdPlayback||!path)return undefined;
-  const parent=parentDirectory(path);
-  const directory=displayedDirectory?.path===parent?displayedDirectory:playingDirectory;
-  if(directory?.path!==parent)return undefined;
-  const index=directory.tracks.findIndex(entry=>entry.path===path);
-  return index>=0?directory.tracks[index+direction]:undefined;
-}
-function loadPlayingDirectory(){
-  const path=playerState.sdPlaybackPath;
-  if(view!=="sd"||!playerState.sdPlayback||!path||playingDirectoryRequest)return;
-  const parent=parentDirectory(path);
-  if(parent===sdPath||playingDirectory?.path===parent)return;
-  playingDirectoryRequest=fetchDirectory(parent).then(directory=>{
-    playingDirectory=directory;
-    updateSelection();
-  }).catch(error=>{
-    if(view==="sd"&&playerState.sdPlaybackPath===path)sdStatus.textContent=error.message;
-  }).finally(()=>{playingDirectoryRequest=null;});
 }
 function playSdTrack(entry){
   if(entry)sendControl({path:entry.path},"/api/sd/play");
@@ -865,8 +860,7 @@ async function deleteSdTrack(entry){
   try{
     await sdWriteRequest("/api/sd/file?"+new URLSearchParams({path:entry.path}),"DELETE");
     if(lastSdTrack===entry.path)lastSdTrack="";
-    playingDirectory=null;
-    if(view==="sd"&&sdPath===path)await loadDirectory(path);
+    if(view==="sd"&&sdPath===path)await loadDirectory(path,sdOffset);
     sdTransferStatus.textContent=`Deleted ${entry.name}.`;
   }catch(error){
     sdTransferStatus.textContent=error.message;
@@ -875,7 +869,9 @@ async function deleteSdTrack(entry){
     updateSdRows();
   }
 }
-async function loadDirectory(path){
+async function loadDirectory(path,offset=0){
+  sdOffset=offset;
+  sdPages.hidden=true;
   const version=++directoryVersion;
   displayedDirectory=null;
   sdFiles.replaceChildren();
@@ -887,23 +883,27 @@ async function loadDirectory(path){
   sdStatus.textContent="Loading directory…";
   updateSelection();
   try{
-    const result=await fetchDirectory(path);
+    const result=await fetchDirectory(path,offset,version);
     if(version!==directoryVersion)return;
     if(!result.mounted){
       sdStatus.textContent="SD card is not mounted.";
       return;
     }
+    if(offset&&!result.entries.length)return loadDirectory(path);
     displayedDirectory=result;
+    sdPages.hidden=!offset&&!result.more;
+    pageBack.disabled=!offset;
+    pageForward.disabled=!result.more;
+    document.querySelector("#pageNumber").textContent="Page "+(1+offset/result.pageSize);
     sdCapacity.textContent=formatBytes(result.freeBytes)+" free of "+formatBytes(result.filesystemBytes);
     sdFiles.replaceChildren(...result.entries.map(makeFileRow));
     sdStatus.textContent=!result.entries.length?"This folder is empty.":
-      result.truncated?"Showing the first 128 entries.":"";
+      result.truncated?"Some paths are too long to display.":"";
   }catch(error){
     if(version===directoryVersion)sdStatus.textContent=error.message;
   }finally{
     if(version===directoryVersion){
       updateSelection();
-      loadPlayingDirectory();
     }
   }
 }
@@ -918,8 +918,8 @@ function updateView(){
   if(view==="sd"){
     const path=new URLSearchParams(location.search).get("path")||"/";
     if(displayedDirectory?.path!==path)loadDirectory(path);
-    loadPlayingDirectory();
   }else{
+    ++directoryVersion;
     loadStations();
   }
   updateSelection();
@@ -938,7 +938,7 @@ for(const tab of [radioTab,sdTab]){
 }
 window.addEventListener("popstate",updateView);
 sdUp.onclick=()=>navigate(directoryUrl(parentDirectory(sdPath)));
-document.querySelector("#sdRefresh").onclick=()=>loadDirectory(sdPath);
+document.querySelector("#sdRefresh").onclick=()=>loadDirectory(sdPath,sdOffset);
 sdUploadButton.onclick=()=>sdUploadQueue?runSdUploadQueue():sdUploadFiles.click();
 sdDiscardUpload.onclick=()=>{
   if(!sdUploadController){
@@ -981,8 +981,8 @@ playButton.onclick=()=>{
 };
 stopButton.onclick=()=>sendControl({action:"stop"});
 muteButton.onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
-previousButton.onclick=()=>playSdTrack(adjacentSdTrack(-1));
-nextButton.onclick=()=>playSdTrack(adjacentSdTrack(1));
+previousButton.onclick=()=>sendControl({action:"previous",sdPlaybackId:playerState.sdPlaybackId});
+nextButton.onclick=()=>sendControl({action:"next",sdPlaybackId:playerState.sdPlaybackId});
 volume.onpointerdown=()=>{draggingVolume=true;};
 window.addEventListener("pointerup",()=>{draggingVolume=false;});
 window.addEventListener("pointercancel",()=>{

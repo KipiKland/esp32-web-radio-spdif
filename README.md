@@ -129,6 +129,10 @@ Connect the SPI microSD module with a common ground and 3.3 V power. Use a modul
 
 Format the card as FAT32. On boot, the firmware mounts the card; the USB serial monitor reports whether it mounted and its capacity. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
 
+SD playback advances automatically in natural filename order within the current folder (2 before 10) and stops after its last track. Stop cancels the pending transition. A short gap is possible while the next decoder and artwork load. Both interfaces use the same Previous and Next commands, even when browsing another folder.
+
+The touchscreen and web browser show 32 entries per page. Use the arrows above the touchscreen cards or the page buttons on the web. Each page lists folders first and sorts names numerically. Playback order spans the entire folder. Uncached pages load incrementally and can take longer when audio needs the card.
+
 The player reads embedded JPEG or PNG covers up to 256 KiB from ID3 tags (including WAV ID3 chunks), FLAC picture blocks, MP4/M4A cover atoms, and Ogg Vorbis or Opus cover tags. For any SD track, a JPEG or PNG with the same base name in the same folder can supply a cover when embedded art is unavailable. For example, place `track.jpg` beside `track.caf`.
 
 For Apple Lossless, select the file in the touchscreen or web SD browser. The player reads mono or stereo ALAC from MP4/M4A or CAF containers, including files named `.alac`. Decoded PCM flows through the existing volume, mute and optical output path. AAC-in-M4A continues to use the original decoder and its AAC profile restrictions.

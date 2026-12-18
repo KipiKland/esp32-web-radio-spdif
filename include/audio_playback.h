@@ -25,6 +25,8 @@ struct AudioPlaybackState {
     uint8_t bitsPerSample = 0;
     uint8_t volume = 0;
     uint8_t volumeSteps = 21;
+    bool sdBuffered = false;
+    bool sdDrained = false;
     bool running = false;
     bool muted = false;
     bool alacCanSeek = false;
