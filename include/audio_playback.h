@@ -1,13 +1,28 @@
 #pragma once
 
 #include <stdint.h>
+#include <stddef.h>
 #include "alac_sd.h"
+#include "playback_buffer.h"
+
+struct BufferMetrics {
+    uint32_t decoderWaits = 0, criticalMs = 0, longestGapMs = 0;
+    uint32_t peakReadUs = 0, maxWakeUs = 0, maxFeedMs = 0;
+    uint32_t block = 0, prefill = 0, bytesPerSec = 0;
+    uint16_t pcmMs = 0, dmaMs = 0;
+    uint8_t pcmPercent = 0;
+    PlaybackBuffer::Pressure pressure = PlaybackBuffer::Normal;
+};
 
 class Audio;
 
 struct AudioPlaybackState {
     const char* codec = "unknown";
+    uint32_t radioRequest = 0;
+    bool radioPlaylistTrial = false;
+    bool radioPcm = false;
     const char* radioPlaylistFailure = nullptr;
+    BufferMetrics buffers;
     uint32_t bitrate = 0;
     uint32_t bufferFilled = 0;
     uint32_t bufferCapacity = 0;
@@ -37,12 +52,20 @@ struct AudioPlaybackState {
     bool sdSampleRateRejected = false;
 };
 
-// Expire the extra read timing automatically when the page is closed.
-void requestReadTiming(bool enabled);
+// Feed task only. Reset measurements for the new SD track or seek.
+void startLocalMonitoring(bool alac);
 bool startAudioPlaybackTask();
+uint32_t audioFeedStackFree();
 AudioPlaybackState audioPlaybackState();
 void setAudioFeeding(bool enabled);
-bool connectRadioStation(Audio& audio, const char* stationUrl);
+// The audio worker owns the connection. A null URL cancels or stops it.
+constexpr size_t radioUrlCapacity = 256;
+uint32_t requestRadioStream(const char* url, bool unstable = false, bool established = false);
+void discardRadioRequest();
+void requestRadioVolume(uint8_t volume);
+void requestRadioMute(bool muted);
+bool radioPlaylistDownloading(uint32_t request);
+bool radioPcmReceived();
 void submitAudioCommand(void (*invoke)(Audio&, void*), void* context);
 
 // Called by the UI task. The worker finishes the command before the caller

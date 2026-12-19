@@ -12,6 +12,8 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 
+static bool connectRadioStation(Audio& audio, const char* stationUrl);
+
 namespace {
 constexpr int audioCore = 1;
 constexpr uint32_t snapshotIntervalMs = 25;
@@ -102,7 +104,8 @@ public:
     using Print::write;
     size_t write(uint8_t byte) override { return write(&byte, 1); }
     size_t write(const uint8_t* bytes, size_t count) override {
-        if (count > maxPlaylistBytes - size || millis() - started >= playlistBodyTimeoutMs) return 0;
+        if (playback.cancelRadioRead.load(std::memory_order_relaxed) ||
+            count > maxPlaylistBytes - size || millis() - started >= playlistBodyTimeoutMs) return 0;
         memcpy(data + size, bytes, count);
         size += count;
         data[size] = '\0';
@@ -121,10 +124,12 @@ bool downloadPlaylist(String& url, PlaylistDownloadBuffer& body) {
     // Handle redirects explicitly so relative entries use the final URL and
     // the connection can switch between plain HTTP and TLS.
     for (unsigned redirects = 0; redirects <= 4; ++redirects) {
+        if (playback.cancelRadioRead.load(std::memory_order_relaxed)) return false;
         NetworkClient tcp;
         NetworkClientSecure tls;
         // Match the existing radio stream client's certificate policy.
         tls.setInsecure();
+        tls.setHandshakeTimeout(6);
         NetworkClient& client = url.startsWith("https://") ? static_cast<NetworkClient&>(tls) : tcp;
         HTTPClient http;
         http.setReuse(false);
@@ -161,14 +166,158 @@ struct QueuedCommand {
 StaticQueue_t commandQueueStorage;
 alignas(QueuedCommand) uint8_t commandStorage[sizeof(QueuedCommand)];
 QueueHandle_t commandQueue;
+TaskHandle_t audioFeedTask = nullptr;
 StaticSemaphore_t replyStorage;
 SemaphoreHandle_t reply;
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
 AudioPlaybackState publishedState;
-std::atomic<uint32_t> timingUntil{0};
+// Feed-task state, published with the regular audio snapshot. No allocations
+// or extra task on the decoder core. Counters reset on a new source or seek.
+struct BufferMonitor {
+    BufferMetrics result;
+    PlaybackBuffer::Protection protection;
+    uint32_t lastSample = 0, lastFeed = 0, progressAt = 0, incoming = 0;
+    uint32_t rateAt = 0, consumed = 0, recentReadUs = 0, peakAt = 0;
+    uint32_t initialWaits = 0;
+    bool alac = false, active = false;
+};
+BufferMonitor monitor;
+
+void resetMonitor(bool local, bool alac) {
+    monitor = {};
+    monitor.alac = alac;
+    monitor.initialWaits = playback.decoderWaits.load(std::memory_order_relaxed);
+    playback.localReadPeak = 0;
+    playback.timeLocalReads = local && !alac;
+    setAlacTiming(local && alac);
+    takeAlacReadPeak();
+}
+
+// One overwriteable slot. A switch while DNS/TLS is blocked replaces the
+// pending URL without retaining pointers into the UI's station list.
+struct RadioRequest {
+    uint32_t id, started;
+    bool unstable, established;
+    char url[radioUrlCapacity];
+};
+RadioRequest pendingRadio{};
+uint32_t activeRadio = 0; // Feed task only
+std::atomic<uint32_t> downloadingPlaylist{0};
+std::atomic<bool> radioWork{false};
+int pendingVolume = -1, pendingMute = -1;
+
+void serviceRadioWork() {
+    static RadioRequest request;
+    portENTER_CRITICAL(&stateMux);
+    request = pendingRadio;
+    if (request.id) playback.cancelRadioRead.store(false, std::memory_order_relaxed);
+    pendingRadio.id = 0;
+    const int volume = pendingVolume, mute = pendingMute;
+    // Keep the requested settings visible during a potentially slow connect.
+    if (volume >= 0) publishedState.volume = volume;
+    if (mute >= 0) publishedState.muted = mute;
+    pendingVolume = pendingMute = -1;
+    radioWork.store(false, std::memory_order_relaxed);
+    portEXIT_CRITICAL(&stateMux);
+    if (request.id) {
+        playback.stopSong();
+        playback.clearM3uTrial();
+        radioPlaylistFailure = nullptr;
+        activeRadio = request.url[0] ? request.id : 0;
+        resetMonitor(false, false);
+        playback.unstableRadio = request.unstable;
+        playback.radioAttemptAt = request.started;
+        playback.radioRecovery = request.established;
+    }
+    if (volume >= 0) playback.setVolume(volume);
+    if (mute >= 0) playback.setMute(mute);
+    if (request.id && activeRadio && !playback.cancelRadioRead.load(std::memory_order_relaxed)) {
+        playback.setOutputSampleRate(Audio::SR_48000);
+        connectRadioStation(playback, request.url);
+        // No decoding of the new URL until playback.loop() runs.
+        playback.waitingForRadioPcm.store(true, std::memory_order_release);
+    }
+}
+
+void measureBuffers(AudioPlaybackState& state) {
+    using namespace PlaybackBuffer;
+    auto& m = monitor;
+    auto& b = m.result;
+    const uint32_t now = millis();
+    const bool sd = !activeRadio;
+    b.block = playback.inputBlock();
+    b.prefill = playback.prefillTarget;
+    b.decoderWaits = playback.decoderWaits.load(std::memory_order_relaxed) - m.initialWaits;
+    const uint32_t words = playback.pcmWords.load(std::memory_order_relaxed);
+    const uint32_t capacity = playback.pcmCapacity();
+    b.pcmPercent = capacity ? words * 100 / capacity : 0;
+    // Decoded samples are always interleaved stereo, including mono sources.
+    const uint32_t rate = state.i2sOutputRate;
+    b.pcmMs = rate ? words * 500 / rate : 0;
+    const uint32_t freeDesc = playback.m_dmaFreeDesc.load(std::memory_order_relaxed);
+    const uint32_t slots = playback.settings.DMA_DESC_NUM;
+    b.dmaMs = rate && freeDesc < slots ? (slots - freeDesc) * playback.settings.DMA_FRAME_NUM * 1000 / rate : 0;
+    const bool active = state.running && feedingEnabled && (sd ? !state.sdDrained : state.radioPcm);
+    if (!active || !m.active) {
+        m.progressAt = m.rateAt = m.lastSample = now;
+        m.incoming = state.incomingBytes;
+        m.consumed = state.consumedBytes;
+        m.lastFeed = 0;
+        m.active = active;
+        m.protection = {};
+    }
+    if (!active || state.sdBuffered) {
+        b.pressure = Normal;
+        state.buffers = b;
+        return;
+    }
+    const uint32_t dt = now - m.lastSample;
+    m.lastSample = now;
+    const uint32_t filled = min(state.bufferFilled, state.bufferCapacity);
+    const uint32_t percent = state.bufferCapacity ? filled * 100 / state.bufferCapacity : 0;
+    if (!sd) {
+        // A full ring deliberately applies TCP backpressure. Exclude that time.
+        if (percent >= 95) m.progressAt = now;
+        b.longestGapMs = max(b.longestGapMs, now - m.progressAt);
+        if (m.incoming != state.incomingBytes) m.progressAt = now;
+        m.incoming = state.incomingBytes;
+    } else {
+        const uint32_t peak = m.alac ? takeAlacReadPeak() : playback.localReadPeak;
+        playback.localReadPeak = 0;
+        b.peakReadUs = max(b.peakReadUs, peak);
+        if (now - m.peakAt >= 1000) {
+            m.recentReadUs /= 2;
+            m.peakAt = now;
+        }
+        m.recentReadUs = max(m.recentReadUs, peak);
+    }
+    const uint32_t elapsed = now - m.rateAt;
+    if (elapsed >= 500) {
+        const uint32_t measured = uint64_t(state.consumedBytes - m.consumed) * 1000 / elapsed;
+        if (measured) b.bytesPerSec = b.bytesPerSec ? (3 * b.bytesPerSec + measured) / 4 : measured;
+        m.consumed = state.consumedBytes;
+        m.rateAt = now;
+    }
+    // ALAC's virtual WAV header describes the actual PCM input byte rate.
+    if (!sd || m.alac || !b.bytesPerSec) {
+        const uint32_t bits = state.bitrate ? state.bitrate : playback.icyBitrate;
+        if (bits) b.bytesPerSec = bits / 8;
+    }
+    const uint32_t ms = reserveMs(filled, b.block, b.bytesPerSec);
+    const Pressure raw = sd ? sdPressure(percent, ms, m.recentReadUs / 1000)
+                            : radioPressure(ms);
+    if (raw >= Critical) b.criticalMs += dt;
+    m.protection.update(raw, now, sd);
+    b.pressure = m.protection.level;
+    if (!sd && (b.decoderWaits || b.criticalMs >= 2000)) playback.unstableRadio = true;
+    state.buffers = b;
+}
 
 void publishState() {
     AudioPlaybackState state;
+    state.radioRequest = activeRadio;
+    state.radioPlaylistTrial = playback.m3uTrialActive();
+    state.radioPcm = activeRadio && radioPcmReceived();
     state.codec = playback.getCodecname();
     state.radioPlaylistFailure = playback.m3uExhausted ? noPlayablePlaylistStream : radioPlaylistFailure;
     state.bitrate = playback.getBitRate();
@@ -177,13 +326,6 @@ void publishState() {
     state.incomingBytes = playback.incomingBytes();
     state.consumedBytes = playback.consumedBytes();
     state.inputUnderruns = playback.inputUnderruns.load(std::memory_order_relaxed);
-    auto until = timingUntil.load(std::memory_order_relaxed);
-    const bool timing = until && int32_t(until - millis()) > 0;
-    if (timing != playback.timeLocalReads) {
-        playback.timeLocalReads = timing;
-        setAlacTiming(timing);
-        if (!timing) timingUntil.compare_exchange_strong(until, 0);
-    }
     state.readCount = playback.localReadCount;
     state.readMicros = playback.localReadMicros;
     state.readBytes = playback.localReadBytes;
@@ -214,6 +356,7 @@ void publishState() {
     state.alacCanSeek = alacSdCanSeek();
     state.alacReadFailed = alacSdReadFailed();
     state.sdSampleRateRejected = playback.sdSampleRateRejected.load(std::memory_order_acquire);
+    measureBuffers(state);
     portENTER_CRITICAL(&stateMux);
     publishedState = state;
     portEXIT_CRITICAL(&stateMux);
@@ -224,13 +367,38 @@ void playbackTask(void*) {
     for (;;) {
         QueuedCommand command;
         // The wait allows the library's decoder and I2S task to run on this core.
+        const uint32_t beforeWait = monitor.active ? micros() : 0;
         if (xQueueReceive(commandQueue, &command, 1) == pdTRUE) {
             command.invoke(playback, command.context);
             publishState();
             lastSnapshot = millis();
             xSemaphoreGive(reply);
+        } else if (beforeWait) {
+            monitor.result.maxWakeUs = max(monitor.result.maxWakeUs, uint32_t(micros() - beforeWait));
         }
-        if (feedingEnabled) playback.loop();
+        if (radioWork.load(std::memory_order_acquire)) {
+            serviceRadioWork();
+            publishState();
+            lastSnapshot = millis();
+            // Don't feed a superseded stream, even for a single iteration.
+            if (radioWork.load(std::memory_order_acquire)) continue;
+        }
+        if (feedingEnabled) {
+            if (monitor.active) {
+                const uint32_t tick = millis();
+                if (monitor.lastFeed) monitor.result.maxFeedMs = max(monitor.result.maxFeedMs, tick - monitor.lastFeed);
+                monitor.lastFeed = tick;
+            }
+            // One extra pass only after a productive, short HTTP stream read.
+            // Never spin on an empty socket or bypass the next scheduler wait.
+            const bool burst = activeRadio && monitor.active && monitor.result.pressure >= PlaybackBuffer::Low
+                && playback.canBurstRead();
+            const uint32_t before = burst ? playback.incomingBytes() : 0;
+            const uint32_t started = burst ? micros() : 0;
+            playback.loop();
+            if (burst && playback.incomingBytes() != before && micros() - started < 750 &&
+                !radioWork.load(std::memory_order_acquire) && playback.canBurstRead()) playback.loop();
+        }
         const uint32_t now = millis();
         if (now - lastSnapshot >= snapshotIntervalMs) {
             publishState();
@@ -240,8 +408,60 @@ void playbackTask(void*) {
 }
 }
 
-void requestReadTiming(bool enabled) {
-    timingUntil.store(enabled ? millis() + 12000 : 0, std::memory_order_relaxed);
+uint32_t requestRadioStream(const char* url, bool unstable, bool established) {
+    static uint32_t sequence = 0; // Main loop is the sole producer.
+    if (!++sequence) ++sequence;
+    portENTER_CRITICAL(&stateMux);
+    playback.cancelRadioRead.store(true, std::memory_order_relaxed);
+    pendingRadio.id = sequence;
+    pendingRadio.started = millis();
+    pendingRadio.unstable = unstable;
+    pendingRadio.established = established;
+    strlcpy(pendingRadio.url, url ? url : "", sizeof(pendingRadio.url));
+    radioWork.store(true, std::memory_order_release);
+    portEXIT_CRITICAL(&stateMux);
+    return sequence;
+}
+
+// Called inside the synchronous stop command before handing ownership to SD.
+void discardRadioRequest() {
+    portENTER_CRITICAL(&stateMux);
+    playback.cancelRadioRead.store(false, std::memory_order_relaxed);
+    pendingRadio.id = 0;
+    portEXIT_CRITICAL(&stateMux);
+    activeRadio = 0;
+    resetMonitor(false, false);
+    radioPlaylistFailure = nullptr;
+}
+
+void requestRadioVolume(uint8_t volume) {
+    portENTER_CRITICAL(&stateMux);
+    pendingVolume = volume;
+    radioWork.store(true, std::memory_order_release);
+    portEXIT_CRITICAL(&stateMux);
+}
+
+void requestRadioMute(bool muted) {
+    portENTER_CRITICAL(&stateMux);
+    pendingMute = muted;
+    radioWork.store(true, std::memory_order_release);
+    portEXIT_CRITICAL(&stateMux);
+}
+
+bool radioPlaylistDownloading(uint32_t request) {
+    return downloadingPlaylist.load(std::memory_order_acquire) == request;
+}
+
+bool radioPcmReceived() {
+    return !playback.waitingForRadioPcm.load(std::memory_order_acquire);
+}
+
+void startLocalMonitoring(bool alac) {
+    resetMonitor(true, alac);
+}
+
+uint32_t audioFeedStackFree() {
+    return audioFeedTask ? uxTaskGetStackHighWaterMark(audioFeedTask) : 0;
 }
 
 bool startAudioPlaybackTask() {
@@ -252,12 +472,14 @@ bool startAudioPlaybackTask() {
     reply = xSemaphoreCreateBinaryStatic(&replyStorage);
     // Share priority with the library decoder so a long SD read cannot
     // monopolize the core while the I2S DMA buffer needs decoded samples.
-    return xTaskCreatePinnedToCore(playbackTask, "audioFeed", 12288, nullptr, 2, nullptr, audioCore) == pdPASS;
+    return xTaskCreatePinnedToCore(playbackTask, "audioFeed", 12288, nullptr, 2, &audioFeedTask, audioCore) == pdPASS;
 }
 
 AudioPlaybackState audioPlaybackState() {
     portENTER_CRITICAL(&stateMux);
-    const AudioPlaybackState state = publishedState;
+    AudioPlaybackState state = publishedState;
+    if (pendingVolume >= 0) state.volume = pendingVolume;
+    if (pendingMute >= 0) state.muted = pendingMute;
     portEXIT_CRITICAL(&stateMux);
     return state;
 }
@@ -378,6 +600,10 @@ bool failRadioPlaylist(const char* message) {
 }
 
 bool downloadRadioPlaylist(Audio& audio, const char* stationUrl) {
+    struct DownloadScope {
+        DownloadScope() { downloadingPlaylist.store(activeRadio, std::memory_order_release); }
+        ~DownloadScope() { downloadingPlaylist.store(0, std::memory_order_release); }
+    } scope;
     String url = stationUrl;
     recordM3uPlaylistPhase("Downloading playlist", stationUrl);
 
@@ -386,7 +612,9 @@ bool downloadRadioPlaylist(Audio& audio, const char* stationUrl) {
         return failRadioPlaylist("Playlist download ran out of PSRAM");
     }
     PlaylistDownloadBuffer body(data.get());
-    if (!downloadPlaylist(url, body)) {
+    const bool downloaded = downloadPlaylist(url, body);
+    if (audio.cancelRadioRead.load(std::memory_order_relaxed)) return false;
+    if (!downloaded) {
         if (playlistUrlPath(stationUrl).endsWith(".m3u8")) {
             data.reset();
             recordM3uPlaylistPhase("Using native HLS decoder");
@@ -422,12 +650,12 @@ bool downloadRadioPlaylist(Audio& audio, const char* stationUrl) {
     }
     recordM3uPlaylistPhase("Playlist downloaded", url.c_str());
     data.reset();
-    return audio.startM3uUrls();
+    return !audio.cancelRadioRead.load(std::memory_order_relaxed) && audio.startM3uUrls();
 }
 
 }
 
-bool connectRadioStation(Audio& audio, const char* stationUrl) {
+static bool connectRadioStation(Audio& audio, const char* stationUrl) {
     radioPlaylistFailure = nullptr;
     audio.clearM3uTrial();
     const String path = playlistUrlPath(stationUrl);

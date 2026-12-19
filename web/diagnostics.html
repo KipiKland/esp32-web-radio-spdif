@@ -141,7 +141,8 @@ footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
 <div class="charts" id="charts"></div>
 <div class="section">Device resources</div>
 <section class="resources">
-<article><h3>Memory</h3><div id="ramMeters"></div><dl id="ramInfo"></dl></article>
+<article><h3>Memory</h3><div id="ramMeters"></div><dl id="ramInfo"></dl>
+<details id="stackPanel"><summary>Minimum free stack</summary><dl id="stackInfo"></dl></details></article>
 <article><h3>Flash storage</h3><div id="flashMeters"></div><dl id="flashInfo"></dl></article>
 <article id="cardPanel"><div class="row"><h3>SD card</h3><span class="tag" id="cardState">Checking</span></div>
 <div id="sdUsage"><div id="sdDial"></div><div id="capacity"></div></div><dl id="cardInfo"></dl></article>
@@ -155,7 +156,7 @@ footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
 <article id="events"><div class="head"><h3>Event log</h3><div class="actions"><select id="severity" aria-label="Filter events"><option value="">All events</option><option>Info</option><option>Warning</option><option>Error</option></select><button id="clear">Clear</button><button id="exportLog">Export log</button></div></div>
 <div id="log"></div></article>
 <details><summary>Playlist diagnostics &middot; M3U / XSPF</summary><div id="playlist"></div></details>
-<footer>Measurements and events stay in this tab for up to 15 minutes. Pause stops monitoring only. Tap a chart for values or select a legend item to hide a curve. <a href="/settings#diagnostics">Monitoring settings</a></footer>
+<footer>The radio keeps 15 minutes of measurements while web diagnostics are enabled. Pause freezes this view. Disabling web diagnostics or restarting the radio clears history. Tap a chart for values or select a legend item to hide a curve. <a href="/settings#diagnostics">Monitoring settings</a></footer>
 </div>
 </main>
 <script>
@@ -186,6 +187,7 @@ function size(kib){
   if(!finite(kib))return dash;
   return kib>=1048576?(kib/1048576).toFixed(2)+" GiB":kib>=1024?(kib/1024).toFixed(1)+" MiB":Math.round(kib)+" KiB";
 }
+const cardSize=bytes=>finite(bytes)?(bytes/1e9).toFixed(2)+" GB":dash;
 const pct=(n,d)=>finite(n)&&d?Math.min(100,Math.max(0,100*n/d)):null;
 const rate=n=>n?+(n/1000).toFixed(3)+" kHz":dash;
 const fmt=(v,u="")=>finite(v)?+(v.toFixed(v>=100?0:1))+u:dash;
@@ -229,15 +231,15 @@ function list(id,data){
 
 let samples=[],events=[],previous=null,sequence=0,coverUrl="",historyMinutes=pref("historyWindow",[1,5,15],5);
 let paused=false,stopped=false,timer,controller,interval=2,gap=true;
-function derive(d,old,t){
-  const s={...d,t,gap,buffer:pct(d.filled,d.capacity),ramUsed:pct(d.ram-d.free,d.ram),psUsed:pct(d.psram-d.psFree,d.psram)};
+function derive(d,old,t,disconnected=gap){
+  const s={...d,t,gap:disconnected,buffer:pct(d.filled,d.capacity),ramUsed:pct(d.ram-d.free,d.ram),psUsed:pct(d.psram-d.psFree,d.psram)};
   const dt=old?delta(d.ms,old.ms)/1000:0;
-  const continuous=old&&!gap&&dt>0&&dt<15&&d.playing&&old.playing&&
+  const continuous=old&&!disconnected&&dt>0&&dt<15&&d.playing&&old.playing&&
     d.track===old.track&&d.station===old.station&&d.sd===old.sd&&d.codec===old.codec&&
     (!d.sd||Math.abs(d.elapsed-old.elapsed-dt)<3);
   if(continuous){
-    s.input=delta(d.inBytes,old.inBytes)/dt/1024;
-    s.consumption=delta(d.outBytes,old.outBytes)/dt/1024;
+    s.input=delta(d.inBytes,old.inBytes)*8/dt/1000;
+    s.consumption=delta(d.outBytes,old.outBytes)*8/dt/1000;
     if(d.sd){
       const reads=delta(d.reads,old.reads);
       s.readSpeed=delta(d.readBytes,old.readBytes)/dt/1024;
@@ -247,11 +249,12 @@ function derive(d,old,t){
   // ALAC feeds a virtual PCM stream. Its compressed file rate is not a
   // valid denominator for the input ring. Use measured ring consumption.
   if(d.playing&&finite(s.buffer)&&!d.tail){
-    const bytesPerSecond=d.sd?s.consumption*1024:d.bitrate/8||s.consumption*1024;
-    if(bytesPerSecond>0)s.reserve=d.filled/bytesPerSecond;
+    s.usable=Math.max(0,d.filled-(d.block||0));
+    const bytesPerSecond=d.bytesPerSec||(!d.sd&&d.bitrate?d.bitrate:s.consumption*1000)/8;
+    if(bytesPerSecond>0)s.reserve=s.usable/bytesPerSecond;
     const critical=finite(s.reserve)?s.reserve<(d.sd ? 0.25 : 1):s.buffer<10;
     const low=finite(s.reserve)?s.reserve<(d.sd?1:3):s.buffer<25;
-    s.level=critical?"critical":low?"low":"normal";
+    s.level=finite(d.pressure)?(d.pressure>=2?"critical":d.pressure===1?"low":"normal"):critical?"critical":low?"low":"normal";
   }
   s.dmaMark=old&&d.dma>old.dma;
   return s;
@@ -265,9 +268,9 @@ function playback(s){
   show("artist",active?s.artist||(!s.sd&&s.title?s.name:""):s.name);
   show("album",s.sd?s.album:"");
   const url=active&&s.cover!=null?(s.sd?"/api/sd/artwork?v="+s.cover:"/api/icon?id="+s.station+"&v="+s.cover):"";
-  if(coverUrl!==url&&(!url||s.level!=="critical")){
-    coverUrl=url;$("cover").replaceChildren();
-    if(url){
+  if(coverUrl!==url){
+    coverUrl=s.deferWork||s.level==="critical"?"":url;$("cover").replaceChildren();
+    if(coverUrl){
       const img=element("img");img.alt="";img.onerror=()=>img.remove();img.src=url;$("cover").append(img);
     }
   }
@@ -279,7 +282,7 @@ function playback(s){
   show("duration",s.sd?clock(s.duration||null):"S/PDIF optical");
   const color=s.level==="critical"?colors.red:s.level==="low"?colors.amber:active?colors.green:colors.soft;
   bufferDial(s.buffer,color);
-  show("reserve",s.tail?"Fully buffered":finite(s.reserve)?"~"+fmt(s.reserve," s"):s.level==="critical"?"Critical":s.level==="low"?"Low":"");
+  show("reserve",s.tail?"Fully buffered":finite(s.reserve)?"~"+(s.reserve<0.1?Math.round(s.reserve*1000)+" ms":fmt(s.reserve," s")):s.level==="critical"?"Critical":s.level==="low"?"Low":"");
   $("reserve").style.color=color;
   show("bufferSize",s.capacity?size(s.filled/1024)+" / "+size(s.capacity/1024):"Waiting for playback");
   cpu0(s.cpu0,s.cpu0>=80?warn(s.cpu0):colors.blue);
@@ -288,24 +291,38 @@ function playback(s){
 function resources(s){
   ram(s.ram-s.free,s.ram);ps(s.psram-s.psFree,s.psram);
   flash(s.image,s.slot);fs(s.fsUsed,s.fs);
-  list("ramInfo",{"Min. free RAM":size(s.minFree),"Min. free PSRAM":size(s.minPs)});
+  const memory=bytes=>finite(bytes)?(bytes/1024).toFixed(2)+" KiB":dash;
+  list("ramInfo",{"Min. free RAM":size(s.minFree),"Largest free block":memory(s.largestFree),
+    "Free DMA RAM":memory(s.dmaFree),"Min. free PSRAM":size(s.minPs)});
+  $("stackPanel").hidden=!s.stackFree;
+  if(s.stackFree)list("stackInfo",{"Main loop":memory(s.stackFree.main),"Audio feed":memory(s.stackFree.audio),
+    "SD worker":memory(s.stackFree.sd),"Last updater":memory(s.stackFree.update)});
   list("flashInfo",{"Physical flash":size(s.flash),"Space readings":s.image==null?"Waiting for idle":s.playing||s.paused?"Cached":"At idle"});
   const card=s.total>0;
   tag("cardState",s.card,s.card==="error"?colors.red:card?colors.green:colors.soft);
   $("sdUsage").hidden=!card;
   sdDial(pct(s.used,s.total),colors.coral);
-  $("capacity").replaceChildren(element("div",size(s.used/1024)+" used"),element("div",size((s.total-s.used)/1024)+" free"));
-  list("cardInfo",{...(card?{"Capacity":size(s.cardSize/1024),"SPI bus":s.spi+" MHz","Indexed folders":s.folders+" / "+s.limit,"SD reads":fmt(s.readSpeed," KiB/s"),"Mean read time":finite(s.latency)&&s.latency<1?Math.round(s.latency*1000)+" \u00b5s":fmt(s.latency," ms"),"Generation":s.generation}:{}),"Errors / mount attempts":s.errors+" / "+s.attempts,"Last event":s.cardEvent});
+  $("capacity").replaceChildren(element("div",cardSize(s.used)+" used"),element("div",cardSize(s.total-s.used)+" free"));
+  list("cardInfo",{...(card?{"Capacity":cardSize(s.cardSize),"SPI bus":s.spi+" MHz","Indexed folders":s.folders+" / "+s.limit,"SD reads":fmt(s.readSpeed," KiB/s"),"Mean read time":finite(s.latency)&&s.latency<1?Math.round(s.latency*1000)+" \u00b5s":fmt(s.latency," ms"),"Peak read time":s.sd?fmt(s.peakReadUs/1000," ms"):dash,"Generation":s.generation}:{}),"Errors / mount attempts":s.errors+" / "+s.attempts,"Last event":s.cardEvent});
   const ok=s.i2s==="Ready";
   tag("i2s","I²S "+s.i2s,ok?colors.green:colors.red);
   show("input",s.sd?"SD":"Radio");$("signal").classList.toggle("off",!s.playing||!ok);
   list("audioInfo",{"Volume":s.muted?"Muted":s.volume+" / "+s.steps,"Source":rate(s.rate)+(s.bits?" · "+s.bits+" bit":""),"S/PDIF output":ok?rate(s.output):dash,
     "Master clock":!s.mclk?"Disabled":s.output&&ok?+(s.output*256/1e6).toFixed(6)+" MHz · 256 × Fs":dash,
     "Rate conversion":s.rate&&s.output&&ok?s.rate===s.output?"Same rate":"Different rates":dash,
-    "Input underruns":s.underruns,"DMA recoveries":s.dma,"Last recovery":s.dma?clock(s.uptime-s.dmaTime)+" ago":"None"});
+    "Usable input":size(s.usable/1024),"Decoder threshold":size(s.block/1024),"Startup target":s.prefill?size(s.prefill/1024):dash,
+    "Decoded PCM":fmt(s.pcmPercent,"%")+" / "+fmt(s.pcmMs," ms"),"DMA queue (est.)":fmt(s.dmaMs," ms"),
+    "Buffer pressure":s.playing&&!s.tail?["Normal","Low","Critical","Emergency"][s.pressure]||dash:dash,
+    "Critical time":fmt(s.criticalMs/1000," s"),"Decoder waits":s.decoderWaits??dash,
+    "Longest radio input gap":s.sd?dash:fmt(s.longestGapMs," ms"),"Peak task wait":fmt(s.maxWakeUs/1000," ms"),
+    "Peak feed interval":fmt(s.maxFeedMs," ms"),"Input underruns":s.underruns,"DMA recoveries":s.dma,"Last recovery":s.dma?clock(s.uptime-s.dmaTime)+" ago":"None"});
   list("network",{"Wi-Fi":s.wifi,"Signal strength":fmt(s.rssi," dBm"),"Device IP":s.ip,
-    "NTP":s.ntp?"Synchronized":"Waiting for sync","Last sync":s.ntp?new Date(s.ntp*1000).toLocaleString():dash,
-    "NTP server":s.server,"Peer IP":s.peer,"Uptime":clock(s.uptime)});
+    "Channel":s.channel,"Modem sleep":s.sleepOff==null?dash:s.sleepOff?"Off":"Off unverified",
+    "Boot reason":s.reset,"Connection attempts":s.wifiAttempts,"Disconnect events":s.wifiDrops,
+    "Last disconnect code":s.wifiReason,"Idle sockets released":s.idleReleases,
+    "Longest HTTP service":fmt(s.maxHandlerMs," ms"),"Longest gap between calls":fmt(s.maxGapMs," ms"),
+    "NTP":s.ntpActive===false?"Waiting for Wi-Fi":s.ntp?"Synchronized":"Waiting for sync","Last sync":s.ntp?new Date(s.ntp*1000).toLocaleString():dash,
+    "NTP server":s.server===s.peer?dash:s.server?.split(" (")[0],"Peer IP":s.peer,"Uptime":clock(s.uptime)});
   show("playlist",s.playlist||s.stream?[s.playlist,"Attempt "+s.attempt+" · "+s.result,s.stream,...(s.prior||[]).map(row=>row.join(" · "))].filter(Boolean).join("\n"):"No playlist attempt recorded.");
 }
 
@@ -336,8 +353,8 @@ function chart(title,lines){
     canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
     const c=canvas.getContext("2d");c.scale(scale,scale);
     const top=12,bottom=h-24;
-    end=data.at(-1)?.t||Date.now();start=end-historyMinutes*60000;
-    const dual=lines[1].unit!==lines[0].unit;
+    end=previous?.t||Date.now();start=end-historyMinutes*60000;
+    const dual=lines.length>1&&lines[1].unit!==lines[0].unit;
     left=lines[0].unit==="%"?32:44;
     right=w-(dual?46:10);
     const maxFor=l=>{
@@ -349,13 +366,15 @@ function chart(title,lines){
     };
     const maxima=lines.map(maxFor);
     if(!dual)maxima.fill(Math.max(...maxima));
-    const y=(v,i)=>bottom-(bottom-top)*v/maxima[i];
+    const floor=lines[0].unit===" dBm"?-100:0;
+    if(floor<0)maxima.fill(0);
+    const y=(v,i)=>bottom-(bottom-top)*Math.max(0,Math.min(1,(v-floor)/(maxima[i]-floor)));
     c.font="11px system-ui";c.lineWidth=1;c.textBaseline="middle";
     for(let k=0;k<=4;k++){
       const pos=bottom-(bottom-top)*k/4;
       c.strokeStyle="#ffffff14";c.beginPath();c.moveTo(left,pos);c.lineTo(right,pos);c.stroke();
       c.textAlign="right";c.fillStyle="#a3aab2";
-      c.fillText(fmt(k*maxima[0]/4,lines[0].unit==="%"?"%":""),left-6,pos);
+      c.fillText(fmt(floor+k*(maxima[0]-floor)/4,lines[0].unit==="%"?"%":""),left-6,pos);
       if(dual&&lines[1].visible){
         c.textAlign="left";c.fillStyle=lines[1].color;
         c.fillText(fmt(k*maxima[1]/4,"s"),right+5,pos);
@@ -445,8 +464,10 @@ function chart(title,lines){
 chart("Audio buffer",[series("buffer","Filled",colors.green),series("reserve","Reserve",colors.amber," s")]);
 chart("Processor load",[series("cpu0","Core 0",colors.blue),series("cpu1","Core 1",colors.violet)]);
 chart("Memory usage",[series("ramUsed","RAM",colors.violet),series("psUsed","PSRAM",colors.blue)]);
-chart("Audio throughput",[series("input","Input",colors.green," KiB/s"),series("consumption","Consumed",colors.coral," KiB/s")]);
-function historyRows(){return samples.filter(s=>s.t>=samples.at(-1).t-historyMinutes*60000);}
+chart("Audio throughput",[series("input","Input",colors.green," kbps"),series("consumption","Consumed",colors.coral," kbps")]);
+chart("Output reserve",[series("pcmMs","Decoded PCM",colors.blue," ms"),series("dmaMs","DMA est.",colors.violet," ms")]);
+chart("Wi-Fi signal",[series("rssi","Signal",colors.green," dBm")]);
+function historyRows(){return samples.filter(s=>s.t>=previous.t-historyMinutes*60000);}
 function refreshCharts(){
   const rows=historyRows();
   for(const update of charts)update(rows);
@@ -488,13 +509,72 @@ function exportCsv(name,rows){
 }
 $("exportLog").onclick=()=>exportCsv("radio-events",[["time","level","event"],...events.filter(e=>!$("severity").value||e.level===$("severity").value).map(e=>[new Date(e.t).toISOString(),e.level,e.text])]);
 $("export").onclick=()=>{
-  const fields=["uptime","status","name","codec","rate","bits","output","buffer","reserve","filled","capacity","cpu0","cpu1","ramUsed","psUsed","input","consumption","readSpeed","latency","dma","underruns","rssi","card","errors","attempts"];
-  exportCsv("radio-metrics",[["time","uptime_s","status","source","codec","source_Hz","bits","output_Hz","buffer_pct","reserve_s","filled_bytes","capacity_bytes","core0_pct","core1_pct","ram_pct","psram_pct","input_KiB_s","consumed_KiB_s","sd_KiB_s","mean_read_ms","dma_recoveries","input_underruns","wifi_dBm","sd_status","sd_errors","mount_attempts"],...historyRows().map(s=>[new Date(s.t).toISOString(),...fields.map(k=>s[k])])]);
+  const fields=["uptime","status","name","codec","rate","bits","output","buffer","reserve","filled","capacity","cpu0","cpu1","ramUsed","psUsed","input","consumption","readSpeed","latency","dma","underruns","rssi","card","errors","attempts","usable","block","bytesPerSec","pcmPercent","pcmMs","dmaMs","decoderWaits","longestGapMs","maxWakeUs","maxFeedMs","peakReadUs","criticalMs","pressure","prefill"];
+  exportCsv("radio-metrics",[["time","uptime_s","status","source","codec","source_Hz","bits","output_Hz","buffer_pct","reserve_s","filled_bytes","capacity_bytes","core0_pct","core1_pct","ram_pct","psram_pct","input_kbps","consumed_kbps","sd_KiB_s","mean_read_ms","dma_recoveries","input_underruns","wifi_dBm","sd_status","sd_errors","mount_attempts","usable_bytes","decoder_block_bytes","ring_Bps","pcm_pct","pcm_ms","dma_est_ms","decoder_waits","max_gap_ms","max_task_wait_us","max_feed_ms","peak_read_us","critical_ms","pressure","prefill_bytes"],...historyRows().map(s=>[new Date(s.t).toISOString(),...fields.map(k=>s[k])])]);
 };
 
+// Keep the device's sampling cadence independent of the browser refresh interval.
+const historyCache=new Map();
+function decodeHistory(row,d){
+  const [ms,id,flags,elapsed,bitrate,filled,capacity,inBytes,outBytes,reads,readUs,readBytes,
+    dma,underruns,free,psFree,cpu0,cpu1,rssi,rate,bits,output,errors,attempts,codec,card,
+    block,bytesPerSec,pcmPercent,pcmMs,dmaMs,decoderWaits,longestGapMs,maxWakeUs,maxFeedMs,peakReadUs,criticalMs,pressure,prefill]=row;
+  const sd=!!(flags&1),active=!!(flags&2),paused=!!(flags&4);
+  return {ms,sd,track:sd?id:undefined,station:sd?undefined:id,elapsed,bitrate,filled,capacity,
+    inBytes,outBytes,reads,readUs,readBytes,dma,underruns,free,psFree,ram:d.ram,psram:d.psram,
+    cpu0:cpu0<0?undefined:cpu0,cpu1:cpu1<0?undefined:cpu1,rssi:rssi||undefined,
+    rate:active?rate:undefined,bits:active?bits:undefined,output:active?output:undefined,
+    errors,attempts,codec,card,
+    block,bytesPerSec,pcmPercent,pcmMs,dmaMs,decoderWaits,longestGapMs,maxWakeUs,maxFeedMs,peakReadUs,criticalMs,pressure,prefill,
+    playing:active&&!paused,tail:!!(flags&8),
+    uptime:Math.floor(d.uptime-delta(d.ms,ms)/1000),status:paused?"Paused":active?"Playing":"Stopped",
+    name:(sd?"SD #":"Station #")+id};
+}
+function mergeHistory(page){
+  page.history.forEach((row,i)=>historyCache.set(page.start+i,row));
+  for(const i of historyCache.keys())if(i<page.oldest)historyCache.delete(i);
+}
+function rebuildHistory(d){
+  samples=[];
+  let old=null;
+  for(let i=d.oldest;i<d.start+d.history.length;i++){
+    const row=historyCache.get(i);
+    if(!row){old=null;continue;}
+    const reading=decodeHistory(row,d);
+    const age=delta(d.ms,reading.ms);
+    const s=derive(reading,old,d.t-age,!old||delta(reading.ms,old.ms)>4000);
+    if(age<=900000)samples.push(s);
+    old=s;
+  }
+}
+async function loadHistory(d,req){
+  let before=d.start;
+  let fetched=false;
+  while(before>d.oldest){
+    if(historyCache.has(before-1)){before--;continue;}
+    if(fetched&&(d.deferWork||d.level==="critical")){
+      notice("Protecting playback. Loading older measurements one batch per refresh.");
+      return;
+    }
+    notice("Loading older measurements…");
+    const response=await fetch("/api/diagnostics/history?before="+before,{cache:"no-store",signal:req.signal});
+    if(controller!==req)return;
+    if(response.status===403){shutdown("Web diagnostics are disabled.");return;}
+    if(!response.ok)throw Error("History unavailable");
+    const page=await response.json();
+    if(controller!==req)return;
+    if(page.session!==d.session||page.start>=before)break;
+    mergeHistory(page);
+    fetched=true;
+    before=page.start;
+    rebuildHistory(d);refreshCharts();
+    if(before<=page.oldest)break;
+  }
+  notice("");
+}
 function accept(d,now=Date.now()){
-  if(previous&&(d.uptime<previous.uptime||d.seq<sequence)){
-    previous=null;sequence=0;gap=true;samples=[];events=[];log(now,"Device session restarted");
+  if(previous&&(d.session!==previous.session||d.uptime<previous.uptime||d.seq<sequence)){
+    previous=null;sequence=0;gap=true;historyCache.clear();samples=[];events=[];log(now,"Device session restarted");
   }
   const s=derive(d,previous,now);
   if(sequence&&d.seq-sequence>d.events.length)log(now,"Some device events expired between samples","Warning");
@@ -504,6 +584,7 @@ function accept(d,now=Date.now()){
   }
   sequence=d.seq;
   if(s.dmaMark)log(now,"DMA recovery · "+s.dma+" total","Warning");
+  if(previous&&s.decoderWaits>previous.decoderWaits)log(now,"Decoder waiting for input ("+s.decoderWaits+")","Warning");
   if(previous&&s.underruns>previous.underruns)log(now,"Input buffer underrun · "+s.underruns+" total","Warning");
   if(s.level&&s.level!==previous?.level){
     if(s.level!=="normal")log(now,"Audio buffer "+s.level,s.level==="critical"?"Error":"Warning");
@@ -516,8 +597,12 @@ function accept(d,now=Date.now()){
   events=events.filter(e=>now-e.t<=900000).sort((a,b)=>a.t-b.t).slice(-300);
   delete s.events;
   previous=s;gap=false;
-  samples.push(s);
-  while(samples.length>910||now-samples[0].t>900000)samples.shift();
+  if(d.history?.length){
+    mergeHistory(d);rebuildHistory(s);
+  }else{
+    samples.push(s);
+    while(samples.length>910||now-samples[0].t>900000)samples.shift();
+  }
   playback(s);resources(s);refreshCharts();renderLog();
   $("export").disabled=false;
   const choice=pref("refreshInterval",[0,1,2,5],0);
@@ -530,7 +615,7 @@ function suspend(){
   controller?.abort();controller=null;gap=true;
 }
 function shutdown(message){
-  suspend();stopped=true;samples=[];events=[];previous=null;sequence=0;
+  suspend();stopped=true;historyCache.clear();samples=[];events=[];previous=null;sequence=0;
   $("dashboard").hidden=true;$("export").disabled=true;$("pause").disabled=true;
   refreshCharts();renderLog();live("Offline",colors.soft);notice(message);
 }
@@ -547,6 +632,10 @@ async function poll(){
     if(controller!==req)return;
     if(data.installing){shutdown("Firmware installation in progress. Reopen Diagnostics after the radio restarts.");return;}
     accept(data);notice("");live("Live · "+interval+" s");
+    if(data.history?.length){
+      try{await loadHistory(previous,req);}
+      catch{if(controller===req)notice("History partially loaded. Retrying on the next refresh.");}
+    }else if(data.history)notice("Waiting for device history. Showing live samples only.");
   }catch(error){
     if(controller!==req)return;
     gap=true;interval=5;live("Retrying",colors.amber);

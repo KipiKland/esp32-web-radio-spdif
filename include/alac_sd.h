@@ -30,3 +30,5 @@ SdPcmFormat alacSdPcmFormat();
 struct AlacReadStats { uint32_t count, micros, bytes; };
 AlacReadStats alacReadStats();
 void setAlacTiming(bool enabled);
+
+uint32_t takeAlacReadPeak();

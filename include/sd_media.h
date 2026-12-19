@@ -14,6 +14,7 @@ struct Info {
     unsigned attempts = 0;
 };
 bool begin(int cs, int clk, int miso, int mosi);
+uint32_t workerStackFree();
 void submit(Job job);
 bool poll(Info& result);
 bool matches(uint64_t identity);

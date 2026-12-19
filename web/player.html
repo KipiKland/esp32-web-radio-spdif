@@ -379,7 +379,8 @@ function updateTrackProgress(){
 }
 const stationIconObserver=typeof IntersectionObserver==="undefined"?null:new IntersectionObserver(entries=>{
   entries.forEach(entry=>{
-    if(!entry.isIntersecting)return;
+    entry.target.toggleAttribute("data-visible",entry.isIntersecting);
+    if(!entry.isIntersecting||playerState.deferArtwork)return;
     stationIconObserver.unobserve(entry.target);
     const image=entry.target.querySelector("img[data-src]");
     if(image){
@@ -402,7 +403,7 @@ function artwork(station,name,className,deferIcon=false){
     image.decoding="async";
     if(!deferIcon)image.fetchPriority="high";
     const iconUrl="/api/icon?id="+station.id+"&v="+station.iconVersion;
-    if(deferIcon&&stationIconObserver)image.dataset.src=iconUrl;
+    if(deferIcon&&(stationIconObserver||playerState.deferArtwork))image.dataset.src=iconUrl;
     else image.src=iconUrl;
     image.onerror=()=>image.remove();
     box.append(image);
@@ -446,7 +447,15 @@ function renderPcmBadge(selector,name,label){
   badge.replaceChildren(image);
 }
 function updateSelection(){
-  const radioSelected=!playerState.sdPlayback&&!playerState.stopped&&Boolean(playerState.stationId);
+  if(!playerState.deferArtwork){
+    const selector=stationIconObserver?"[data-visible] img[data-src]":"img[data-src]";
+    stationList.querySelectorAll(selector).forEach(image=>{
+      image.src=image.dataset.src;
+      image.removeAttribute("data-src");
+    });
+  }
+  const radioSelected=!playerState.sdPlayback&&Boolean(playerState.stationId)&&
+    (!playerState.stopped||playerState.stationUnavailable===true);
   const hasSelection=playerState.sdPlayback||radioSelected;
   stationList.querySelectorAll(".station").forEach(button=>{
     const selected=radioSelected&&Number(button.dataset.id)===playerState.stationId;
@@ -465,7 +474,10 @@ function updateSelection(){
   const artKey=playerState.sdPlayback
     ?(useSdArtwork?"sd:"+playerState.sdArtworkVersion:"sd-placeholder:"+name)
     :[station?.id,station?.iconVersion,name].join(":");
-  if(currentArt.dataset.key!==artKey){
+  if(currentArt.dataset.key!==artKey&&playerState.deferArtwork){
+    currentArt.textContent=initials(name);
+    delete currentArt.dataset.key;
+  }else if(currentArt.dataset.key!==artKey){
     let updatedArt;
     if(useSdArtwork){
       updatedArt=document.createElement("div");
@@ -489,7 +501,7 @@ function updateSelection(){
   document.querySelector("#artist").textContent=radioSelected?(playerState.artist||""):"";
   document.querySelector("#playStatus").textContent=playerState.status||"";
   updateTrackProgress();
-  document.querySelector("#codec").hidden=!hasSelection;
+  document.querySelector("#codec").hidden=!hasSelection||playerState.stopped;
   const codecText=document.querySelector("#codecText");
   codecText.textContent=playerState.codec||"WAIT";
   const codecIcon=document.querySelector("#codecIcon");
@@ -525,7 +537,7 @@ function updateSelection(){
   playButton.disabled=controlPending||(view==="sd"
     ?!playerState.sdPlayback&&(!playerState.canStartPlayback||playerState.sdSelectionCleared||!sdStartTrack())
     :!playerState.canStartPlayback||!stations.length);
-  stopButton.disabled=controlPending||!hasSelection;
+  stopButton.disabled=controlPending||!hasSelection||playerState.stopped;
   previousButton.disabled=nextButton.disabled=controlPending||view!=="sd"||
     !playerState.sdPlayback||playerState.sdNavigating;
   updateSdRows();

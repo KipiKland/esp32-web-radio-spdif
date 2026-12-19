@@ -116,13 +116,13 @@ patch("Audio.cpp", (
         }""",
     ),
     (
-        """                if (!m_audioDataSize) m_audioDataSize = m_audioFileSize;
+        ("""                if (!m_audioDataSize) m_audioDataSize = m_audioFileSize;
             }
             return;
         } else {
             m_f_stream = true;
             info(*this, evt_info, "stream ready");""",
-        """                if (!m_audioDataSize) m_audioDataSize = m_audioFileSize;
+         """                if (!m_audioDataSize) m_audioDataSize = m_audioFileSize;
                 m_prlf.ctime = millis();
             }
             return;
@@ -133,6 +133,17 @@ patch("Audio.cpp", (
             if ((m_codec == CODEC_FLAC || m_codec == CODEC_WAV) &&
                 m_audioFilePosition < m_audioFileSize && InBuff.bufferFilled() < localPrefillBytes &&
                 millis() - m_prlf.ctime < 500) return;
+            m_f_stream = true;
+            info(*this, evt_info, "stream ready");"""),
+        """                if (!m_audioDataSize) m_audioDataSize = m_audioFileSize;
+                m_prlf.ctime = millis();
+            }
+            return;
+        } else {
+            // Includes virtual WAV (ALAC). Short files can start at EOF.
+            prefillTarget = PlaybackBuffer::localTarget(getBitRate(), getSampleRate(), m_codec == CODEC_FLAC);
+            if (!m_f_allDataReceived && m_audioFilePosition < m_audioFileSize &&
+                InBuff.bufferFilled() < prefillTarget && millis() - m_prlf.ctime < 500) return;
             m_f_stream = true;
             info(*this, evt_info, "stream ready");""",
     ),
@@ -156,10 +167,19 @@ patch("Audio.cpp", (
         m_metacount = m_metaint;""",
     ),
     (
-        "    m_pwst.availableBytes = m_client->available(); // available from stream\n    // chunked data tramsfer",
-        """    m_pwst.availableBytes = m_client->available(); // available from stream
+        ("    m_pwst.availableBytes = m_client->available(); // available from stream\n    // chunked data tramsfer",
+         """    m_pwst.availableBytes = m_client->available(); // available from stream
     constexpr uint32_t radioPrefillTimeoutMs = 4000;
     const bool prefillExpired = millis() - m_pwst.prefillStartedAt >= radioPrefillTimeoutMs;
+    if (!m_f_allDataReceived && (m_f_stream || (!m_f_tts && prefillExpired))) {
+        streamDetection(m_pwst.availableBytes);
+        if (m_dataMode != AUDIO_DATA) return;
+    }
+    // chunked data tramsfer"""),
+        """    m_pwst.availableBytes = m_client->available(); // available from stream
+    const uint32_t nowMs = millis();
+    const bool prefillExpired = PlaybackBuffer::radioDeadline(nowMs - m_pwst.prefillStartedAt,
+        nowMs - radioAttemptAt, !radioRecovery && !m_m3uTrial && waitingForRadioPcm.load(std::memory_order_relaxed));
     if (!m_f_allDataReceived && (m_f_stream || (!m_f_tts && prefillExpired))) {
         streamDetection(m_pwst.availableBytes);
         if (m_dataMode != AUDIO_DATA) return;
@@ -171,11 +191,18 @@ patch("Audio.cpp", (
         "    if (m_f_stream) {\n        if (!m_pwst.f_clientIsConnected) {",
     ),
     (
-        "    if (((InBuff.bufferFilled() > m_pwst.maxFrameSize) || (m_f_allDataReceived)) && !m_f_stream) { // waiting for buffer filled",
-        """    constexpr size_t radioPrefillBytes = 64 * 1024;
+        ("    if (((InBuff.bufferFilled() > m_pwst.maxFrameSize) || (m_f_allDataReceived)) && !m_f_stream) { // waiting for buffer filled",
+         """    constexpr size_t radioPrefillBytes = 64 * 1024;
     const size_t buffered = InBuff.bufferFilled();
     const bool hasReserve = m_f_tts || prefillExpired || !m_pwst.f_clientIsConnected ||
         buffered >= std::min(radioPrefillBytes, InBuff.getBufsize());
+    if (!m_f_stream && ((m_decoder && buffered > m_pwst.maxFrameSize && hasReserve) || m_f_allDataReceived)) {"""),
+        """    if (!m_f_stream && m_decoder)
+        prefillTarget = PlaybackBuffer::radioTarget(icyBitrate ? icyBitrate : getBitRate(),
+            m_pwst.maxFrameSize, unstableRadio, InBuff.getBufsize());
+    const size_t buffered = InBuff.bufferFilled();
+    const bool hasReserve = m_f_tts || prefillExpired || !m_pwst.f_clientIsConnected ||
+        buffered >= prefillTarget;
     if (!m_f_stream && ((m_decoder && buffered > m_pwst.maxFrameSize && hasReserve) || m_f_allDataReceived)) {""",
     ),
 ))
@@ -631,6 +658,23 @@ patch("Audio.h", (
     bool timeLocalReads = false;
     uint32_t localReadCount = 0, localReadMicros = 0, localReadBytes = 0;"""),
 ))
+# Match instrumented versions before the bare read embedded in each.
+local_branch = "    if (m_dataMode == AUDIO_LOCALFILE) {\n"
+read_timer = "        const uint32_t started = timeLocalReads ? micros() : 0;\n"
+read_call = "        readed_bytes = m_audiofile.read(buff + offset, len);"
+legacy_read_stats = """        if (timeLocalReads && readed_bytes > 0) {
+            localReadMicros += micros() - started;
+            localReadBytes += readed_bytes;
+            ++localReadCount;
+        }"""
+peak_read_stats = """        if (timeLocalReads && readed_bytes > 0) {
+            const uint32_t elapsed = micros() - started;
+            if (elapsed > localReadPeak) localReadPeak = elapsed;
+            localReadMicros += elapsed;
+            localReadBytes += readed_bytes;
+            ++localReadCount;
+        }"""
+
 patch("Audio.cpp", (
     ("    m_writePtr += bytes;", """    m_writePtr += bytes;
     incomingBytes.fetch_add(bytes, std::memory_order_relaxed);"""),
@@ -648,12 +692,117 @@ patch("Audio.cpp", (
     } else {
         inputStarved = false;
     }"""),
-    ("        readed_bytes = m_audiofile.read(buff + offset, len);",
-     """        const uint32_t started = timeLocalReads ? micros() : 0;
-        readed_bytes = m_audiofile.read(buff + offset, len);
-        if (timeLocalReads && readed_bytes > 0) {
-            localReadMicros += micros() - started;
-            localReadBytes += readed_bytes;
-            ++localReadCount;
-        }"""),
+    (tuple(local_branch + body for body in (
+        read_timer + read_call + "\n" + legacy_read_stats,
+        read_call)),
+     local_branch + read_timer + read_call + "\n" + peak_read_stats),
+))
+
+# A TCP connection is not proof of playback. Latch the first successful PCM
+# write, including muted playback. Keep playlist trial accounting independent.
+patch("Audio.h", (
+    ("    std::atomic<esp_err_t> m_lastI2sEnableResult = ESP_OK;",
+     """    std::atomic<esp_err_t> m_lastI2sEnableResult = ESP_OK;
+    std::atomic<bool> waitingForRadioPcm{false};"""),
+    ("    std::atomic<bool> waitingForRadioPcm{false};",
+     """    std::atomic<bool> waitingForRadioPcm{false};
+    std::atomic<bool> cancelRadioRead{false};"""),
+))
+patch("Audio.cpp", (
+    ("            if (continueI2S && bytesConsumed &&",
+     """            if (continueI2S && bytesConsumed && waitingForRadioPcm.load(std::memory_order_relaxed))
+                waitingForRadioPcm.store(false, std::memory_order_release);
+            if (continueI2S && bytesConsumed &&"""),
+    # Bound the blocking parts of connection setup so the feed task can
+    # service a replacement station even when the peer never completes TLS.
+    (("""        clientsecure.setInsecure();
+        clientsecure.setHandshakeTimeout(6);
+    } else {
+        clientsecure.useBuiltinCACertBundle();
+    }""",
+      """        clientsecure.setInsecure();
+    } else {
+        clientsecure.useBuiltinCACertBundle();
+    }"""),
+     """        clientsecure.setInsecure();
+    } else {
+        clientsecure.useBuiltinCACertBundle();
+    }
+    clientsecure.setHandshakeTimeout(6);"""),
+    ("    res = m_client->connect(hwoe.get(), port);",
+     "    res = m_client->connect(hwoe.get(), port, 4000);"),
+    # A slow server can trickle one header byte per read timeout. Stop and
+    # station switches must interrupt the polling loop on the owning task.
+    ("""    while (true) {
+        res = audioFileRead();
+        if (res >= 0) break;""",
+     """    while (true) {
+        if (cancelRadioRead.load(std::memory_order_relaxed)) return -1;
+        res = audioFileRead();
+        if (res >= 0) break;"""),
+    ("""    while (true) { // read the header first and store it in m_httpRespHdrBuff
+        int c = audioFileRead(5000);""",
+     """    const uint32_t headerStarted = millis();
+    while (true) { // read the header first and store it in m_httpRespHdrBuff
+        if (millis() - headerStarted >= 10000) return {};
+        int c = audioFileRead(5000);"""),
+))
+
+# Keep the policy shared between the application, library and host tests.
+policy = (Path(env.subst("$PROJECT_DIR")) / "include/playback_buffer.h").read_bytes()
+target = audio_dir / "playback_buffer.h"
+if not target.exists() or target.read_bytes() != policy:
+    target.write_bytes(policy)
+
+patch("Audio.h", (
+    ("    std::atomic<bool> cancelRadioRead{false};",
+     """    std::atomic<bool> cancelRadioRead{false};
+    uint32_t inputBlock() const { return InBuff.getMaxBlockSize(); }
+    uint32_t pcmCapacity() const { return SamplesBuff.getBufsize(); }
+    std::atomic<uint32_t> pcmWords{0}, decoderWaits{0};
+    bool waitingForBlock = false, localCoasting = false, unstableRadio = false, radioRecovery = false;
+    bool canBurstRead() const {
+        return m_dataMode == AUDIO_DATA && m_streamType == ST_WEBSTREAM &&
+            m_playlistFormat != FORMAT_M3U8 && m_f_stream && !m_f_allDataReceived;
+    }
+    uint32_t icyBitrate = 0, prefillTarget = 0, radioAttemptAt = 0, localReadPeak = 0;"""),
+))
+patch("Audio.cpp", (
+    ('#include "Audio.h"', '#include "Audio.h"\n#include "playback_buffer.h"'),
+    ("    m_nominal_bitrate = 0;\n    m_avr_bitrate = 0;",
+     """    m_nominal_bitrate = 0;
+    m_avr_bitrate = 0;
+    icyBitrate = prefillTarget = 0;
+    localCoasting = false;
+    pcmWords.store(0, std::memory_order_relaxed);"""),
+    ('        //    if (name.equals_icase("icy-br")) { m_nominal_bitrate = value.to_uint32() * 1000; }',
+     '''        if (name.equals_icase("icy-br")) {
+            const uint32_t kbps = value.to_uint32();
+            if (kbps >= 8 && kbps <= 1500) icyBitrate = kbps * 1000;
+        }'''),
+    # Keep the decoder's private PCM ring on its owning task.
+    ("    if (SamplesBuff.bufferFilled()) { playChunk(); } // guard, play samples first",
+     """    if (SamplesBuff.bufferFilled()) { playChunk(); } // guard, play samples first
+    pcmWords.store(SamplesBuff.bufferFilled(), std::memory_order_relaxed);"""),
+    ("    if (!isFile() && !isStream()) return;",
+     """    if (!isFile() && !isStream()) return;
+    const bool shortBlock = !m_f_allDataReceived && !m_f_haveNewFilePos &&
+        !m_pad.lastFrames && m_pad.bytesToDecode < InBuff.getMaxBlockSize();
+    if (shortBlock && !waitingForBlock) decoderWaits.fetch_add(1, std::memory_order_relaxed);
+    waitingForBlock = shortBlock;"""),
+    ("        m_f_firstPlayCall = false;\n        m_audioDataReadPtr = 0;",
+     """        m_f_firstPlayCall = false;
+        waitingForBlock = false;
+        m_audioDataReadPtr = 0;"""),
+    # Only gate new SD reads. Preserve seek, EOF, drain and decode processing.
+    ("    m_prlf.availableBytes = min(InBuff.writeSpace(), (size_t)(m_audioFileSize - m_audioFilePosition));",
+     """    m_prlf.availableBytes = min(InBuff.writeSpace(), (size_t)(m_audioFileSize - m_audioFilePosition));
+    if (m_f_stream && !m_f_haveNewFilePos && !m_f_allDataReceived) {
+        const size_t capacity = InBuff.getBufsize();
+        const size_t filled = InBuff.bufferFilled();
+        if (filled <= capacity * 4 / 5) localCoasting = false;
+        if (filled >= capacity * 9 / 10) localCoasting = true;
+        if (localCoasting && m_audioFileSize - m_audioFilePosition > capacity - filled)
+            m_prlf.availableBytes = 0;
+    }"""),
 ))

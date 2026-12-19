@@ -12,6 +12,7 @@ A DIY internet radio built around the **LILYGO T-Display-S3 Touch**. The ESP32-S
 ### Radio and touchscreen
 
 - Plays compatible MP3, AAC, and Ogg internet-radio streams over Wi-Fi at 48 kHz I²S output.
+- A direct station has 15 seconds to produce its first audio samples. The radio retries twice at 15-second intervals, then shows **Station unavailable**. Press Play to try again or select another station at any time. Playlist entries keep their own fallback timers. Once audio starts, automatic reconnection continues without the startup limit.
 - Plays SD FLAC and ALAC at their native sample rates up to 96 kHz. SD files above 96 kHz are rejected with a brief message.
 - Shows the station or track, artwork, metadata, and gloss-enamel codec, sample-rate, and bit-depth badges.
 - Use Previous and Next to change stations or move through tracks in the current SD folder. Use Play/Pause for SD playback, Stop to end playback, and Volume for the slider and Mute.
@@ -25,10 +26,11 @@ Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Sett
 - **SD Card:** browse folders, check free space, and play supported audio files. Use Previous and Next within the playing track's folder or seek with the timeline when the track supports it. The player shows sample rate and bit depth for FLAC and ALAC, plus artist, album, and cover art when available.
 - **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Export or restore station names, stream URLs, and per-station volume as a JSON file; artwork is not included.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
-- **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone.
+- **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone. Time synchronization starts once the radio has joined the saved Wi-Fi network and received an IPv4 address. It pauses if the connection or address is lost and resumes on reconnection. The setup hotspot does not start NTP.
 - **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
 - **Diagnostics:** enable **Web diagnostics** in Settings to open the graphical **Diagnostics** tab at `/diagnostics`. The web and USB serial switches are independent and saved across restarts. Both are available during Wi-Fi setup and default to off once setup completes.
-- **Firmware updates:** view the installed firmware version and release date, and check the latest stable GitHub release automatically about once an hour or on demand. Installation requires confirmation, stops playback, and displays a progress modal on the touchscreen and web interface until the radio restarts.
+- **Network & clock** shows the reset reason, Wi-Fi channel, modem sleep verification, firmware connection attempts and disconnect events since boot. Disconnects include failed associations. The HTTP timing maxima separate time spent serving clients from time spent between service calls. Large transfers can raise the first value. An idle socket is released only if another client is queued and the first has sent no data for at least 250 ms.
+- **Firmware updates:** view the installed firmware version and release date, and check the latest stable GitHub release automatically about once an hour or on demand. The update worker allocates its 12 KiB stack only for a check or installation. During playback, low internal memory can defer a check. Automatic checks retry after a minute. Installation requires confirmation, stops playback, and displays a progress modal on the touchscreen and web interface until the radio restarts.
 
 The browser pages are embedded in firmware and gzip-compressed at build time. They are served compressed when supported by the browser and uncompressed otherwise.
 
@@ -53,9 +55,19 @@ The bottom row stays available when the volume dialog is open. Press Home to bro
 
 ### Web diagnostics
 
-Under **Settings > Diagnostics**, enable **Web diagnostics** and select the **Diagnostics** tab. The page works offline on the local network. Use the chart legends to hide individual lines and inspect points by touch, mouse or arrow keys. Pause freezes sampling without pausing playback. Export the selected 1, 5 or 15 minutes of measurements and the event log as separate CSV files.
+Under **Settings > Diagnostics**, enable **Web diagnostics** and select the **Diagnostics** tab. The page works offline on the local network. Use the chart legends to hide individual lines and inspect points by touch, mouse or arrow keys. Pause freezes the dashboard without pausing playback. Export the selected 1, 5 or 15 minutes of measurements and the event log as separate CSV files.
 
-The browser keeps the history and up to 300 events until you reload or leave the page. The device keeps only the latest eight web events, so long gaps can miss events. Refresh and history preferences are local to the browser. Automatic sampling runs every second when idle and every two seconds during playback. Critical buffer levels slow sampling to every five seconds. Hidden tabs stop polling.
+### Playback buffering
+
+Direct internet streams aim for five seconds of input above the decoder threshold, or eight seconds for stations with decoder waits or two seconds of critical reserve during this boot. The initial bitrate comes from the stream when available and defaults to 128 kbps. Prefill is bounded by capacity and a ten-second wait. Direct startup also leaves time for decoding before the existing connection timeout. HLS retains its own buffering. Radio reserve below three seconds limits background work, below 1.5 seconds is critical and below half a second is an emergency.
+
+SD playback targets 128, 192 or 256 KiB depending on format and rate, with up to 500 ms of prefill after header processing. Reads normally coast between 80% and 90% full. Below 40% is low and below 20% is critical. Short remaining playback time and slow reads can trigger protection earlier. A fully buffered ending is exempt. ALAC feeds decoded PCM to the input ring.
+
+Protection delays optional work and never pauses a playing track to rebuild reserve. Recovery takes 1.5 seconds of improved conditions for radio or 250 ms for SD. Usable reserve excludes the decoder threshold. Decoded PCM and the DMA queue estimate are separate. Peak task wait includes the normal queue wait. Decoder waits count entries into insufficient input and can occur without audible gaps. CSV pressure values 0 through 3 mean normal, low, critical and emergency.
+
+While web diagnostics are enabled, the radio samples every two seconds and keeps the last 15 minutes in PSRAM, even with the dashboard closed. Restarting the radio or disabling web diagnostics clears the measurements. History loads newest first. Historical CSV rows identify sources by station or SD playback ID. The browser keeps up to 300 events until you reload or leave the page. The device keeps only the latest eight web events, so long gaps can miss events. Refresh and history preferences are local to the browser. Automatic dashboard refresh runs every second when idle and every two seconds during playback. Critical buffer levels slow refresh to every five seconds. Hidden tabs stop polling.
+
+Under **Device resources > Memory**, the largest free block shows how much internal RAM a single allocation could use. Free DMA RAM is the portion of free internal RAM available for DMA. These figures overlap. Expand **Minimum free stack** to see the lowest unused space recorded for each task since it started. The main loop, audio feed and SD worker readings refresh every ten seconds while the dashboard is open. The updater reports after it finishes. A dash means no reading is available.
 
 Reserve is an estimate. SD uses recent consumption and radio prefers the stream bitrate. Low and critical warnings start below 1 and 0.25 seconds for SD, or 3 and 1 seconds for radio. When the rate is unknown the thresholds are 25% and 10% full. An input underrun means the decoder ran out of input. It does not prove an audible dropout. The signal path shows the configured output and I2S state. The device cannot verify optical receiver lock.
 

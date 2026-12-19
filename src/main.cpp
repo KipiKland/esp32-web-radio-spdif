@@ -1,6 +1,8 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
+#include <esp_system.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
@@ -8,6 +10,7 @@
 #include <esp_sntp.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <cstdarg>
@@ -38,6 +41,7 @@
 #include "alac_sd.h"
 #include "sd_media.h"
 #include "audio_playback.h"
+#include "radio_startup.h"
 #include "serial_diagnostics.h"
 #include <mbedtls/base64.h>
 
@@ -79,8 +83,9 @@ FirmwareUpdateSnapshot firmwareUpdate = {
 };
 char firmwareAssetUrl[512] = "";
 portMUX_TYPE firmwareUpdateMux = portMUX_INITIALIZER_UNLOCKED;
-TaskHandle_t firmwareUpdateTaskHandle = nullptr;
-uint8_t firmwareUpdateOperation = 0;
+constexpr size_t UPDATE_STACK_BYTES = 12 * 1024;
+std::atomic<uint32_t> lastUpdateStackFree{UINT32_MAX};
+enum class UpdateOperation : uint32_t { Check = 1, Install };
 uint32_t lastFirmwareUpdateCheck = 0;
 bool firmwareInitialCheckPending = true;
 char firmwareUpdateTouchMessage[64] = "";
@@ -125,8 +130,9 @@ constexpr size_t NTP_SERVER_COUNT = 3;
 constexpr size_t NTP_SERVER_MAX_LENGTH = 253;
 using NtpServerName = char[NTP_SERVER_MAX_LENGTH + 1];
 // lwIP retains hostname pointers. Stage web edits separately from the active list.
-NtpServerName ntpServerLists[2][NTP_SERVER_COUNT] = {};
-NtpServerName* ntpServers = ntpServerLists[0];
+using NtpServerList = NtpServerName[NTP_SERVER_COUNT];
+NtpServerList* ntpServerLists = nullptr;
+NtpServerName* ntpServers = nullptr;
 const NtpServerName* activeNtpServers = nullptr;
 struct NtpSyncRecord {
     uint32_t count;
@@ -145,8 +151,9 @@ constexpr uint8_t MAX_STATION_VOLUME = 21;
 struct RadioStation {
     uint32_t id;
     char name[48];
-    char url[256];
+    char url[radioUrlCapacity];
     uint8_t volume = DEFAULT_STATION_VOLUME;
+    bool unstable = false; // Session history only, never persisted.
     const char* iconExtension = nullptr;
     uint32_t iconVersion = 0;
 };
@@ -172,7 +179,32 @@ size_t radioStationCount = 0;
 uint32_t nextRadioStationId = 6;
 uint32_t stationListVersion = 0;
 bool radioIconCacheReady = false;
-WebServer radioWebServer(80);
+class RadioWebServer : public WebServer {
+public:
+    using WebServer::WebServer;
+    uint32_t idleReleases = 0, maxHandlerMs = 0, maxGapMs = 0;
+
+    void service() {
+        const uint32_t start = millis();
+        if (serviced) maxGapMs = std::max(maxGapMs, start - lastEnd);
+        // A browser may open a speculative socket without sending any bytes.
+        // Only yield it to a queued client, never interrupt a request or upload.
+        if (_currentStatus == HC_WAIT_READ && start - _statusChange >= 250 &&
+            _server.hasClient() && !_currentClient.available()) {
+            closeClient();
+            _currentStatus = HC_NONE;
+            ++idleReleases;
+        }
+        handleClient();
+        lastEnd = millis();
+        serviced = true;
+        maxHandlerMs = std::max(maxHandlerMs, lastEnd - start);
+    }
+private:
+    bool serviced = false;
+    uint32_t lastEnd = 0;
+};
+RadioWebServer radioWebServer(80);
 File radioIconUploadFile;
 bool radioIconUploadStarted = false;
 uint32_t radioIconUploadStationId = 0;
@@ -191,7 +223,7 @@ struct NearbyWiFiNetwork {
 };
 
 constexpr size_t MAX_NEARBY_WIFI_NETWORKS = 40;
-NearbyWiFiNetwork nearbyWiFiNetworks[MAX_NEARBY_WIFI_NETWORKS] = {};
+NearbyWiFiNetwork* nearbyWiFiNetworks = nullptr;
 size_t nearbyWiFiNetworkCount = 0;
 bool nearbyWiFiScanComplete = false;
 
@@ -279,10 +311,9 @@ int selectedStationIndex = -1;
 bool radioPlaybackStopped = false;
 bool radioPlaybackScreenPending = false;
 bool playerStopPending = false;
-uint32_t lastRadioAttempt = 0;
+RadioStartup radioStartup;
 uint32_t lastAudioInfoDraw = 0;
 uint32_t lastAudioBufferBarUpdate = 0;
-constexpr uint32_t RADIO_RETRY_MS = 15000;
 constexpr uint32_t AUDIO_BUFFER_BAR_UPDATE_MS = 250;
 
 char streamStationName[64] = "";
@@ -290,7 +321,7 @@ char trackArtist[64] = "";
 char trackAlbum[96] = "";
 char trackTitle[96] = "";
 char radioStatus[48] = "Waiting for WiFi";
-char headerClockText[24] = "NTP...";
+char headerClockText[24] = "Waiting for Wi-Fi";
 char codecBadgeText[24] = "WAIT";
 SdPcmFormat sdPcmFormat = {};
 uint16_t codecBadgeColor = 0x4208;
@@ -366,8 +397,16 @@ enum ScreenMode {
 
 ScreenMode currentScreen = SCREEN_MAIN;
 
-volatile uint8_t wifiLastReason = 0;
-volatile uint8_t wifiEventState = 0;
+std::atomic<uint8_t> wifiLastReason{0};
+std::atomic<uint32_t> wifiDisconnects{0};
+std::atomic<bool> wifiStateChanged{false};
+bool wifiStartFailed = false;
+bool wifiPowerSaveOff = false;
+uint32_t wifiAttempts = 0;
+// Event callbacks only signal link changes. The main loop owns SNTP.
+std::atomic<bool> stationHasIp{false};
+std::atomic<bool> networkClockReset{false};
+bool networkClockActive = false;
 
 uint32_t lastWifiCheck = 0;
 uint32_t lastWifiAttempt = 0;
@@ -519,8 +558,8 @@ constexpr int AUDIO_BUFFER_BAR_HEIGHT = 4;
 constexpr uint16_t AUDIO_BUFFER_BAR_TRACK_COLOR = 0x422A;
 constexpr uint16_t AUDIO_BUFFER_BAR_SAFE_COLOR = 0x36A4;
 constexpr float AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS = 10.0f;
-constexpr float AUDIO_BUFFER_BAR_WARNING_SECONDS = 2.0f;
-constexpr float AUDIO_BUFFER_BAR_SAFE_SECONDS = 5.0f;
+constexpr float AUDIO_BUFFER_BAR_WARNING_SECONDS = 1.5f;
+constexpr float AUDIO_BUFFER_BAR_SAFE_SECONDS = 3.0f;
 constexpr int MAIN_TEXT_X = 10;
 constexpr int MAIN_TEXT_WIDTH = MAIN_ICON_X - MAIN_TEXT_X;
 constexpr int MAIN_TEXT_HEIGHT = 18;
@@ -600,33 +639,32 @@ void onWifiEvent(WiFiEvent_t event,
                  WiFiEventInfo_t info) {
 
     switch (event) {
+        case ARDUINO_EVENT_WIFI_STA_LOST_IP:
+        case ARDUINO_EVENT_WIFI_STA_STOP:
+        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+            stationHasIp.store(false);
+            wifiStateChanged.store(true);
+            networkClockReset.store(true);
+            if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+                const unsigned reason = info.wifi_sta_disconnected.reason;
+                wifiLastReason.store(reason);
+                ++wifiDisconnects;
+                recordSerialDiagnostic("[WiFi] Disconnected: %u\n", reason);
+            }
+            break;
 
         case ARDUINO_EVENT_WIFI_STA_START:
-            wifiEventState = 1;
             recordSerialDiagnostic("[WiFi] Radio started");
             break;
 
         case ARDUINO_EVENT_WIFI_STA_CONNECTED:
-            wifiEventState = 2;
-            wifiLastReason = 0;
             recordSerialDiagnostic("[WiFi] Associated");
             break;
 
         case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-            wifiEventState = 3;
-            wifiLastReason = 0;
+            stationHasIp.store(info.got_ip.ip_info.ip.addr != 0);
+            wifiStateChanged.store(true);
             recordSerialDiagnostic("[WiFi] Got IP");
-            break;
-
-        case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-            wifiEventState = 4;
-            wifiLastReason =
-                info.wifi_sta_disconnected.reason;
-
-            recordSerialDiagnostic(
-                "[WiFi] Disconnected: %u\n",
-                wifiLastReason
-            );
             break;
 
         default:
@@ -690,7 +728,7 @@ void drawTopBar() {
     } else {
         canvas->drawString(headerClockText, 10, 8);
 
-        const bool connected = WiFi.status() == WL_CONNECTED;
+        const bool connected = wifiConnected;
         int level = 0;
         if (connected) {
             const int rssi = WiFi.RSSI();
@@ -755,10 +793,12 @@ void drawClock() {
 
     struct tm timeInfo;
 
-    if (!readLocalClock(timeInfo)) {
+    if (!wifiConnected && wifiCredentialsConfigured) {
+        strcpy(currentDisplay, wifiStartFailed ? "Wi-Fi retry pending" : "Connecting to Wi-Fi");
+    } else if (!readLocalClock(timeInfo)) {
         snprintf(currentDisplay,
                  sizeof(currentDisplay),
-                 "NTP...");
+                 "%s", wifiAPActive ? "Wi-Fi setup" : "NTP...");
     } else {
         strftime(
             currentDisplay,
@@ -825,7 +865,10 @@ void runPlayerCommand(Command command) {
 }
 
 void stopPlayerAudio() {
+    if (radioStartup.request) requestRadioStream(nullptr);
+    radioStartup = {};
     runPlayerCommand([](Audio& audio) {
+        discardRadioRequest();
         audio.stopSong();
         audio.sdPaused.store(false, std::memory_order_release);
         setAudioFeeding(true);
@@ -872,7 +915,10 @@ void finishSdPlayback(const char* status, bool redraw = true) {
 void requestPlayerStop() {
     selectedStationIndex = -1;
     radioPlaybackScreenPending = false;
-    lastRadioAttempt = millis();
+    if (!sdPlaybackActive && audioInitialized) {
+        requestRadioStream(nullptr);
+        radioStartup = {};
+    }
     streamStationName[0] = '\0';
     if (mainShowsSd) {
         sdPlaybackPath[0] = '\0';
@@ -885,7 +931,7 @@ void requestPlayerStop() {
 void completePlayerStop() {
     if (!playerStopPending) return;
     playerStopPending = false;
-    if (audioInitialized) stopPlayerAudio();
+    if (audioInitialized && mainShowsSd) stopPlayerAudio();
     portENTER_CRITICAL(&audioInfoMux);
     pendingStationNameUpdate = false;
     pendingStreamTitleUpdate = false;
@@ -970,7 +1016,8 @@ void updateAudioMetadata() {
     portEXIT_CRITICAL(&audioInfoMux);
     if (sdLabelsChanged && currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 
-    if (sdPlaybackActive) return;
+    if (sdPlaybackActive || radioPlaybackStopped || !radioStartup.request ||
+        playbackState.radioRequest != radioStartup.request) return;
 
     if (stationNameUpdated) {
         snprintf(streamStationName, sizeof(streamStationName), "%s",
@@ -1025,7 +1072,7 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
         return;
     }
 
-    const uint32_t reportedBitrate = playbackState.bitrate;
+    const uint32_t reportedBitrate = playbackState.buffers.bytesPerSec * 8;
     if (reportedBitrate > 0) {
         audioBufferSmoothedBitrate = audioBufferSmoothedBitrate == 0
             ? reportedBitrate
@@ -1041,7 +1088,7 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
 
     const uint32_t filled = min(playbackState.bufferFilled, capacity);
     const float bufferedSeconds =
-        (static_cast<float>(filled) * 8.0f) /
+        (static_cast<float>(PlaybackBuffer::usable(filled, playbackState.buffers.block)) * 8.0f) /
         static_cast<float>(audioBufferSmoothedBitrate);
     const float scale = min(
         bufferedSeconds, AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS);
@@ -1302,8 +1349,8 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
 bool radioIsPlaying() {
     if (!audioInitialized || !playbackState.running) return false;
     if (sdPlaybackActive) return true;
-    return selectedStationIndex >= 0 &&
-           static_cast<size_t>(selectedStationIndex) < radioStationCount;
+    return radioStartup.playing && playbackState.radioRequest == radioStartup.request &&
+           selectedStationIndex >= 0 && static_cast<size_t>(selectedStationIndex) < radioStationCount;
 }
 
 const char* mainStationName() {
@@ -1339,7 +1386,9 @@ void updateMainTextMarquees(uint32_t now) {
 }
 
 bool playerCanStart() {
-    return !playbackState.running && !playerStopPending;
+    if (playerStopPending) return false;
+    if (!sdPlaybackActive && requestedStationIndex < radioStationCount) return radioPlaybackStopped;
+    return !playbackState.running;
 }
 
 bool mainPlayerCanStart() {
@@ -1399,7 +1448,10 @@ void drawVolumeLevel() {
 }
 
 void setPlayerMute(bool muted) {
-    runPlayerCommand([muted](Audio& audio) { audio.setMute(muted); });
+    if (!sdPlaybackActive && audioInitialized) {
+        requestRadioMute(muted);
+        playbackState.muted = muted;
+    } else runPlayerCommand([muted](Audio& audio) { audio.setMute(muted); });
     drawVolumeLevel();
     drawTransport();
 }
@@ -1428,7 +1480,10 @@ void saveStationVolumesIfDue(uint32_t now);
 
 void setPlayerVolume(uint8_t level) {
     if (level == playbackState.volume) return;
-    runPlayerCommand([level](Audio& audio) { audio.setVolume(level); });
+    if (!sdPlaybackActive && audioInitialized) {
+        requestRadioVolume(level);
+        playbackState.volume = level;
+    } else runPlayerCommand([level](Audio& audio) { audio.setVolume(level); });
     if (!sdPlaybackActive && requestedStationIndex < radioStationCount) {
         radioStations[requestedStationIndex].volume = level;
         stationVolumesDirty = true;
@@ -2454,19 +2509,41 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
     return true;
 }
 
-bool queueFirmwareUpdateCheck() {
-    struct tm timeInfo;
-    if (!firmwareUpdateTaskHandle || !WiFi.isConnected() ||
-        !readLocalClock(timeInfo)) {
-        return false;
-    }
+void firmwareUpdateWorker(void*);
 
-    portENTER_CRITICAL(&firmwareUpdateMux);
-    if (firmwareUpdate.state == FirmwareUpdateState::Checking ||
-        firmwareUpdate.state == FirmwareUpdateState::Installing) {
-        portEXIT_CRITICAL(&firmwareUpdateMux);
-        return false;
+// Only the main loop starts operations. A new worker waits for the caller to
+// publish the state and, for an installation, to finish stopping playback.
+TaskHandle_t prepareUpdateWorker(UpdateOperation operation, bool& memoryLimited) {
+    TaskHandle_t worker = nullptr;
+    // Leave room for both TLS records plus handshake and playback allocations.
+    // A single large record must still fit after the task stack is allocated.
+    constexpr size_t tlsBudget = 48 * 1024;
+    const bool protectAudio = operation == UpdateOperation::Check &&
+        (playbackState.running || sdPlaybackActive);
+    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    if (protectAudio &&
+        (heap_caps_get_free_size(internal) < UPDATE_STACK_BYTES + tlsBudget + 12 * 1024 ||
+         heap_caps_get_largest_free_block(internal) < UPDATE_STACK_BYTES + 18 * 1024)) {
+        memoryLimited = true;
+        return nullptr;
     }
+    if (xTaskCreatePinnedToCore(firmwareUpdateWorker, "firmwareUpdate", UPDATE_STACK_BYTES,
+                                nullptr, 1, &worker, 0) != pdPASS) {
+        memoryLimited = true;
+        return nullptr;
+    }
+    return worker;
+}
+
+bool queueFirmwareUpdateCheck(bool& memoryLimited) {
+    struct tm timeInfo;
+    if (!WiFi.isConnected() || !readLocalClock(timeInfo)) return false;
+    const auto state = getFirmwareUpdateSnapshot().state;
+    if (state == FirmwareUpdateState::Checking || state == FirmwareUpdateState::Installing)
+        return false;
+    TaskHandle_t worker = prepareUpdateWorker(UpdateOperation::Check, memoryLimited);
+    if (!worker) return false;
+    portENTER_CRITICAL(&firmwareUpdateMux);
     firmwareUpdate.state = FirmwareUpdateState::Checking;
     firmwareUpdate.latestVersion[0] = '\0';
     firmwareUpdate.latestReleaseDate[0] = '\0';
@@ -2474,29 +2551,25 @@ bool queueFirmwareUpdateCheck() {
     snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
              "Checking GitHub for updates...");
     firmwareAssetUrl[0] = '\0';
-    firmwareUpdateOperation = 1;
     portEXIT_CRITICAL(&firmwareUpdateMux);
 
     lastFirmwareUpdateCheck = millis();
     firmwareInitialCheckPending = false;
-    xTaskNotifyGive(firmwareUpdateTaskHandle);
+    xTaskNotify(worker, uint32_t(UpdateOperation::Check), eSetValueWithOverwrite);
     return true;
 }
 
-bool queueFirmwareUpdateInstall() {
-    if (sdJobPending || !firmwareUpdateTaskHandle || !WiFi.isConnected()) return false;
-
+bool queueFirmwareUpdateInstall(bool& memoryLimited) {
+    if (sdJobPending || !WiFi.isConnected() ||
+        getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Available ||
+        !firmwareAssetUrl[0]) return false;
+    TaskHandle_t worker = prepareUpdateWorker(UpdateOperation::Install, memoryLimited);
+    if (!worker) return false;
     portENTER_CRITICAL(&firmwareUpdateMux);
-    if (firmwareUpdate.state != FirmwareUpdateState::Available ||
-        !firmwareAssetUrl[0]) {
-        portEXIT_CRITICAL(&firmwareUpdateMux);
-        return false;
-    }
     firmwareUpdate.state = FirmwareUpdateState::Installing;
     firmwareUpdate.progress = 0;
     snprintf(firmwareUpdate.message, sizeof(firmwareUpdate.message),
              "Stopping playback before firmware installation...");
-    firmwareUpdateOperation = 2;
     portEXIT_CRITICAL(&firmwareUpdateMux);
 
     radioPlaybackStopped = true;
@@ -2510,7 +2583,7 @@ bool queueFirmwareUpdateInstall() {
     trackAlbum[0] = '\0';
     trackTitle[0] = '\0';
     if (audioInitialized) stopPlayerAudio();
-    xTaskNotifyGive(firmwareUpdateTaskHandle);
+    xTaskNotify(worker, uint32_t(UpdateOperation::Install), eSetValueWithOverwrite);
     return true;
 }
 
@@ -2660,27 +2733,12 @@ void installFirmwareUpdate() {
 }
 
 void firmwareUpdateWorker(void*) {
-    for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        uint8_t operation;
-        portENTER_CRITICAL(&firmwareUpdateMux);
-        operation = firmwareUpdateOperation;
-        firmwareUpdateOperation = 0;
-        portEXIT_CRITICAL(&firmwareUpdateMux);
-
-        if (operation == 1) checkForFirmwareUpdate();
-        else if (operation == 2) installFirmwareUpdate();
-    }
-}
-
-void startFirmwareUpdateWorker() {
-    if (xTaskCreatePinnedToCore(firmwareUpdateWorker, "firmwareUpdate",
-                                12288, nullptr, 1,
-                                &firmwareUpdateTaskHandle, 0) != pdPASS) {
-        firmwareUpdateTaskHandle = nullptr;
-        setFirmwareUpdateStatus(FirmwareUpdateState::CheckUnavailable,
-                                "Could not start the firmware update service");
-    }
+    uint32_t operation = 0;
+    xTaskNotifyWait(0, UINT32_MAX, &operation, portMAX_DELAY);
+    if (operation == uint32_t(UpdateOperation::Check)) checkForFirmwareUpdate();
+    else if (operation == uint32_t(UpdateOperation::Install)) installFirmwareUpdate();
+    lastUpdateStackFree.store(uxTaskGetStackHighWaterMark(nullptr), std::memory_order_relaxed);
+    vTaskDelete(nullptr);
 }
 
 void handleFirmwareUpdateStatus() {
@@ -2720,8 +2778,10 @@ void handleFirmwareUpdateCheck() {
         sendJsonError(409, "Wait for the radio clock to synchronize before checking for updates");
         return;
     }
-    if (!queueFirmwareUpdateCheck()) {
-        sendJsonError(409, "A firmware update operation is already in progress");
+    bool memoryLimited = false;
+    if (!queueFirmwareUpdateCheck(memoryLimited)) {
+        if (memoryLimited) sendJsonError(503, "Insufficient free RAM for firmware update. Try again later.");
+        else sendJsonError(409, "A firmware update operation is already in progress");
         return;
     }
     radioWebServer.send(202, "application/json", "{\"ok\":true}");
@@ -2732,8 +2792,10 @@ void handleFirmwareUpdateInstall() {
         sendJsonError(409, "Connect the radio to Wi-Fi before installing updates");
         return;
     }
-    if (!queueFirmwareUpdateInstall()) {
-        sendJsonError(409, "No firmware update is available to install");
+    bool memoryLimited = false;
+    if (!queueFirmwareUpdateInstall(memoryLimited)) {
+        if (memoryLimited) sendJsonError(503, "Insufficient free RAM for firmware update. Try again later.");
+        else sendJsonError(409, "No firmware update is available to install");
         return;
     }
     radioWebServer.send(202, "application/json", "{\"ok\":true}");
@@ -3369,22 +3431,30 @@ void considerSdNeighbor(const SdIndexEntry& entry) {
 
 // Only spend spare SPI bandwidth. Radio needs no SD refills, but a low
 // network buffer still takes priority over optional UI work.
+bool deferBackgroundWork() {
+    if (sdPlaybackActive) {
+        return !sdPaused && playbackState.running && !playbackState.sdBuffered &&
+            (millis() - sdPlaybackStartedAt < 500 || playbackState.buffers.pressure >= PlaybackBuffer::Low);
+    }
+    return radioStartup.request && (!radioIsPlaying() ||
+        playbackState.buffers.pressure >= PlaybackBuffer::Low);
+}
+
 bool sdReadBudget(uint32_t now) {
-    if (!playbackState.running || sdPaused || (sdPlaybackActive && playbackState.sdBuffered)) return true;
+    if (!sdPlaybackActive) return !deferBackgroundWork();
+    if (!playbackState.running || sdPaused || playbackState.sdBuffered) return true;
     if (!playbackState.bufferCapacity) return false;
-    if (!sdPlaybackActive) return playbackState.bufferFilled >=
-        min(playbackState.bufferCapacity / 2, std::max<uint32_t>(16 * 1024, playbackState.bitrate / 4));
     if (static_cast<int32_t>(now - sdPlaybackStartedAt) < 500) return false;
-    const uint32_t reserve = min(playbackState.bufferCapacity / 2,
-        std::max<uint32_t>(64 * 1024, playbackState.bitrate / 4));
-    return playbackState.bufferFilled >= reserve;
+    return playbackState.buffers.pressure == PlaybackBuffer::Normal;
 }
 
 bool takeSdReadSlot(uint32_t now) {
     static uint32_t lastRead;
     if (!sdReadBudget(now)) return false;
     if (playbackState.running && !sdPaused) {
-        if (now - lastRead < (sdPlaybackActive ? 40u : 10u)) return false;
+        const auto& a = playbackState;
+        const bool highRate = a.buffers.bytesPerSec >= 300000 || a.buffers.peakReadUs >= 40000;
+        if (now - lastRead < (sdPlaybackActive ? (highRate ? 100u : 40u) : 10u)) return false;
         lastRead = now;
     }
     return true;
@@ -3777,6 +3847,7 @@ void sendPlayerState() {
     const auto* codecIcon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
     document["codecIcon"] = codecIcon ? codecIcon->name + sizeof("codec-") - 1 : "";
     document["playing"] = radioIsPlaying() && !sdPaused;
+    document["deferArtwork"] = deferBackgroundWork();
     document["webDiagnostics"] = bool(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS);
     document["sdPlayback"] = sdPlaybackActive;
     document["sdPaused"] = sdPaused;
@@ -3819,6 +3890,8 @@ void sendPlayerState() {
         sdPlaybackActive && bool(sdArtwork);
     document["sdArtworkVersion"] = sdArtworkVersion;
     document["stopped"] = radioPlaybackStopped;
+    if (radioPlaybackStopped && !mainShowsSd && !strcmp(radioStatus, "Station unavailable"))
+        document["stationUnavailable"] = true;
     document["muted"] = playbackState.muted;
     document["volume"] = playbackState.volume;
     document["volumeMax"] = playbackState.volumeSteps;
@@ -3930,6 +4003,7 @@ void handlePlayerControl() {
             bool accepted = false;
             runPlayerCommand([&](Audio& audio) {
                 accepted = connectAlacSd(audio, sdPlaybackPath, false, error, seconds);
+                if (accepted) startLocalMonitoring(true);
             });
             if (!accepted) {
                 sendJsonError(409, error ? error : "Could not seek in the ALAC track");
@@ -3945,6 +4019,7 @@ void handlePlayerControl() {
                 accepted = seconds <= UINT16_MAX && uint64_t(bitrate) * seconds <= UINT32_MAX
                     ? audio.setAudioPlayTime(seconds)
                     : audio.setAudioFilePosition(uint64_t(audio.getFileSize()) * seconds / duration);
+                if (accepted) startLocalMonitoring(false);
             });
             if (!accepted) {
                 sendJsonError(409, "Could not seek in this SD track");
@@ -4100,7 +4175,7 @@ bool applyStationList(StationList stagedRadioStations, size_t stagedCount, uint3
         resetCodecBadge();
         selectedStationIndex = -1;
         radioPlaybackScreenPending = true;
-        lastRadioAttempt = 0;
+        radioStartup = {};
     } else {
         selectedStationIndex = selectedIndex;
     }
@@ -4618,18 +4693,45 @@ const char* getConfiguredTimeZone() {
     return configuredTimeZone[0] ? configuredTimeZone : TZ_INFO;
 }
 
-void startNetworkClock() {
-    // lwIP sends the requests, retries and applies replies in the background.
+void stopNetworkClock() {
+    if (!networkClockActive) return;
+    esp_sntp_stop();
+    networkClockActive = false;
+}
+
+void updateNetworkClock(bool settingsChanged = false) {
+    // A cached connection flag or a setup hotspot address is insufficient.
+    // Check live station state here as Settings can run between Wi-Fi polls.
+    if (wifiAPActive || !wifiCredentialsConfigured || !wifiConnected ||
+        !stationHasIp.load() || WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress()) {
+        stopNetworkClock();
+        return;
+    }
+    if (networkClockActive && !settingsChanged) return;
+
     const char* servers[NTP_SERVER_COUNT] = {};
     size_t count = 0;
-    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
-        if (ntpServers[i][0]) servers[count++] = ntpServers[i];
+    if (ntpServers) {
+        for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
+            if (ntpServers[i][0]) servers[count++] = ntpServers[i];
+        }
     }
+    if (!count) servers[0] = "pool.ntp.org";
     configTzTime(getConfiguredTimeZone(), servers[0], servers[1], servers[2]);
     activeNtpServers = ntpServers;
+    networkClockActive = true;
 }
 
 void loadTimeSettings() {
+    // Both banks live until reboot, including across edits while disconnected.
+    ntpServerLists = static_cast<NtpServerList*>(heap_caps_calloc_prefer(
+        2, sizeof(NtpServerList), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (!ntpServerLists) {
+        recordSerialDiagnostic("[NTP] No memory for server settings; using pool.ntp.org");
+        return;
+    }
+    ntpServers = ntpServerLists[0];
     snprintf(ntpServers[0], sizeof(ntpServers[0]), "%s", "pool.ntp.org");
     ntpServers[1][0] = '\0';
     ntpServers[2][0] = '\0';
@@ -4759,6 +4861,15 @@ bool storeWiFiCredentials(const char* ssid, const char* password) {
 bool scanNearbyWiFiNetworks() {
     nearbyWiFiNetworkCount = 0;
     nearbyWiFiScanComplete = false;
+    // Only a boot into provisioning needs a network list.
+    if (!nearbyWiFiNetworks) {
+        nearbyWiFiNetworks = static_cast<NearbyWiFiNetwork*>(ps_calloc(
+            MAX_NEARBY_WIFI_NETWORKS, sizeof(NearbyWiFiNetwork)));
+        if (!nearbyWiFiNetworks) {
+            recordSerialDiagnostic("[WiFi] No PSRAM for nearby networks");
+            return false;
+        }
+    }
     WiFi.mode(WIFI_STA);
 
     recordSerialDiagnostic("[WiFi] Scanning nearby networks before setup hotspot");
@@ -4805,6 +4916,7 @@ bool scanNearbyWiFiNetworks() {
 }
 
 bool startWiFiProvisioning() {
+    stopNetworkClock();
     WiFi.setAutoReconnect(false);
     WiFi.disconnect(true, true);
     WiFi.mode(WIFI_AP);
@@ -5006,7 +5118,7 @@ void preloadTimeSettings() {
     JsonDocument document;
     JsonArray servers = document["servers"].to<JsonArray>();
     for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
-        servers.add(ntpServers[i]);
+        servers.add(ntpServers ? ntpServers[i] : (i ? "" : "pool.ntp.org"));
     }
     document["timezone"] = getConfiguredTimeZone();
 
@@ -5035,6 +5147,10 @@ void sendTimeSettings() {
 }
 
 void handleSaveTimeSettings() {
+    if (!ntpServerLists) {
+        sendJsonError(503, "No memory for NTP server settings");
+        return;
+    }
     if (rejectDuringFirmwareInstall()) return;
     if (wifiAPActive) {
         sendJsonError(409, "Time settings are available in normal mode");
@@ -5109,13 +5225,17 @@ void handleSaveTimeSettings() {
     snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s",
              timeZoneOption->posixRule);
     preloadTimeSettings();
-    recordSerialDiagnostic("[NTP] Time settings saved; synchronization requested");
+    updateNetworkClock(true);
+    recordSerialDiagnostic("[NTP] Time settings saved; %s",
+        networkClockActive ? "synchronization requested" : "waiting for Wi-Fi");
     radioWebServer.send(200, "application/json", "{\"ok\":true}");
-    if (wifiConnected) startNetworkClock();
 }
 
 void sendDiagnosticsMetrics();
 void sendDashboardMetrics();
+void sendDashboardHistory();
+void resetDashboardHistory();
+void releaseUnusedDiagnostics(uint8_t outputs);
 
 void sendDiagnosticsSettings() {
     const uint8_t outputs = diagnosticsOutputs.load(std::memory_order_relaxed);
@@ -5162,8 +5282,9 @@ void handleSaveDiagnosticsSettings() {
             return;
         }
         diagnosticsOutputs.store(outputs, std::memory_order_relaxed);
+        releaseUnusedDiagnostics(outputs);
         if (!(outputs & WEB_DIAGNOSTICS)) {
-            requestReadTiming(false);
+            resetDashboardHistory();
             portENTER_CRITICAL(&serialEventMux);
             webSequence = 0;
             portEXIT_CRITICAL(&serialEventMux);
@@ -5277,6 +5398,7 @@ void startRadioWebServer() {
     radioWebServer.on("/api/diagnostics", HTTP_GET, sendDiagnosticsSettings);
     radioWebServer.on("/api/diagnostics", HTTP_POST, handleSaveDiagnosticsSettings);
     radioWebServer.on("/api/diagnostics/live", HTTP_GET, sendDashboardMetrics);
+    radioWebServer.on("/api/diagnostics/history", HTTP_GET, sendDashboardHistory);
     radioWebServer.on("/api/diagnostics/metrics", HTTP_GET, sendDiagnosticsMetrics);
     radioWebServer.on("/api/diagnostics/maintenance", HTTP_POST, handleRadioMaintenance);
     radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
@@ -5312,6 +5434,7 @@ void startRadioWebServer() {
         }
         sendJsonError(404, "Not found");
     });
+    radioWebServer.enableDelay(false); // loop() already yields after servicing audio and HTTP.
     radioWebServer.begin();
     recordSerialDiagnostic("[Web] Radio settings server listening on port 80");
 }
@@ -5819,7 +5942,7 @@ void updateSdBrowser(uint32_t now) {
         else checkSdIdentity();
         return;
     }
-    if (!playbackState.running && !sdPlaybackActive && !sdUpload.id) {
+    if (!playbackState.running && !sdPlaybackActive && !sdUpload.id && !radioStartup.request) {
         sdIndexing = stepSdIndex();
         if (sdMusicAvailable) sdMusicSearch.clear();
     }
@@ -6285,6 +6408,7 @@ void initTouch() {
 // ==========================================
 void selectRadio(size_t stationIndex) {
     if (stationIndex >= radioStationCount) return;
+    if (sdPlaybackActive && audioInitialized) stopPlayerAudio();
     mainShowsSd = false;
     sdPaused = false;
 
@@ -6303,7 +6427,9 @@ void selectRadio(size_t stationIndex) {
     }
     if (audioInitialized) {
         const uint8_t volume = radioStations[stationIndex].volume;
-        runPlayerCommand([volume](Audio& audio) { audio.setVolume(volume); });
+        requestRadioStream(nullptr);
+        requestRadioVolume(volume);
+        playbackState.volume = volume;
         drawVolumeLevel();
     }
 
@@ -6311,7 +6437,7 @@ void selectRadio(size_t stationIndex) {
     menuSnapActive = false;
     resetCodecBadge();
     selectedStationIndex = -1;
-    lastRadioAttempt = 0;
+    radioStartup = {};
     trackArtist[0] = '\0';
     trackTitle[0] = '\0';
     streamStationName[0] = '\0';
@@ -6321,9 +6447,6 @@ void selectRadio(size_t stationIndex) {
     else setRadioStatus("Connecting to radio");
     drawMainScreen();
 
-    // Closing the previous stream can block. Show the selection first,
-    // then discard any metadata the old stream delivered during the switch.
-    if (audioInitialized) stopPlayerAudio();
     portENTER_CRITICAL(&audioInfoMux);
     pendingStationNameUpdate = false;
     pendingStreamTitleUpdate = false;
@@ -6413,9 +6536,11 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         } else if (screenY >= 112 && screenY < 157 &&
                    screenX >= 166 && screenX < 292) {
             firmwareInstallConfirmationVisible = false;
-            if (!queueFirmwareUpdateInstall()) {
+            bool memoryLimited = false;
+            if (!queueFirmwareUpdateInstall(memoryLimited)) {
                 snprintf(firmwareUpdateTouchMessage,
                          sizeof(firmwareUpdateTouchMessage),
+                         "%s", memoryLimited ? "Low RAM. Retry installation later" :
                          "Could not start firmware installation");
                 drawWiFiSetupScreen();
             }
@@ -6454,6 +6579,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         } else if (update.state != FirmwareUpdateState::Checking &&
                    update.state != FirmwareUpdateState::Installing) {
             struct tm timeInfo;
+            bool memoryLimited = false;
             if (!WiFi.isConnected()) {
                 snprintf(firmwareUpdateTouchMessage,
                          sizeof(firmwareUpdateTouchMessage),
@@ -6462,9 +6588,10 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                 snprintf(firmwareUpdateTouchMessage,
                          sizeof(firmwareUpdateTouchMessage),
                          "Wait for time sync before checking");
-            } else if (!queueFirmwareUpdateCheck()) {
+            } else if (!queueFirmwareUpdateCheck(memoryLimited)) {
                 snprintf(firmwareUpdateTouchMessage,
                          sizeof(firmwareUpdateTouchMessage),
+                         "%s", memoryLimited ? "Low RAM. Retry update check later" :
                          "Could not start update check");
             }
         }
@@ -6772,9 +6899,41 @@ void updateMenuMotion(uint32_t now) {
 // ==========================================
 // WIFI INITIALIZATION
 // ==========================================
+const char* bootReason() {
+    switch (esp_reset_reason()) {
+        case ESP_RST_POWERON: return "Power-on";
+        case ESP_RST_EXT: return "External reset";
+        case ESP_RST_SW: return "Software restart";
+        case ESP_RST_PANIC: return "Panic";
+        case ESP_RST_BROWNOUT: return "Brownout";
+        case ESP_RST_INT_WDT:
+        case ESP_RST_TASK_WDT:
+        case ESP_RST_WDT: return "Watchdog";
+        case ESP_RST_DEEPSLEEP: return "Deep sleep";
+        default: return "Other";
+    }
+}
+
+void connectSavedWiFi() {
+    ++wifiAttempts;
+    // Set the preference before the asynchronous STA_START callback reads it.
+    if (!WiFi.setSleep(false)) recordSerialDiagnostic("[WiFi] Sleep setting failed");
+    if (!WiFi.mode(WIFI_STA)) {
+        wifiStartFailed = true;
+        recordSerialDiagnostic("[WiFi] Station mode failed");
+    } else {
+        const auto status = WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
+        wifiStartFailed = status == WL_CONNECT_FAILED || status == WL_NO_SHIELD;
+        recordSerialDiagnostic("[WiFi] Start #%lu: %s (status %d)",
+            static_cast<unsigned long>(wifiAttempts),
+            wifiStartFailed ? "failed" : "requested", int(status));
+    }
+    lastWifiAttempt = millis();
+}
+
 void initWiFi() {
 
-    recordSerialDiagnostic("[WiFi] Initializing...");
+    recordSerialDiagnostic("[Boot] %s (%d)", bootReason(), int(esp_reset_reason()));
 
     loadDeviceHostname();
     WiFi.persistent(false);
@@ -6785,17 +6944,7 @@ void initWiFi() {
     }
     WiFi.setAutoReconnect(false);
 
-    lastWifiAttempt = millis();
-
-    if (wifiCredentialsConfigured) {
-        WiFi.mode(WIFI_STA);
-        if (!WiFi.setSleep(false)) {
-            recordSerialDiagnostic("[WiFi] Could not disable power saving");
-        }
-        recordSerialDiagnostic("[WiFi] Connecting to saved network: %s\n",
-                      configuredWiFiSSID);
-        WiFi.begin(configuredWiFiSSID, configuredWiFiPassword);
-    }
+    if (wifiCredentialsConfigured) connectSavedWiFi();
 }
 
 // ==========================================
@@ -6852,9 +7001,17 @@ void updateWiFi() {
     if (wifiProvisioningConnectPending &&
         static_cast<int32_t>(now - wifiProvisioningConnectAt) >= 0) {
         wifiProvisioningConnectPending = false;
-        WiFi.mode(WIFI_AP_STA);
-        WiFi.disconnect(false, false);
-        WiFi.begin(pendingWiFiSSID, pendingWiFiPassword);
+        const bool ready = WiFi.mode(WIFI_AP_STA);
+        if (ready) WiFi.disconnect(false, false);
+        const auto status = ready ? WiFi.begin(pendingWiFiSSID, pendingWiFiPassword)
+                                  : WL_CONNECT_FAILED;
+        if (status == WL_CONNECT_FAILED || status == WL_NO_SHIELD) {
+            pendingWiFiPassword[0] = '\0';
+            wifiProvisioningError = "Could not start Wi-Fi connection. Try again.";
+            WiFi.mode(WIFI_AP);
+            recordSerialDiagnostic("[WiFi] Setup connection failed to start (%d)", int(status));
+            return;
+        }
         wifiProvisioningConnectInProgress = true;
         wifiProvisioningConnectStartedAt = now;
         lastWifiAttempt = now;
@@ -6869,7 +7026,8 @@ void updateWiFi() {
         ESP.restart();
     }
 
-    if (now - lastWifiCheck < 1000) {
+    const bool changed = wifiStateChanged.exchange(false);
+    if (!changed && now - lastWifiCheck < 1000) {
         return;
     }
 
@@ -6899,6 +7057,17 @@ void updateWiFi() {
         }
     }
 
+    if (connected && (changed || !wifiConnected) && !wifiAPActive) {
+        wifiStartFailed = false;
+        wifi_ps_type_t ps;
+        wifiPowerSaveOff = esp_wifi_get_ps(&ps) == ESP_OK && ps == WIFI_PS_NONE;
+        if (!wifiPowerSaveOff) {
+            wifiPowerSaveOff = WiFi.setSleep(false) &&
+                esp_wifi_get_ps(&ps) == ESP_OK && ps == WIFI_PS_NONE;
+        }
+        recordSerialDiagnostic("[WiFi] Channel %d, %d dBm, sleep %s",
+            WiFi.channel(), int(WiFi.RSSI()), wifiPowerSaveOff ? "off" : "unverified");
+    }
     if (connected != wifiConnected) {
 
         wifiConnected = connected;
@@ -6920,8 +7089,7 @@ void updateWiFi() {
             );
 
             if (!wifiAPActive) {
-                startNetworkClock();
-                lastRadioAttempt = 0;
+                if (radioStartup.established) radioStartup.waiting = false;
                 if (!sdPlaybackActive && requestedStationIndex == NO_STATION && audioInitialized) {
                     setRadioStatus(radioStationCount ? "Select a station" : "No radios configured");
                 }
@@ -6932,14 +7100,17 @@ void updateWiFi() {
             recordSerialDiagnostic("[NTP] Waiting for Wi-Fi to reconnect");
             lastWifiAttempt = now - WIFI_RETRY_MS;
             // Keep decoding buffered radio audio while Wi-Fi reconnects.
-            if (!sdPlaybackActive && !playbackState.running) {
+            if (!sdPlaybackActive && !radioPlaybackStopped && !playbackState.running) {
                 setRadioStatus("Waiting for WiFi");
             }
         }
 
+        drawClock();
         drawWifiStatus();
         lastWifiDraw = now;
     }
+
+    updateNetworkClock();
 
     if (now - lastWifiDraw >= 5000) {
         lastWifiDraw = now;
@@ -6948,11 +7119,22 @@ void updateWiFi() {
 
     if (!connected &&
         !wifiAPActive &&
+        wifiCredentialsConfigured &&
         now - lastWifiAttempt >= WIFI_RETRY_MS) {
-
-        lastWifiAttempt = now;
-        recordSerialDiagnostic("[WiFi] Reconnecting...");
-        WiFi.reconnect();
+        // The Arduino driver may already be retrying. Unlike WiFi.begin(),
+        // esp_wifi_connect() doesn't tear down a recovering association.
+        if (WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress()) return;
+        if (wifiStartFailed || !(WiFi.getMode() & WIFI_STA)) {
+            connectSavedWiFi();
+        } else {
+            ++wifiAttempts;
+            lastWifiAttempt = now;
+            const esp_err_t result = esp_wifi_connect();
+            recordSerialDiagnostic("[WiFi] Reconnect: %s", esp_err_to_name(result));
+            // Allow a pending connection one retry interval before reinitializing.
+            wifiStartFailed = result != ESP_OK;
+        }
+        drawClock();
     }
 }
 
@@ -7258,7 +7440,9 @@ const char* playSdFile(const char* path, bool automatic) {
     }
 
     // All entry points (including automatic advance) validate before stopSong.
-    if (!sdReadBudget(millis())) return "Audio buffer filling, try again shortly";
+    // A user can switch to SD while a radio connection is still pending.
+    if ((sdPlaybackActive || radioIsPlaying()) && !sdReadBudget(millis()))
+        return "Audio buffer filling, try again shortly";
     if ((!sdPlaybackActive || sdPaused || !playbackState.running) && !checkSdIdentity())
         return "SD card unavailable";
     if (playbackState.running && (ESP.getFreePsram() < 256 * 1024 ||
@@ -7302,7 +7486,6 @@ const char* playSdFile(const char* path, bool automatic) {
     sdPlaybackActive = false;
     sdArtwork.reset();
     selectedStationIndex = -1;
-    lastRadioAttempt = millis();
     resetCodecBadge();
     streamStationName[0] = '\0';
     trackArtist[0] = '\0';
@@ -7332,8 +7515,10 @@ const char* playSdFile(const char* path, bool automatic) {
             if (!audio.connecttoFS(SD, path)) error = "Could not open SD audio file";
         }
         // Finish SD metadata and cover reads before feeding the new track.
-        if (!error) setAudioFeeding(false);
-        else audio.stopSong();
+        if (!error) {
+            startLocalMonitoring(openedAlac);
+            setAudioFeeding(false);
+        } else audio.stopSong();
     });
     sdAlacPlayback = openedAlac;
     if (error) {
@@ -7364,7 +7549,9 @@ const char* playSdFile(const char* path, bool automatic) {
     return nullptr;
 }
 
-void stopRadioAfterPlaylistFailure(const char* message) {
+void stopUnavailableRadio(const char* message) {
+    requestRadioStream(nullptr);
+    radioStartup = {};
     radioPlaybackStopped = true;
     selectedStationIndex = -1;
     radioPlaybackScreenPending = false;
@@ -7373,7 +7560,75 @@ void stopRadioAfterPlaylistFailure(const char* message) {
     trackArtist[0] = '\0';
     trackTitle[0] = '\0';
     setRadioStatus(message);
-    recordM3uPlaylistPhase(message);
+    recordSerialDiagnostic("[Radio] %s", message);
+    if (currentScreen == SCREEN_MAIN) drawMainScreen();
+}
+
+void updateRadioStream(uint32_t now) {
+    using Signal = RadioStartup::Signal;
+    using Action = RadioStartup::Action;
+    auto signal = Signal::Pending;
+    const auto id = radioStartup.request;
+    // Refresh at the deadline in case drawing or an SD probe delayed this loop.
+    if (id && !radioStartup.established && !playbackState.radioPlaylistTrial &&
+        now - radioStartup.since >= RadioStartup::interval)
+        playbackState = audioPlaybackState();
+    if (id && playbackState.radioRequest == id) {
+        if (!playbackState.running && playbackState.radioPlaylistFailure) {
+            recordM3uPlaylistPhase(playbackState.radioPlaylistFailure);
+            stopUnavailableRadio(playbackState.radioPlaylistFailure);
+            return;
+        }
+        const bool pcm = playbackState.radioPcm || radioPcmReceived();
+        const auto& b = playbackState.buffers;
+        if (pcm && requestedStationIndex >= 0 && size_t(requestedStationIndex) < radioStationCount &&
+            (b.decoderWaits || b.criticalMs >= 2000))
+            radioStations[requestedStationIndex].unstable = true;
+        // A brief stream can produce samples and close between two UI polls.
+        if (!playbackState.running) {
+            if (pcm) radioStartup.established = true;
+            signal = Signal::Failed;
+        } else if (pcm) signal = Signal::Playing;
+        else if (playbackState.radioPlaylistTrial) signal = Signal::Playlist;
+        else signal = Signal::Buffering;
+    }
+    if (id && radioPlaylistDownloading(id)) signal = Signal::Playlist;
+
+    switch (radioStartup.poll(now, wifiConnected, signal)) {
+    case Action::Connect: {
+        sdAlacPlayback = false;
+        const auto& station = radioStations[requestedStationIndex];
+        radioStartup.request = requestRadioStream(station.url, station.unstable, radioStartup.established);
+        setRadioStatus("Connecting to radio");
+        recordSerialDiagnostic("[Radio] Connecting to %s", station.name);
+        break;
+    }
+    case Action::Buffered:
+        selectedStationIndex = requestedStationIndex;
+        setRadioStatus("Buffering stream");
+        break;
+    case Action::Started:
+        selectedStationIndex = requestedStationIndex;
+        setRadioStatus("Playing");
+        if (currentScreen == SCREEN_MAIN && !volumePanelOpen) drawAudioInfo();
+        break;
+    case Action::RetryLater:
+        requestRadioStream(nullptr);
+        selectedStationIndex = -1;
+        radioPlaybackScreenPending = true;
+        resetCodecBadge();
+        streamStationName[0] = trackArtist[0] = trackTitle[0] = '\0';
+        setRadioStatus(!wifiConnected ? "Waiting for WiFi" : radioStartup.established ?
+                       "Stream stopped; retrying" : "Connection failed; retrying");
+        recordSerialDiagnostic("[Radio] %s", radioStatus);
+        if (currentScreen == SCREEN_MAIN) drawMainScreen();
+        break;
+    case Action::Unavailable:
+        stopUnavailableRadio("Station unavailable");
+        break;
+    case Action::Wait:
+        break;
+    }
 }
 
 void updateRadio() {
@@ -7399,51 +7654,8 @@ void updateRadio() {
         stopPlayerAudio();
         finishSdPlayback("SD playback failed");
     }
-    if (!sdPlaybackActive && !radioPlaybackStopped && selectedStationIndex >= 0 &&
-        !playbackState.running && playbackState.radioPlaylistFailure) {
-        stopRadioAfterPlaylistFailure(playbackState.radioPlaylistFailure);
-    }
-    if (!sdPlaybackActive && selectedStationIndex >= 0 && !playbackState.running) {
-        selectedStationIndex = -1;
-        radioPlaybackScreenPending = true;
-        lastRadioAttempt = now;
-        resetCodecBadge();
-        streamStationName[0] = '\0';
-        trackArtist[0] = '\0';
-        trackTitle[0] = '\0';
-        setRadioStatus(wifiConnected ? "Stream stopped; retrying" : "Waiting for WiFi");
-        if (currentScreen == SCREEN_MAIN) drawMainScreen();
-    }
-
-    if (!radioPlaybackStopped && wifiConnected &&
-        !sdPlaybackActive && requestedStationIndex < radioStationCount &&
-        selectedStationIndex < 0 &&
-        (lastRadioAttempt == 0 ||
-         now - lastRadioAttempt >= RADIO_RETRY_MS)) {
-        lastRadioAttempt = now;
-        setRadioStatus("Connecting to radio");
-
-        sdAlacPlayback = false;
-        const char* url = radioStations[requestedStationIndex].url;
-        bool connected = false;
-        runPlayerCommand([&](Audio& audio) {
-            audio.setOutputSampleRate(Audio::SR_48000);
-            connected = connectRadioStation(audio, url);
-        });
-        if (connected) {
-            selectedStationIndex = requestedStationIndex;
-            recordSerialDiagnostic("[Radio] Connecting to %s\n",
-                          radioStations[requestedStationIndex].name);
-            setRadioStatus("Buffering stream");
-        } else if (playbackState.radioPlaylistFailure) {
-            stopRadioAfterPlaylistFailure(playbackState.radioPlaylistFailure);
-        } else {
-            selectedStationIndex = -1;
-            recordSerialDiagnostic("[Radio] Connection failed: %s\n",
-                          radioStations[requestedStationIndex].name);
-            setRadioStatus("Connection failed; retrying");
-        }
-    }
+    if (!sdPlaybackActive && !radioPlaybackStopped && requestedStationIndex < radioStationCount)
+        updateRadioStream(now);
 
     if (radioPlaybackScreenPending && radioIsPlaying()) {
         radioPlaybackScreenPending = false;
@@ -7545,6 +7757,7 @@ void setup() {
     initDisplay();
     drawBootSplash("Loading stations and settings", true);
     currentScreen = SCREEN_BOOT;
+    if (wifiCredentialsConfigured) drawBootSplash("Starting Wi-Fi");
     initWiFi();
     initRadioIconCache();
     loadRadioStations();
@@ -7559,7 +7772,8 @@ void setup() {
     initSdCard();
 
     if (wifiCredentialsConfigured) {
-        drawBootSplash("Preparing radio");
+        drawBootSplash(wifiStartFailed ? "Wi-Fi start failed, will retry" :
+                       stationHasIp.load() ? "Wi-Fi connected" : "Connecting to Wi-Fi");
         setScreenMode(SCREEN_MENU);
         clampMenuScrollPosition();
         invalidateMenuTileCache();
@@ -7574,8 +7788,8 @@ void setup() {
         startWiFiProvisioning();
     }
     startRadioWebServer();
-    startFirmwareUpdateWorker();
 
+    if (wifiCredentialsConfigured) updateWiFi();
     display.fillScreen(TFT_BLACK);
     drawClock();
     drawWifiStatus();
@@ -7597,6 +7811,17 @@ constexpr size_t diagnosticsContentWidth = 70;
         M3uPlaylist, M3uStatus, M3uUrl1, M3uUrl2, M3uUrl3, M3uUrl4, M3uPrior1, M3uPrior2, RowCount
     };
 using DiagnosticsRows = char[RowCount][diagnosticsContentWidth + 1];
+struct TextDiagnostics {
+    DiagnosticsRows rows;
+    uint32_t lastSample;
+    bool lastInstalling;
+};
+struct SerialBuffers {
+    DiagnosticsRows previous;
+    char frame[4096];
+};
+TextDiagnostics* textDiagnostics = nullptr;
+SerialBuffers* serialBuffers = nullptr;
 
 // Shared, rate-limited samples. JSON uses numeric values directly.
 struct StorageStats {
@@ -7610,14 +7835,173 @@ struct StorageStats {
 static StorageStats storage = {};
 int coreLoad[2] = {-1, -1};
 int32_t rssi = 0;
-const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
+void sampleResources(uint32_t now) {
+    static uint32_t lastWifiSample = 0;
+    static bool wasConnected = false;
+    if (wifiConnected && (!wasConnected || now - lastWifiSample >= 2000)) {
+        rssi = WiFi.RSSI();
+        lastWifiSample = now;
+    }
+    wasConnected = wifiConnected;
+#if CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER && !CONFIG_FREERTOS_SMP
+    static int64_t cpuSampleAt = 0;
+    static configRUN_TIME_COUNTER_TYPE previousIdle[2] = {};
+    static unsigned cpuBusy[2] = {};
+    static bool cpuSampleReady = false;
+    const int64_t cpuNow = esp_timer_get_time();
+    const int64_t cpuElapsed = cpuNow - cpuSampleAt;
+    if (!cpuSampleAt || cpuElapsed >= 2000000) {
+        // Sample only the two idle counters. No task enumeration or stack scan.
+        cpuSampleReady = cpuSampleAt && cpuElapsed <= 12000000;
+        for (int core = 0; core < 2; ++core) {
+            const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
+            const auto idleDelta = static_cast<configRUN_TIME_COUNTER_TYPE>(idle - previousIdle[core]);
+            if (cpuSampleReady) {
+                const auto idlePercent = (uint64_t(idleDelta) * 100 + cpuElapsed / 2) / cpuElapsed;
+                cpuBusy[core] = 100 - std::min<uint64_t>(idlePercent, 100);
+            }
+            previousIdle[core] = idle;
+        }
+        cpuSampleAt = cpuNow;
+    }
+    for (int i = 0; i < 2; ++i) coreLoad[i] = cpuSampleReady ? int(cpuBusy[i]) : -1;
+#endif
+    if (!storage.sampled || now - storage.sampledAt >= 2000) {
+        storage.sampledAt = now;
+        storage.sampled = true;
+        storage.freeHeap = ESP.getFreeHeap() / 1024UL;
+        storage.totalHeap = ESP.getHeapSize() / 1024UL;
+        storage.minHeap = ESP.getMinFreeHeap() / 1024UL;
+        storage.freePsram = ESP.getFreePsram() / 1024UL;
+        storage.totalPsram = ESP.getPsramSize() / 1024UL;
+        storage.minPsram = ESP.getMinFreePsram() / 1024UL;
+    }
+}
+
+// Owned by the main loop and its synchronous HTTP handlers. Never read files
+// or format dashboard rows just to take a background sample.
+struct HistorySample {
+    BufferMetrics buffers;
+    uint32_t ms, source, elapsed, bitrate, filled, capacity, incoming, consumed;
+    uint32_t reads, readUs, readBytes, dma, underruns, rate, output, errors, attempts;
+    uint16_t freeRam, freePsram;
+    int8_t cpu0, cpu1, signal;
+    uint8_t bits, flags;
+    char codec[12], card[16];
+};
+constexpr uint32_t historyCapacity = 452; // 15 minutes plus rate baseline
+HistorySample* historyBuffer = nullptr;
+uint32_t historySession = 0, historyEnd = 0, historyAt = 0;
+
+void sampleDashboardHistory(uint32_t now) {
+    if (!(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS)) return;
+    if (historySession && now - historyAt < 2000) return;
+    historyAt = now;
+    if (!historySession) historySession = esp_random() | 1U;
+    if (!historyBuffer) {
+        const size_t bytes = historyCapacity * sizeof(HistorySample);
+        if (ESP.getFreePsram() < bytes + 256 * 1024) return;
+        historyBuffer = static_cast<HistorySample*>(ps_malloc(bytes));
+        if (!historyBuffer) return;
+    }
+    sampleResources(now);
+    const auto& a = playbackState;
+    const bool sd = sdPlaybackActive, active = radioIsPlaying(), alac = sd && sdAlacPlayback;
+    auto& h = historyBuffer[historyEnd++ % historyCapacity];
+    h.ms = now;
+    h.buffers = a.buffers;
+    h.source = sd ? sdPlaybackId : selectedStationIndex >= 0 && size_t(selectedStationIndex) < radioStationCount
+        ? radioStations[selectedStationIndex].id : 0;
+    h.flags = sd | (active << 1) | (sdPaused << 2) | ((sd && a.sdBuffered) << 3);
+    h.elapsed = sdPlaybackOffset + a.elapsed;
+    h.bitrate = a.bitrate;
+    h.capacity = active ? a.bufferCapacity : 0;
+    h.filled = min(h.capacity, a.bufferFilled);
+    h.incoming = a.incomingBytes;
+    h.consumed = a.consumedBytes;
+    const auto reads = alac ? alacReadStats() : AlacReadStats{a.readCount, a.readMicros, a.readBytes};
+    h.reads = reads.count;
+    h.readUs = reads.micros;
+    h.readBytes = reads.bytes;
+    h.dma = a.dmaBacklogRecoveries;
+    h.underruns = a.inputUnderruns;
+    h.freeRam = storage.freeHeap;
+    h.freePsram = storage.freePsram;
+    h.cpu0 = coreLoad[0];
+    h.cpu1 = coreLoad[1];
+    h.signal = wifiConnected ? rssi : 0;
+    h.rate = sd && sdPcmFormat.sampleRate ? sdPcmFormat.sampleRate : a.sampleRate;
+    h.bits = sd && sdPcmFormat.bitDepth ? sdPcmFormat.bitDepth : a.bitsPerSample;
+    h.output = a.i2sOutputRate;
+    h.errors = sdCheckFailures;
+    h.attempts = sdMountAttempts;
+    strlcpy(h.codec, active ? (alac ? "ALAC" : a.codec) : "", sizeof(h.codec));
+    strlcpy(h.card, sdUpload.id ? "writing" : sd && !sdPaused ? "reading" : sdStateName(), sizeof(h.card));
+}
+
+// Compact wire order shared with decodeHistory in diagnostics.html.
+void appendHistory(JsonDocument& d, uint32_t end, uint32_t limit) {
+    const uint32_t oldest = historyEnd - min(historyEnd, historyCapacity);
+    const uint32_t start = max(oldest, end - min(end, limit));
+    d["session"] = historySession;
+    d["start"] = start;
+    d["oldest"] = oldest;
+    auto rows = d["history"].to<JsonArray>();
+    for (uint32_t i = start; i < end; ++i) {
+        const auto& h = historyBuffer[i % historyCapacity];
+        auto r = rows.add<JsonArray>();
+        r.add(h.ms); r.add(h.source); r.add(h.flags); r.add(h.elapsed); r.add(h.bitrate);
+        r.add(h.filled); r.add(h.capacity); r.add(h.incoming); r.add(h.consumed);
+        r.add(h.reads); r.add(h.readUs); r.add(h.readBytes); r.add(h.dma); r.add(h.underruns);
+        r.add(h.freeRam); r.add(h.freePsram); r.add(h.cpu0); r.add(h.cpu1); r.add(h.signal);
+        r.add(h.rate); r.add(h.bits); r.add(h.output); r.add(h.errors); r.add(h.attempts);
+        r.add(h.codec); r.add(h.card);
+        const auto& b = h.buffers;
+        r.add(b.block); r.add(b.bytesPerSec); r.add(b.pcmPercent); r.add(b.pcmMs);
+        r.add(b.dmaMs); r.add(b.decoderWaits); r.add(b.longestGapMs); r.add(b.maxWakeUs);
+        r.add(b.maxFeedMs); r.add(b.peakReadUs); r.add(b.criticalMs); r.add(uint8_t(b.pressure));
+        r.add(b.prefill);
+    }
+}
+void sampleDashboardResources(uint32_t now, bool installing) {
+    sampleResources(now);
+    static uint32_t lastStorageCheck = 0;
+    if (!storage.flash || now - lastStorageCheck >= 2000) {
+        lastStorageCheck = now;
+        if (!storage.flash) storage.flash = ESP.getFlashChipSize() / 1024UL;
+        if (!storage.appPartition) {
+            const esp_partition_t* app = esp_ota_get_running_partition();
+            if (app) storage.appPartition = app->size / 1024UL;
+        }
+        // Image verification and filesystem scans read flash. Only do them
+        // while playback and firmware installation are idle.
+        if (!playbackState.running && !sdPlaybackActive && !installing) {
+            if (!storage.imageSampled) {
+                storage.image = ESP.getSketchSize() / 1024UL;
+                storage.imageSampled = true;
+            }
+            if (radioIconCacheReady &&
+                (!storage.fsSampled || now - storage.filesystemSampledAt >= 10000)) {
+                storage.fsUsed = LittleFS.usedBytes() / 1024UL;
+                storage.fsTotal = LittleFS.totalBytes() / 1024UL;
+                storage.fsSampled = true;
+                storage.filesystemSampledAt = now;
+            }
+        }
+    }
+}
+
+const DiagnosticsRows* collectDiagnosticsRows(uint32_t now, bool installing) {
     constexpr size_t contentWidth = diagnosticsContentWidth;
-    static DiagnosticsRows rows;
-    static uint32_t lastSample = 0;
-    static bool lastInstalling = false;
-    if (lastSample && now - lastSample < 250 && installing == lastInstalling) return rows;
+    if (!textDiagnostics) {
+        textDiagnostics = static_cast<TextDiagnostics*>(ps_calloc(1, sizeof(TextDiagnostics)));
+        if (!textDiagnostics) return nullptr;
+    }
+    auto& [rows, lastSample, lastInstalling] = *textDiagnostics;
+    if (lastSample && now - lastSample < 250 && installing == lastInstalling) return &rows;
     lastSample = now;
     lastInstalling = installing;
+    sampleDashboardResources(now, installing);
     auto row = [&]<typename... Args>(Row index, const char* format, Args... args) {
         if constexpr (sizeof...(args) == 0) {
             snprintf(rows[index], sizeof(rows[index]), "%s", format);
@@ -7647,7 +8031,7 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
     const unsigned volume = audio.volumeSteps ? audio.volume * 100u / audio.volumeSteps : 0;
     row(Source, "Source       %-24s Playback    %s",
         sdPlaybackActive ? "SD card" : "Web radio",
-        sdPaused ? "Paused" : playing ? "Playing" : radioPlaybackStopped ? "Stopped" : radioStatus);
+        sdPaused ? "Paused" : playing ? "Playing" : radioStatus);
     row(Station, "%-12s %-24.24s Volume      %u%%%s", sdPlaybackActive ? "File" : "Station",
         sdPlaybackActive ? sdPlaybackName : mainStationName(), volume,
         audio.muted ? " (muted)" : "");
@@ -7711,13 +8095,6 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         row(Position, "I2S rate     --");
     }
 
-    static uint32_t lastWifiSample = 0;
-    static bool wasConnected = false;
-    if (wifiConnected && (!wasConnected || now - lastWifiSample >= 2000)) {
-        rssi = WiFi.RSSI();
-        lastWifiSample = now;
-    }
-    wasConnected = wifiConnected;
     if (wifiAPActive) {
         const IPAddress ip = WiFi.softAPIP();
         row(Network, "Wi-Fi        %-24s Device IP   %u.%u.%u.%u", "Setup hotspot",
@@ -7745,29 +8122,8 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
     row(EspStatus, "ESP status   %-24s Uptime      %s",
         installing ? "Installing firmware" : wifiAPActive ? "Wi-Fi setup" : "Running", uptime);
 #if CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER && !CONFIG_FREERTOS_SMP
-    static int64_t cpuSampleAt = 0;
-    static configRUN_TIME_COUNTER_TYPE previousIdle[2] = {};
-    static unsigned cpuBusy[2] = {};
-    static bool cpuSampleReady = false;
-    const int64_t cpuNow = esp_timer_get_time();
-    const int64_t cpuElapsed = cpuNow - cpuSampleAt;
-    if (!cpuSampleAt || cpuElapsed >= 2000000) {
-        // Sample only the two idle counters. No task enumeration or stack scan.
-        cpuSampleReady = cpuSampleAt && cpuElapsed <= 12000000;
-        for (int core = 0; core < 2; ++core) {
-            const auto idle = ulTaskGetIdleRunTimeCounterForCore(core);
-            const auto idleDelta = static_cast<configRUN_TIME_COUNTER_TYPE>(idle - previousIdle[core]);
-            if (cpuSampleReady) {
-                const auto idlePercent = (uint64_t(idleDelta) * 100 + cpuElapsed / 2) / cpuElapsed;
-                cpuBusy[core] = 100 - std::min<uint64_t>(idlePercent, 100);
-            }
-            previousIdle[core] = idle;
-        }
-        cpuSampleAt = cpuNow;
-    }
-    for (int i = 0; i < 2; ++i) coreLoad[i] = cpuSampleReady ? int(cpuBusy[i]) : -1;
-    if (cpuSampleReady) {
-        row(CpuLoad, "CPU load     Core 0 %3u%%             Core 1 %3u%%", cpuBusy[0], cpuBusy[1]);
+    if (coreLoad[0] >= 0) {
+        row(CpuLoad, "CPU load     Core 0 %3d%%             Core 1 %3d%%", coreLoad[0], coreLoad[1]);
     } else {
         row(CpuLoad, "CPU load     Sampling...");
     }
@@ -7783,36 +8139,6 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         row(AudioStatus, "I2S status   Ready");
     }
 
-    if (!storage.sampled || now - storage.sampledAt >= 2000) {
-        storage.sampledAt = now;
-        storage.sampled = true;
-        storage.freeHeap = ESP.getFreeHeap() / 1024UL;
-        storage.totalHeap = ESP.getHeapSize() / 1024UL;
-        storage.minHeap = ESP.getMinFreeHeap() / 1024UL;
-        storage.freePsram = ESP.getFreePsram() / 1024UL;
-        storage.totalPsram = ESP.getPsramSize() / 1024UL;
-        storage.minPsram = ESP.getMinFreePsram() / 1024UL;
-        if (!storage.flash) storage.flash = ESP.getFlashChipSize() / 1024UL;
-        if (!storage.appPartition) {
-            const esp_partition_t* app = esp_ota_get_running_partition();
-            if (app) storage.appPartition = app->size / 1024UL;
-        }
-        // Image verification and filesystem scans read flash. Only do them
-        // while playback and firmware installation are idle.
-        if (!audio.running && !sdPlaybackActive && !installing) {
-            if (!storage.imageSampled) {
-                storage.image = ESP.getSketchSize() / 1024UL;
-                storage.imageSampled = true;
-            }
-            if (radioIconCacheReady &&
-                (!storage.fsSampled || now - storage.filesystemSampledAt >= 10000)) {
-                storage.fsUsed = LittleFS.usedBytes() / 1024UL;
-                storage.fsTotal = LittleFS.totalBytes() / 1024UL;
-                storage.fsSampled = true;
-                storage.filesystemSampledAt = now;
-            }
-        }
-    }
     row(Ram, "Internal RAM %lu / %lu KiB free       Minimum %lu KiB",
         storage.freeHeap, storage.totalHeap, storage.minHeap);
     if (storage.totalPsram) {
@@ -7845,7 +8171,7 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         row(Ntp, "NTP          %s (#%lu) %.24s", timestamp,
             static_cast<unsigned long>(sync.count), sync.server);
     } else {
-        row(Ntp, "NTP          %s", wifiConnected ? "Waiting for first sync" : "Waiting for Wi-Fi");
+        row(Ntp, "NTP          %s", networkClockActive ? "Waiting for first sync" : "Waiting for Wi-Fi");
     }
     row(NtpPeer, "NTP peer IP  %s", sync.peerIp[0] ? sync.peerIp : "--");
     char event[sizeof(serialEvent)];
@@ -7883,7 +8209,7 @@ const DiagnosticsRows& collectDiagnosticsRows(uint32_t now, bool installing) {
         }
     }
 
-    return rows;
+    return &rows;
 }
 }
 
@@ -7894,6 +8220,81 @@ public:
     void deallocate(void* p) override { free(p); }
     void* reallocate(void* p, size_t n) override { return ps_realloc(p, n); }
 };
+
+void releaseUnusedDiagnostics(uint8_t outputs) {
+    if (!(outputs & SERIAL_DIAGNOSTICS)) {
+        free(serialBuffers);
+        serialBuffers = nullptr;
+    }
+    if (!outputs) {
+        free(textDiagnostics);
+        textDiagnostics = nullptr;
+    }
+}
+
+void resetDashboardHistory() {
+    free(historyBuffer);
+    historyBuffer = nullptr;
+    historySession = historyEnd = historyAt = 0;
+}
+
+void sendDashboardJson(JsonDocument& d) {
+    const size_t length = measureJson(d);
+    std::unique_ptr<char, decltype(&free)> body(
+        length <= 8192 && !d.overflowed() ? static_cast<char*>(ps_malloc(length + 1)) : nullptr, &free);
+    if (!body) {
+        sendJsonError(503, "Insufficient diagnostics memory");
+        return;
+    }
+    serializeJson(d, body.get(), length + 1);
+    radioWebServer.setContentLength(length);
+    radioWebServer.send(200, "application/json", "");
+    radioWebServer.sendContent(body.get(), length);
+}
+
+void sendDashboardHistory() {
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    if (!(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS)) {
+        sendJsonError(403, "Web diagnostics are disabled");
+        return;
+    }
+    if (getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing ||
+        ESP.getFreePsram() < 256 * 1024) {
+        sendJsonError(503, "History deferred");
+        return;
+    }
+    DashboardAllocator allocator;
+    JsonDocument d(&allocator);
+    const uint32_t before = strtoul(radioWebServer.arg("before").c_str(), nullptr, 10);
+    const auto pressure = playbackState.buffers.pressure;
+    const uint32_t limit = pressure >= PlaybackBuffer::Emergency ? 3 :
+        pressure >= PlaybackBuffer::Critical ? 6 : deferBackgroundWork() ? 10 : 20;
+    appendHistory(d, min(before, historyEnd), limit);
+    sendDashboardJson(d);
+}
+
+void addMemoryDiagnostics(JsonDocument& d, uint32_t now) {
+    constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    d["largestFree"] = heap_caps_get_largest_free_block(internal);
+    d["dmaFree"] = heap_caps_get_free_size(internal | MALLOC_CAP_DMA);
+
+    // Inspect only the three long-lived task handles from the HTTP loop.
+    // ESP-IDF reports minimum unused stack in bytes. No scans on the audio task.
+    static uint32_t sampledAt = 0, mainFree = 0, audioFree = 0, sdFree = 0;
+    if (!sampledAt || now - sampledAt >= 10000) {
+        mainFree = uxTaskGetStackHighWaterMark(nullptr);
+        if (audioInitialized) audioFree = audioFeedStackFree();
+        if (sdWorkerReady) sdFree = SdMedia::workerStackFree();
+        sampledAt = now;
+    }
+    auto stack = d["stackFree"].to<JsonObject>();
+    stack["main"] = mainFree;
+    if (audioInitialized) stack["audio"] = audioFree;
+    if (sdWorkerReady) stack["sd"] = sdFree;
+    // The short-lived updater reports its own reading before deleting itself.
+    const uint32_t updateFree = lastUpdateStackFree.load(std::memory_order_relaxed);
+    if (updateFree != UINT32_MAX) stack["update"] = updateFree;
+}
 
 void sendDashboardMetrics() {
     radioWebServer.sendHeader("Cache-Control", "no-store");
@@ -7910,12 +8311,11 @@ void sendDashboardMetrics() {
         return;
     }
     const uint32_t now = millis();
-    collectDiagnosticsRows(now, false);
+    sampleDashboardResources(now, false);
     const auto& a = playbackState;
     const bool active = radioIsPlaying();
     const bool sd = sdPlaybackActive;
     const bool alac = sd && sdAlacPlayback;
-    requestReadTiming(sd && !sdPaused);
     DashboardAllocator allocator;
     JsonDocument d(&allocator);
     d["ms"] = now;
@@ -7923,7 +8323,7 @@ void sendDashboardMetrics() {
     d["version"] = FIRMWARE_VERSION;
     d["playing"] = active && !sdPaused;
     d["paused"] = sdPaused;
-    d["status"] = sdPaused ? "Paused" : active ? "Playing" : radioPlaybackStopped ? "Stopped" : radioStatus;
+    d["status"] = sdPaused ? "Paused" : active ? "Playing" : radioStatus;
     d["sd"] = sd;
     d["name"] = sd ? sdPlaybackName : mainStationName();
     d["title"] = trackTitle;
@@ -7959,6 +8359,21 @@ void sendDashboardMetrics() {
     d["inBytes"] = a.incomingBytes;
     d["outBytes"] = a.consumedBytes;
     d["underruns"] = a.inputUnderruns;
+    const auto& b = a.buffers;
+    d["block"] = b.block;
+    d["bytesPerSec"] = b.bytesPerSec;
+    d["pcmPercent"] = b.pcmPercent;
+    d["pcmMs"] = b.pcmMs;
+    d["dmaMs"] = b.dmaMs;
+    d["decoderWaits"] = b.decoderWaits;
+    d["longestGapMs"] = b.longestGapMs;
+    d["maxWakeUs"] = b.maxWakeUs;
+    d["maxFeedMs"] = b.maxFeedMs;
+    d["peakReadUs"] = b.peakReadUs;
+    d["criticalMs"] = b.criticalMs;
+    d["pressure"] = uint8_t(b.pressure);
+    d["prefill"] = b.prefill;
+    d["deferWork"] = deferBackgroundWork();
     d["dma"] = a.dmaBacklogRecoveries;
     d["dmaTime"] = a.dmaRecoveryUptimeSeconds;
     if (coreLoad[0] >= 0) {
@@ -7968,6 +8383,7 @@ void sendDashboardMetrics() {
     d["ram"] = storage.totalHeap;
     d["free"] = storage.freeHeap;
     d["minFree"] = storage.minHeap;
+    addMemoryDiagnostics(d, now);
     d["psram"] = storage.totalPsram;
     d["psFree"] = storage.freePsram;
     d["minPs"] = storage.minPsram;
@@ -7979,11 +8395,23 @@ void sendDashboardMetrics() {
         d["fs"] = storage.fsTotal;
     }
     d["wifi"] = wifiAPActive ? "Setup hotspot" : wifiConnected ? "Connected" : "Disconnected";
+    d["reset"] = bootReason();
+    d["wifiAttempts"] = wifiAttempts;
+    d["wifiDrops"] = wifiDisconnects.load();
+    if (wifiLastReason.load()) d["wifiReason"] = wifiLastReason.load();
+    if (wifiConnected && !wifiAPActive) {
+        d["channel"] = WiFi.channel();
+        d["sleepOff"] = wifiPowerSaveOff;
+    }
+    d["idleReleases"] = radioWebServer.idleReleases;
+    d["maxHandlerMs"] = radioWebServer.maxHandlerMs;
+    d["maxGapMs"] = radioWebServer.maxGapMs;
     if (wifiConnected) d["rssi"] = rssi;
     if (wifiConnected || wifiAPActive) d["ip"] = (wifiAPActive ? WiFi.softAPIP() : WiFi.localIP()).toString();
     portENTER_CRITICAL(&ntpSyncMux);
     const NtpSyncRecord sync = lastNtpSync;
     portEXIT_CRITICAL(&ntpSyncMux);
+    d["ntpActive"] = networkClockActive;
     if (sync.count) {
         d["ntp"] = sync.time;
         d["peer"] = sync.peerIp;
@@ -8040,17 +8468,8 @@ void sendDashboardMetrics() {
             item.add(entry.url);
         }
     }
-    const size_t length = measureJson(d);
-    std::unique_ptr<char, decltype(&free)> body(
-        length <= 8192 && !d.overflowed() ? static_cast<char*>(ps_malloc(length + 1)) : nullptr, &free);
-    if (!body) {
-        sendJsonError(503, "Insufficient diagnostics memory");
-        return;
-    }
-    serializeJson(d, body.get(), length + 1);
-    radioWebServer.setContentLength(length);
-    radioWebServer.send(200, "application/json", "");
-    radioWebServer.sendContent(body.get(), length);
+    appendHistory(d, historyEnd, 3);
+    sendDashboardJson(d);
 }
 
 void sendDiagnosticsMetrics() {
@@ -8058,21 +8477,26 @@ void sendDiagnosticsMetrics() {
         sendJsonError(403, "Web diagnostics are disabled");
         return;
     }
-    const auto& rows = collectDiagnosticsRows(
+    const auto* rows = collectDiagnosticsRows(
         millis(), getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing);
-    static char payload[RowCount * (diagnosticsContentWidth + 1)];
+    std::unique_ptr<char, decltype(&free)> payload(
+        static_cast<char*>(ps_malloc(sizeof(DiagnosticsRows))), &free);
+    if (!rows || !payload) {
+        sendJsonError(503, "Insufficient memory for diagnostics text");
+        return;
+    }
     size_t used = 0;
-    for (const auto& row : rows) {
+    for (const auto& row : *rows) {
         size_t length = diagnosticsContentWidth;
         while (length && row[length - 1] == ' ') --length;
-        memcpy(payload + used, row, length);
+        memcpy(payload.get() + used, row, length);
         used += length;
-        payload[used++] = '\n';
+        payload.get()[used++] = '\n';
     }
     radioWebServer.sendHeader("Cache-Control", "no-store");
     radioWebServer.setContentLength(used);
     radioWebServer.send(200, "text/plain; charset=utf-8", "");
-    radioWebServer.sendContent(payload, used);
+    radioWebServer.sendContent(payload.get(), used);
 }
 
 void updateSerialDashboard(uint32_t now, bool installing = false) {
@@ -8104,12 +8528,19 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
     lastFrame = now;
     if (Serial.availableForWrite() < 128) return;
 
-    static DiagnosticsRows previous;
-    const auto& rows = collectDiagnosticsRows(now, installing);
+    if (!serialBuffers) {
+        visible = false;
+        serialBuffers = static_cast<SerialBuffers*>(ps_calloc(1, sizeof(SerialBuffers)));
+        if (!serialBuffers) return;
+    }
+    const auto* sample = collectDiagnosticsRows(now, installing);
+    if (!sample) return;
+    const auto& rows = *sample;
+    auto& previous = serialBuffers->previous;
+    auto& frame = serialBuffers->frame;
 
     // Absolute cursor addresses keep every write inside the rectangle.
     // No producer other than this function writes application serial output.
-    static char frame[4096];
     size_t length = 0;
     auto append = [&]<typename... Args>(const char* format, Args... args) {
         const size_t room = sizeof(frame) - length;
@@ -8138,7 +8569,8 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
 }
 
 void loop() {
-
+    // Cancel background retries without waiting for the one-second Wi-Fi poll.
+    if (networkClockReset.exchange(false)) stopNetworkClock();
     uint32_t now = millis();
     if (maintenanceRestartAt) {
         if (static_cast<int32_t>(now - maintenanceRestartAt) >= 0) ESP.restart();
@@ -8156,7 +8588,7 @@ void loop() {
             firmwareModalVisible = true;
             lastFirmwareProgress = update.progress;
         }
-        radioWebServer.handleClient();
+        radioWebServer.service();
         updateSerialDashboard(millis(), true);
         delay(1);
         return;
@@ -8197,7 +8629,7 @@ void loop() {
     if (wifiDnsActive) {
         wifiDnsServer.processNextRequest();
     }
-    radioWebServer.handleClient();
+    radioWebServer.service();
     completePlayerStop();
     refreshFirmwareUpdateDisplay();
     if (deviceHostnameRestartAt &&
@@ -8211,13 +8643,21 @@ void loop() {
     if (now - lastClockDraw >= 1000) {
         lastClockDraw = now;
         drawClock();
-        if ((firmwareInitialCheckPending ||
+        static uint32_t deferredAt = 0;
+        if (!deferBackgroundWork() && (firmwareInitialCheckPending ||
              now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS) &&
-            queueFirmwareUpdateCheck()) {
-            recordSerialDiagnostic("[OTA] Scheduled release check");
+            (!deferredAt || now - deferredAt >= 60000)) {
+            bool memoryLimited = false;
+            if (queueFirmwareUpdateCheck(memoryLimited)) {
+                deferredAt = 0;
+                recordSerialDiagnostic("[OTA] Scheduled release check");
+            } else if (memoryLimited) {
+                deferredAt = now;
+            }
         }
     }
 
+    sampleDashboardHistory(millis());
     updateSerialDashboard(millis());
 
     delay(1);
