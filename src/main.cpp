@@ -497,38 +497,44 @@ uint32_t lastTouchCheck = 0;
 
 constexpr uint32_t WIFI_RETRY_MS = 15000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 20000;
-constexpr size_t MENU_VISIBLE_STATIONS = 3;
-constexpr int MENU_CARD_X = 16;
-constexpr int MENU_CARD_STRIDE = 96;
-constexpr int MENU_CARD_Y = 38;
+constexpr size_t MENU_VISIBLE_STATIONS = board::amoled ? 4 : 3;
+constexpr int HEADER_HEIGHT = board::amoled ? 38 : 30;
+constexpr int CONTENT_Y = HEADER_HEIGHT + 1;
+constexpr int MENU_CARD_X = board::amoled ? 7 : 16;
+constexpr int MENU_CARD_STRIDE = board::amoled ? 132 : 96;
+constexpr int MENU_CARD_Y = board::amoled ? 46 : 38;
 constexpr int SD_FOLDER_CARD_Y = 55;
 constexpr int MENU_CARD_SIZE = 82;
-constexpr int RADIO_CARD_SIZE = 92;
-constexpr int WIFI_RESET_BUTTON_X = 12;
-constexpr int FIRMWARE_UPDATE_BUTTON_X = 114;
-constexpr int RESTART_BUTTON_X = 216;
-constexpr int WIFI_SETUP_BUTTON_Y = 59;
-constexpr int SETTINGS_BUTTON_WIDTH = 92;
-constexpr int SETTINGS_BUTTON_HEIGHT = 69;
-constexpr uint16_t BROWSER_BACKGROUND = 0x2945;
-constexpr uint16_t BROWSER_PANEL = 0x18E3;
-constexpr uint16_t BROWSER_BORDER = 0x39E8;
-constexpr uint16_t BROWSER_CORAL = 0xFC92;
+constexpr int RADIO_CARD_SIZE = board::amoled ? 126 : 92;
+constexpr int WIFI_RESET_BUTTON_X = board::amoled ? 18 : 12;
+constexpr int FIRMWARE_UPDATE_BUTTON_X = board::amoled ? 190 : 114;
+constexpr int RESTART_BUTTON_X = board::amoled ? 362 : 216;
+constexpr int WIFI_SETUP_BUTTON_Y = board::amoled ? 78 : 59;
+constexpr int SETTINGS_BUTTON_WIDTH = board::amoled ? 156 : 92;
+constexpr int SETTINGS_BUTTON_HEIGHT = board::amoled ? 96 : 69;
+constexpr uint16_t BROWSER_BACKGROUND = board::amoled ? 0x0000 : 0x2945;
+constexpr uint16_t BROWSER_PANEL = board::amoled ? 0x10E4 : 0x18E3;
+constexpr uint16_t BROWSER_BORDER = board::amoled ? 0x29E8 : 0x39E8;
+constexpr uint16_t BROWSER_CORAL = board::amoled ? 0x55D8 : 0xFC92;
 constexpr int WIFI_RESET_DIALOG_X = 28;
 constexpr int WIFI_RESET_DIALOG_Y = 45;
 constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
 constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
+static_assert(MENU_CARD_X + (MENU_VISIBLE_STATIONS - 1) * MENU_CARD_STRIDE + RADIO_CARD_SIZE <= board::UI_WIDTH);
+static_assert(MENU_CARD_Y + RADIO_CARD_SIZE + 36 <= board::UI_HEIGHT);
 constexpr int MENU_TILE_HEIGHT = board::UI_HEIGHT - MENU_CARD_Y;
 constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
 constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
-constexpr int RADIO_ICON_SIZE = 76;
-constexpr int MAIN_ICON_Y = 33;
-constexpr int MAIN_ICON_SIZE = 88;
+constexpr int RADIO_ICON_SIZE = board::amoled ? 118 : 76;
+static_assert(RADIO_ICON_SIZE <= RADIO_CARD_SIZE && RADIO_CARD_SIZE <= MENU_CARD_STRIDE);
+static_assert(!board::amoled || MENU_CARD_Y + RADIO_CARD_SIZE + 50 <= board::UI_HEIGHT);
+constexpr int MAIN_ICON_Y = board::amoled ? 40 : 33;
+constexpr int MAIN_ICON_SIZE = board::amoled ? 132 : 88;
 constexpr int MAIN_ICON_X = board::UI_WIDTH - MAIN_ICON_SIZE - 8;
-constexpr int TRANSPORT_Y = 126;
-constexpr int TRANSPORT_BUTTON_WIDTH = 56;
-constexpr int TRANSPORT_BUTTON_STRIDE = 62;
-constexpr int TRANSPORT_LEFT = 8;
+constexpr int TRANSPORT_Y = board::amoled ? 180 : 126;
+constexpr int TRANSPORT_BUTTON_WIDTH = board::amoled ? 92 : 56;
+constexpr int TRANSPORT_BUTTON_STRIDE = board::amoled ? 102 : 62;
+constexpr int TRANSPORT_LEFT = board::amoled ? 18 : 8;
 static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= board::UI_WIDTH);
 static_assert(TRANSPORT_ICON_HEIGHT <= board::UI_HEIGHT - TRANSPORT_Y);
 constexpr int VOLUME_TRACK_LEFT = 26;
@@ -548,9 +554,9 @@ constexpr uint16_t AUDIO_BUFFER_BAR_SAFE_COLOR = 0x36A4;
 constexpr float AUDIO_BUFFER_BAR_FULL_SCALE_SECONDS = 10.0f;
 constexpr float AUDIO_BUFFER_BAR_WARNING_SECONDS = 1.5f;
 constexpr float AUDIO_BUFFER_BAR_SAFE_SECONDS = 3.0f;
-constexpr int MAIN_TEXT_X = 10;
+constexpr int MAIN_TEXT_X = board::amoled ? 18 : 10;
 constexpr int MAIN_TEXT_WIDTH = MAIN_ICON_X - MAIN_TEXT_X;
-constexpr int MAIN_TEXT_HEIGHT = 18;
+constexpr int MAIN_TEXT_HEIGHT = board::amoled ? 28 : 18;
 constexpr int MARQUEE_GAP = 24;
 constexpr uint32_t MARQUEE_START_DELAY_MS = 900;
 constexpr uint32_t MARQUEE_STEP_MS = 40;
@@ -613,8 +619,8 @@ void getScreenTouchPosition(const TouchPoints& points,
                             uint16_t& screenY) {
     const TouchPoint& point = points.getPoint(0);
 #ifdef H705_USB
-    screenX = board::uiX(point.x);
-    screenY = board::uiY(point.y);
+    screenX = point.x;
+    screenY = point.y;
 #else
     const uint16_t screenHeight =
         static_cast<uint16_t>(display.height());
@@ -693,9 +699,9 @@ bool sdNoticeVisible = false;
 const char* sdNotice = SD_RATE_ERROR;
 
 void drawTopBar() {
-    constexpr int WIFI_BARS_X = 290;
-    constexpr int WIFI_BAR_WIDTH = 4;
-    constexpr int WIFI_BAR_STRIDE = 6;
+    constexpr int WIFI_BARS_X = board::UI_WIDTH - (board::amoled ? 46 : 30);
+    constexpr int WIFI_BAR_WIDTH = board::amoled ? 6 : 4;
+    constexpr int WIFI_BAR_STRIDE = board::amoled ? 8 : 6;
     constexpr int WIFI_BAR_HEIGHTS[5] = {4, 7, 10, 13, 16};
 
     LGFX_Sprite* frame = wifiTopBarSpriteReady
@@ -707,19 +713,30 @@ void drawTopBar() {
     if (frame) {
         frame->fillSprite(ink(BarBlack));
     } else {
-        display.fillRect(0, 0, board::UI_WIDTH, 30, TFT_BLACK);
+        display.fillRect(0, 0, board::UI_WIDTH, HEADER_HEIGHT, TFT_BLACK);
     }
 
     LovyanGFX* canvas = frame
         ? static_cast<LovyanGFX*>(frame)
         : &display;
-    canvas->setFont(&lgfx::fonts::Font2);
+    canvas->setFont(board::amoled ? &lgfx::fonts::Font4 : &lgfx::fonts::Font2);
     canvas->setTextSize(1);
     canvas->setTextColor(ink(BarCoral), ink(BarBlack));
+    // Fit long IPv4 addresses without reducing the height of the digits.
+    const auto fitText = [canvas](const char* text, int width) {
+        if (!board::amoled) return;
+        canvas->setTextSize(1);
+        const int measured = canvas->textWidth(text);
+        if (measured > width) canvas->setTextSize(float(width - 2) / measured, 1);
+    };
+    constexpr int textY = board::amoled ? 6 : 8;
+    canvas->setTextDatum(top_left);
     if (sdNoticeVisible) {
-        canvas->drawString(sdNotice, (board::UI_WIDTH - canvas->textWidth(sdNotice)) / 2, 8);
+        fitText(sdNotice, board::UI_WIDTH - 16);
+        canvas->drawString(sdNotice, (board::UI_WIDTH - canvas->textWidth(sdNotice)) / 2, textY);
     } else {
-        canvas->drawString(headerClockText, 10, 8);
+        fitText(headerClockText, wifiConnected ? 192 : WIFI_BARS_X - 20);
+        canvas->drawString(headerClockText, 10, textY);
 
         const bool connected = wifiConnected;
         int level = 0;
@@ -732,28 +749,35 @@ void drawTopBar() {
             snprintf(address, sizeof(address), "%u.%u.%u.%u",
                      ip[0], ip[1], ip[2], ip[3]);
 
-            const int addressX = 22 + canvas->textWidth(headerClockText);
+            const int addressX = board::amoled ? 214 : 22 + canvas->textWidth(headerClockText);
+            fitText(signalStrength, 100);
             const int signalX =
                 WIFI_BARS_X - canvas->textWidth(signalStrength) - 8;
             const int addressWidth = signalX - addressX - 8;
             if (addressWidth > 0) {
-                canvas->setClipRect(addressX, 0, addressWidth, 30);
-                canvas->drawString(address, addressX, 8);
+                fitText(address, addressWidth);
+                canvas->setClipRect(addressX, 0, addressWidth, HEADER_HEIGHT);
+                canvas->drawString(address, addressX, textY);
                 canvas->clearClipRect();
             }
-            canvas->drawString(signalStrength, signalX, 8);
+            fitText(signalStrength, 100);
+            canvas->drawString(signalStrength, signalX, textY);
             level = getWifiLevel(rssi);
         }
 
         for (int i = 0; i < 5; ++i) {
             const int x = WIFI_BARS_X + i * WIFI_BAR_STRIDE;
-            const int height = WIFI_BAR_HEIGHTS[i];
+            const int height = board::amoled ? 7 + 5 * i : WIFI_BAR_HEIGHTS[i];
             const uint16_t color = ink(i < level ? BarCoral : BarGrey);
             canvas->fillRect(
-                x, 26 - height, WIFI_BAR_WIDTH, height, color);
+                x, (board::amoled ? 32 : 26) - height, WIFI_BAR_WIDTH, height, color);
         }
     }
 
+    if (!frame && board::amoled) {
+        display.setFont(&lgfx::fonts::Font2);
+        display.setTextSize(1);
+    }
     if (frame) {
         frame->pushSprite(&display, 0, 0);
     }
@@ -819,10 +843,10 @@ void showStatus(const char* message,
     if (currentScreen != SCREEN_MAIN || volumePanelOpen) return;
 
     constexpr int statusWidth = MAIN_TEXT_WIDTH;
-    display.fillRect(10, 69, statusWidth, MAIN_TEXT_HEIGHT, TFT_BLACK);
+    display.fillRect(MAIN_TEXT_X, board::amoled ? 111 : 69, statusWidth, MAIN_TEXT_HEIGHT, TFT_BLACK);
     display.setTextColor(color, TFT_BLACK);
-    display.setClipRect(10, 69, statusWidth, MAIN_TEXT_HEIGHT);
-    display.drawString(message, 10, 69);
+    display.setClipRect(MAIN_TEXT_X, board::amoled ? 111 : 69, statusWidth, MAIN_TEXT_HEIGHT);
+    display.drawString(message, MAIN_TEXT_X, board::amoled ? 111 : 69);
     display.clearClipRect();
 }
 
@@ -1118,7 +1142,7 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
 }
 
 constexpr int AUDIO_BADGE_X = 10;
-constexpr int AUDIO_BADGE_Y = 89;
+constexpr int AUDIO_BADGE_Y = board::amoled ? 143 : 89;
 constexpr int AUDIO_BADGE_GAP = 3;
 static_assert(AUDIO_BADGE_X + 3 * AUDIO_BADGE_WIDTH + 2 * AUDIO_BADGE_GAP <= MAIN_ICON_X,
               "Audio badges must fit beside the station artwork");
@@ -1280,7 +1304,7 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
     bool changed = !line.initialized || strcmp(line.text, text) != 0;
     if (changed) {
         snprintf(line.text, sizeof(line.text), "%s", text);
-        display.setFont(&lgfx::fonts::Font2);
+        display.setFont(board::amoled ? &lgfx::fonts::Font4 : &lgfx::fonts::Font2);
         display.setTextSize(1);
         line.textWidth = display.textWidth(line.text);
         line.offset = 0;
@@ -1308,7 +1332,7 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
     LGFX_Sprite* target = mainTextSpriteReady ? &mainTextSprite : nullptr;
     if (target) {
         target->fillSprite(0);
-        target->setFont(&lgfx::fonts::Font2);
+        target->setFont(board::amoled ? &lgfx::fonts::Font4 : &lgfx::fonts::Font2);
         target->setTextSize(1);
         target->setTextColor(1, 0);
         target->setClipRect(0, 0, MAIN_TEXT_WIDTH, MAIN_TEXT_HEIGHT);
@@ -1369,9 +1393,9 @@ void drawMainMetadata(uint32_t now, bool force) {
     const char* detail = sdNavigationPending() ? "Finding track..." :
         sdPaused ? "Paused" :
         sdPlaybackActive ? "" : radioIsPlaying() && trackTitle[0] ? trackTitle : radioStatus;
-    drawMarqueeLine(radioMarquee, mainStationName(), 33, now, force);
-    drawMarqueeLine(artistMarquee, artist, 51, now, force);
-    drawMarqueeLine(titleMarquee, detail, 69, now, force);
+    drawMarqueeLine(radioMarquee, mainStationName(), board::amoled ? 45 : 33, now, force);
+    drawMarqueeLine(artistMarquee, artist, board::amoled ? 78 : 51, now, force);
+    drawMarqueeLine(titleMarquee, detail, board::amoled ? 111 : 69, now, force);
 }
 
 void updateMainTextMarquees(uint32_t now) {
@@ -1390,6 +1414,8 @@ bool mainPlayerCanStart() {
 
 void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
     const int x = TRANSPORT_LEFT + index * TRANSPORT_BUTTON_STRIDE;
+    if (board::amoled) display.drawRoundRect(x, TRANSPORT_Y, TRANSPORT_BUTTON_WIDTH,
+        board::UI_HEIGHT - TRANSPORT_Y - 4, 12, BROWSER_BORDER);
     display.pushImage(x + (TRANSPORT_BUTTON_WIDTH - TRANSPORT_ICON_WIDTH) / 2,
                       TRANSPORT_Y + (board::UI_HEIGHT - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
                       TRANSPORT_ICON_WIDTH, TRANSPORT_ICON_HEIGHT, icon);
@@ -1491,7 +1517,7 @@ void drawMainScreen() {
 
     // Conserver la barre superieure
     display.fillRect(
-        0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK
+        0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK
     );
     codecBadgeDirty = true;
 
@@ -5595,9 +5621,11 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
     getStationInitials(radioStations[stationIndex].name, initials);
     target.setTextColor(BROWSER_CORAL, background);
     target.setTextDatum(middle_center);
+    if (board::amoled) target.setFont(&lgfx::fonts::Font4);
     target.drawString(initials, x + RADIO_CARD_SIZE / 2, y + RADIO_CARD_SIZE / 2);
     target.setTextDatum(top_left);
 
+    target.setFont(&lgfx::fonts::Font2);
     const int iconOffset = (RADIO_CARD_SIZE - RADIO_ICON_SIZE) / 2;
     drawStationArtwork(
         target, radioStations[stationIndex].id,
@@ -5605,13 +5633,15 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
 
     const char* name = radioStations[stationIndex].name;
     target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
-    const size_t firstLine = drawCarouselLabel(target, name, x, y + RADIO_CARD_SIZE + 3,
+    if (board::amoled) target.setTextSize(1.25f);
+    const size_t firstLine = drawCarouselLabel(target, name, x, y + RADIO_CARD_SIZE + (board::amoled ? 7 : 3),
                                                RADIO_CARD_SIZE, false);
     const char* continuation = name + firstLine;
     while (*continuation == ' ') ++continuation;
     if (*continuation) {
-        drawCarouselLabel(target, continuation, x, y + RADIO_CARD_SIZE + 19, RADIO_CARD_SIZE);
+        drawCarouselLabel(target, continuation, x, y + RADIO_CARD_SIZE + (board::amoled ? 28 : 19), RADIO_CARD_SIZE);
     }
+    target.setTextSize(1);
 }
 
 void renderMenuTile(size_t stationIndex, size_t slot) {
@@ -5903,7 +5933,7 @@ bool isVisibleSdEntry(const String& path, bool directory) {
 }
 
 void drawBrowserHeading(const char* title) {
-    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
+    display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, BROWSER_BACKGROUND);
     display.setTextDatum(top_left);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
@@ -6036,7 +6066,7 @@ void drawMenuScreen(bool reusePreparedTiles) {
     setScreenMode(SCREEN_MENU);
     clampMenuScrollPosition();
 
-    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
+    display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, BROWSER_BACKGROUND);
     if (!reusePreparedTiles) invalidateMenuTileCache();
     drawMenuCarousel();
 }
@@ -6114,31 +6144,33 @@ void drawSdBrowserScreen() {
     if (menuCarouselFrameReady) menuCarouselFrame.pushSprite(&display, 0, 31);
 }
 
+constexpr int dialogLeft = (board::UI_WIDTH - 320) / 2;
+constexpr int dialogTop = (board::UI_HEIGHT - 170) / 2;
 void drawSettingsConfirmation(bool restart) {
-    display.fillRoundRect(WIFI_RESET_DIALOG_X, WIFI_RESET_DIALOG_Y,
+    display.fillRoundRect(dialogLeft + WIFI_RESET_DIALOG_X, dialogTop + WIFI_RESET_DIALOG_Y,
                           WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
                           8, 0x2104);
-    display.drawRoundRect(WIFI_RESET_DIALOG_X, WIFI_RESET_DIALOG_Y,
+    display.drawRoundRect(dialogLeft + WIFI_RESET_DIALOG_X, dialogTop + WIFI_RESET_DIALOG_Y,
                           WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
                           8, TFT_ORANGE);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextDatum(middle_center);
     display.setTextColor(TFT_WHITE, 0x2104);
-    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?", 160, 61);
+    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?", dialogLeft + 160, dialogTop + 61);
     display.drawString(sdEjectConfirm ? "Stop the track and eject the card?" :
                        restart ? "Playback will stop during restart" : wifiResetFailed
                            ? "Could not erase credentials"
                            : "Erase saved network and password?",
-                       160, 84);
-    display.fillRoundRect(40, 106, 112, 38, 5, 0x4208);
-    display.drawRoundRect(40, 106, 112, 38, 5, TFT_LIGHTGREY);
-    display.fillRoundRect(168, 106, 112, 38, 5, 0xA000);
-    display.drawRoundRect(168, 106, 112, 38, 5, TFT_RED);
+                       dialogLeft + 160, dialogTop + 84);
+    display.fillRoundRect(dialogLeft + 40, dialogTop + 106, 112, 38, 5, 0x4208);
+    display.drawRoundRect(dialogLeft + 40, dialogTop + 106, 112, 38, 5, TFT_LIGHTGREY);
+    display.fillRoundRect(dialogLeft + 168, dialogTop + 106, 112, 38, 5, 0xA000);
+    display.drawRoundRect(dialogLeft + 168, dialogTop + 106, 112, 38, 5, TFT_RED);
     display.setTextColor(TFT_WHITE, 0x4208);
-    display.drawString("Cancel", 96, 125);
+    display.drawString("Cancel", dialogLeft + 96, dialogTop + 125);
     display.setTextColor(TFT_WHITE, 0xA000);
-    display.drawString(sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", 224, 125);
+    display.drawString(sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", dialogLeft + 224, dialogTop + 125);
     display.setTextDatum(top_left);
 }
 
@@ -6163,7 +6195,7 @@ void drawFirmwareInstallConfirmation() {
 
 void drawFirmwareUpdateProgress(uint8_t progress, bool opening, uint8_t previousProgress) {
     if (opening) {
-        display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
+        display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, BROWSER_BACKGROUND);
         display.fillRoundRect(16, 48, 288, 112, 8, BROWSER_PANEL);
         display.drawRoundRect(16, 48, 288, 112, 8, BROWSER_CORAL);
         display.drawRoundRect(34, 112, 252, 12, 4, BROWSER_BORDER);
@@ -6201,18 +6233,38 @@ void drawSettingsButton(int x, uint16_t fill, uint16_t text,
     display.setTextDatum(middle_center);
     display.setTextColor(text, fill);
     const int center = x + SETTINGS_BUTTON_WIDTH / 2;
-    display.drawString(firstLine, center, secondLine ? 82 : WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT / 2);
-    if (secondLine) display.drawString(secondLine, center, 104);
+    display.drawString(firstLine, center, secondLine ? (board::amoled ? 110 : 82) : WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT / 2);
+    if (secondLine) display.drawString(secondLine, center, board::amoled ? 142 : 104);
     display.setTextDatum(top_left);
 }
 
 void drawWiFiSetupScreen() {
     setScreenMode(SCREEN_WIFI_SETUP);
-    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK);
+    display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextColor(TFT_WHITE, TFT_BLACK);
 
+#ifdef H705_USB
+    display.setTextDatum(top_left);
+    display.setFont(&lgfx::fonts::Font4);
+    if (!wifiCredentialsConfigured) {
+        display.drawString("Wi-Fi setup", 18, 44);
+        display.setTextColor(BROWSER_CORAL, TFT_BLACK);
+        display.drawString(wifiAPActive ? "1   Join ESP32-Radio-Setup" : "Setup hotspot unavailable", 18, 92);
+        display.drawString(wifiAPActive ? "2   Open http://192.168.4.1" : "Check power and restart", 18, 136);
+        display.setFont(&lgfx::fonts::Font2);
+        display.drawString(String("Device   /   ") + deviceHostname, 18, 198);
+        return;
+    }
+    display.drawString("Settings", 18, 39);
+    drawSettingsButton(WIFI_RESET_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Wi-Fi", "reset");
+    drawSettingsButton(FIRMWARE_UPDATE_BUTTON_X, BROWSER_PANEL, TFT_LIGHTGREY, "Updates", "disabled");
+    drawSettingsButton(RESTART_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Restart", nullptr);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextColor(BROWSER_CORAL, TFT_BLACK);
+    display.drawString("USB preview    /    Audio and SD disabled", 18, 199);
+#else
     if (!wifiCredentialsConfigured) {
         display.drawString("Initial Wi-Fi setup", 10, 39);
         if (wifiAPActive) {
@@ -6292,6 +6344,7 @@ void drawWiFiSetupScreen() {
     }
     display.clearClipRect();
 
+#endif
     if (wifiResetConfirmationVisible || restartConfirmationVisible || sdEjectConfirm) {
         drawSettingsConfirmation(restartConfirmationVisible);
     } else if (firmwareInstallConfirmationVisible) {
@@ -6471,6 +6524,16 @@ void rearmSdSlot() {
 }
 
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
+#ifdef H705_USB
+    if (restartConfirmationVisible || wifiResetConfirmationVisible) {
+        if (screenX < dialogLeft || screenY < dialogTop) return;
+        screenX -= dialogLeft;
+        screenY -= dialogTop;
+        if (screenY < 106 || screenY >= 144 ||
+            !((screenX >= 40 && screenX < 152) || (screenX >= 168 && screenX < 280))) return;
+    } else if (screenX >= FIRMWARE_UPDATE_BUTTON_X &&
+               screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH) return;
+#endif
     recordSerialDiagnostic("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
                   screenX, screenY, wifiResetConfirmationVisible);
 
@@ -6500,7 +6563,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
             requestPlayerStop();
             completePlayerStop();
             saveStationVolumesIfDue(millis());
-            display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK);
+            display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK);
             display.setTextColor(TFT_WHITE, TFT_BLACK);
             display.drawString("Restarting ESP...", 10, 70);
             maintenanceRestartAt = millis() + 750;
@@ -6679,6 +6742,12 @@ void updateTouch() {
         return;
     }
 
+#ifdef H705_USB
+    if (points.hasPoints()) {
+        const auto& p = points.getPoint(0);
+        if (unsigned(p.x) >= board::WIDTH || unsigned(p.y) >= board::HEIGHT) return;
+    }
+#endif
     if (menuIgnoreTouchUntilRelease) {
         if (!points.hasPoints()) {
             menuIgnoreTouchUntilRelease = false;
@@ -6734,6 +6803,7 @@ void updateTouch() {
             if (offset % TRANSPORT_BUTTON_STRIDE >= TRANSPORT_BUTTON_WIDTH) return;
             const int button = offset / TRANSPORT_BUTTON_STRIDE;
             if (button == 4) {
+                if (board::amoled && !audioInitialized) { showSdNotice(audioUnavailable); return; }
                 volumePanelOpen = !volumePanelOpen;
                 drawMainScreen();
             } else if (button == 2) {
@@ -6839,7 +6909,7 @@ void updateTouch() {
             const bool cardHit = menuTouchStartX >= MENU_CARD_X && contentX >= 0 &&
                 static_cast<int>(contentX) % MENU_CARD_STRIDE < cardSize &&
                 menuTouchStartY >= cardY &&
-                menuTouchStartY < cardY + cardSize + (browsingSd ? 30 : 0);
+                menuTouchStartY < cardY + cardSize + (browsingSd ? 30 : board::amoled ? 50 : 0);
             if (browsingSd) handleSdBrowserTap(menuTouchStartX, menuTouchStartY, index, cardHit);
             else if (cardHit && index < radioStationCount) selectRadio(index);
         }
@@ -7703,7 +7773,7 @@ void initDisplay() {
     wifiTopBarSprite.setPsram(true);
     wifiTopBarSprite.setColorDepth(4);
     wifiTopBarSpriteReady =
-        wifiTopBarSprite.createSprite(board::UI_WIDTH, 30) && wifiTopBarSprite.getPalette();
+        wifiTopBarSprite.createSprite(board::UI_WIDTH, HEADER_HEIGHT) && wifiTopBarSprite.getPalette();
     if (wifiTopBarSpriteReady) {
         for (size_t i = 0; i < sizeof(TOP_BAR_COLORS) / sizeof(TOP_BAR_COLORS[0]); ++i) {
             wifiTopBarSprite.setPaletteColor(i, TOP_BAR_COLORS[i]);
@@ -7726,6 +7796,17 @@ void initDisplay() {
 }
 
 void drawBootSplash(const char* status, bool firstFrame = false) {
+#ifdef H705_USB
+    display.fillScreen(TFT_BLACK);
+    display.setTextDatum(middle_center);
+    display.setFont(&lgfx::fonts::Font4);
+    display.setTextColor(TFT_WHITE, TFT_BLACK);
+    display.drawString("ESP32 Web Radio", board::WIDTH / 2, 98);
+    display.setFont(&lgfx::fonts::Font2);
+    display.setTextColor(BROWSER_CORAL, TFT_BLACK);
+    display.drawString(status, board::WIDTH / 2, 141);
+    display.present(true);
+#else
     constexpr uint16_t background = 0x2125;
     display.setTextDatum(top_left);
     if (firstFrame) {
@@ -7743,8 +7824,6 @@ void drawBootSplash(const char* status, bool firstFrame = false) {
     display.setTextColor(TFT_LIGHTGREY, background);
     display.setTextDatum(top_center);
     display.drawString(status, 160, 106);
-#ifdef H705_USB
-    display.present(true);
 #endif
     display.setTextDatum(top_left);
 }
@@ -7822,7 +7901,7 @@ void setup() {
     display.fillScreen(TFT_BLACK);
     drawClock();
     drawWifiStatus();
-    display.drawFastHLine(10, 30, 300, TFT_DARKGREY);
+    display.drawFastHLine(10, HEADER_HEIGHT, board::UI_WIDTH - 20, TFT_DARKGREY);
     if (wifiCredentialsConfigured) drawMenuScreen(true);
     else drawWiFiSetupScreen();
 
