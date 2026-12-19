@@ -229,7 +229,13 @@ bool nearbyWiFiScanComplete = false;
 // ==========================================
 // HARDWARE
 // ==========================================
+#ifdef H705_USB
+board::UsbScreen display;
+constexpr char audioUnavailable[] = "USB test - audio disabled";
+#else
 board::Display display;
+constexpr char audioUnavailable[] = "I2S initialization failed";
+#endif
 LGFX_Sprite mainTextSprite(&display);
 LGFX_Sprite wifiTopBarSprite(&display);
 board::Touch touch;
@@ -512,19 +518,19 @@ constexpr int WIFI_RESET_DIALOG_X = 28;
 constexpr int WIFI_RESET_DIALOG_Y = 45;
 constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
 constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
-constexpr int MENU_TILE_HEIGHT = board::HEIGHT - MENU_CARD_Y;
+constexpr int MENU_TILE_HEIGHT = board::UI_HEIGHT - MENU_CARD_Y;
 constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
 constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
 constexpr int RADIO_ICON_SIZE = 76;
 constexpr int MAIN_ICON_Y = 33;
 constexpr int MAIN_ICON_SIZE = 88;
-constexpr int MAIN_ICON_X = board::WIDTH - MAIN_ICON_SIZE - 8;
+constexpr int MAIN_ICON_X = board::UI_WIDTH - MAIN_ICON_SIZE - 8;
 constexpr int TRANSPORT_Y = 126;
 constexpr int TRANSPORT_BUTTON_WIDTH = 56;
 constexpr int TRANSPORT_BUTTON_STRIDE = 62;
 constexpr int TRANSPORT_LEFT = 8;
-static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= board::WIDTH);
-static_assert(TRANSPORT_ICON_HEIGHT <= board::HEIGHT - TRANSPORT_Y);
+static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= board::UI_WIDTH);
+static_assert(TRANSPORT_ICON_HEIGHT <= board::UI_HEIGHT - TRANSPORT_Y);
 constexpr int VOLUME_TRACK_LEFT = 26;
 constexpr int VOLUME_TRACK_RIGHT = 204;
 constexpr int VOLUME_TRACK_Y = 91;
@@ -606,12 +612,17 @@ void getScreenTouchPosition(const TouchPoints& points,
                             uint16_t& screenX,
                             uint16_t& screenY) {
     const TouchPoint& point = points.getPoint(0);
+#ifdef H705_USB
+    screenX = board::uiX(point.x);
+    screenY = board::uiY(point.y);
+#else
     const uint16_t screenHeight =
         static_cast<uint16_t>(display.height());
     screenX = point.y;
     screenY = point.x < screenHeight
         ? screenHeight - 1 - point.x
         : 0;
+#endif
 }
 
 // ==========================================
@@ -696,7 +707,7 @@ void drawTopBar() {
     if (frame) {
         frame->fillSprite(ink(BarBlack));
     } else {
-        display.fillRect(0, 0, board::WIDTH, 30, TFT_BLACK);
+        display.fillRect(0, 0, board::UI_WIDTH, 30, TFT_BLACK);
     }
 
     LovyanGFX* canvas = frame
@@ -706,7 +717,7 @@ void drawTopBar() {
     canvas->setTextSize(1);
     canvas->setTextColor(ink(BarCoral), ink(BarBlack));
     if (sdNoticeVisible) {
-        canvas->drawString(sdNotice, (board::WIDTH - canvas->textWidth(sdNotice)) / 2, 8);
+        canvas->drawString(sdNotice, (board::UI_WIDTH - canvas->textWidth(sdNotice)) / 2, 8);
     } else {
         canvas->drawString(headerClockText, 10, 8);
 
@@ -1380,7 +1391,7 @@ bool mainPlayerCanStart() {
 void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
     const int x = TRANSPORT_LEFT + index * TRANSPORT_BUTTON_STRIDE;
     display.pushImage(x + (TRANSPORT_BUTTON_WIDTH - TRANSPORT_ICON_WIDTH) / 2,
-                      TRANSPORT_Y + (board::HEIGHT - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
+                      TRANSPORT_Y + (board::UI_HEIGHT - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
                       TRANSPORT_ICON_WIDTH, TRANSPORT_ICON_HEIGHT, icon);
 }
 
@@ -1480,7 +1491,7 @@ void drawMainScreen() {
 
     // Conserver la barre superieure
     display.fillRect(
-        0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK
+        0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK
     );
     codecBadgeDirty = true;
 
@@ -2518,6 +2529,11 @@ TaskHandle_t prepareUpdateWorker(UpdateOperation operation, bool& memoryLimited)
 }
 
 bool queueFirmwareUpdateCheck(bool& memoryLimited) {
+#ifdef H705_USB
+    // Published releases currently target the LCD only.
+    memoryLimited = false;
+    return false;
+#endif
     struct tm timeInfo;
     if (!WiFi.isConnected() || !readLocalClock(timeInfo)) return false;
     const auto state = getFirmwareUpdateSnapshot().state;
@@ -2542,6 +2558,11 @@ bool queueFirmwareUpdateCheck(bool& memoryLimited) {
 }
 
 bool queueFirmwareUpdateInstall(bool& memoryLimited) {
+#ifdef H705_USB
+    // Published releases currently target the LCD only.
+    memoryLimited = false;
+    return false;
+#endif
     if (sdJobPending || !WiFi.isConnected() ||
         getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Available ||
         !firmwareAssetUrl[0]) return false;
@@ -3823,7 +3844,11 @@ void sendPlayerState() {
     document["artist"] = trackArtist;
     document["album"] = sdPlaybackActive ? trackAlbum : "";
     document["title"] = trackTitle;
+#ifdef H705_USB
+    document["status"] = "USB test - audio and SD disabled";
+#else
     document["status"] = sdPaused ? "Paused" : radioStatus;
+#endif
     if (sdNoticeVisible) document["playbackNotice"] = sdNotice;
     document["codec"] = codecBadgeText;
     const auto* codecIcon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
@@ -5603,7 +5628,7 @@ void renderMenuTile(size_t stationIndex, size_t slot) {
 void drawMenuCarousel() {
     clampMenuScrollPosition();
     if (!radioStationCount) {
-        display.fillRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
+        display.fillRect(0, MENU_CARD_Y, board::UI_WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
         display.setFont(&lgfx::fonts::Font2);
         display.setTextSize(1);
         display.setTextDatum(top_left);
@@ -5613,8 +5638,8 @@ void drawMenuCarousel() {
     }
     const int scrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuCarouselFrameReady) {
-        display.fillRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
-        display.setClipRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT);
+        display.fillRect(0, MENU_CARD_Y, board::UI_WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
+        display.setClipRect(0, MENU_CARD_Y, board::UI_WIDTH, MENU_TILE_HEIGHT);
         const size_t firstTile =
             menuFirstStation > 0 ? menuFirstStation - 1 : 0;
         const size_t lastTile = min(
@@ -5666,7 +5691,7 @@ void initMenuCarousel() {
     menuCarouselFrame.setPsram(true);
     menuCarouselFrame.setColorDepth(16);
     menuCarouselFrameReady =
-        menuCarouselFrame.createSprite(board::WIDTH, MENU_TILE_HEIGHT) != nullptr;
+        menuCarouselFrame.createSprite(board::UI_WIDTH, MENU_TILE_HEIGHT) != nullptr;
     if (!menuCarouselFrameReady) {
         recordSerialDiagnostic("[Menu] Could not allocate carousel frame");
         return;
@@ -5878,7 +5903,7 @@ bool isVisibleSdEntry(const String& path, bool directory) {
 }
 
 void drawBrowserHeading(const char* title) {
-    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
+    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
     display.setTextDatum(top_left);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
@@ -6003,7 +6028,7 @@ void setScreenMode(ScreenMode mode) {
     else if (mode == SCREEN_SD_BROWSER) {
         menuCarouselFrame.setPsram(true);
         menuCarouselFrame.setColorDepth(16);
-        menuCarouselFrameReady = menuCarouselFrame.createSprite(board::WIDTH, board::HEIGHT - 31) != nullptr;
+        menuCarouselFrameReady = menuCarouselFrame.createSprite(board::UI_WIDTH, board::UI_HEIGHT - 31) != nullptr;
     }
 }
 
@@ -6011,7 +6036,7 @@ void drawMenuScreen(bool reusePreparedTiles) {
     setScreenMode(SCREEN_MENU);
     clampMenuScrollPosition();
 
-    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
+    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
     if (!reusePreparedTiles) invalidateMenuTileCache();
     drawMenuCarousel();
 }
@@ -6027,7 +6052,7 @@ void drawSdBrowserScreen() {
     LovyanGFX& target = menuCarouselFrameReady
         ? static_cast<LovyanGFX&>(menuCarouselFrame) : display;
     target.startWrite();
-    target.fillRect(0, 31 - origin, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
+    target.fillRect(0, 31 - origin, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
     target.setTextDatum(top_left);
     target.setFont(&lgfx::fonts::Font2);
     target.setTextSize(1);
@@ -6057,7 +6082,7 @@ void drawSdBrowserScreen() {
 
     const int scroll = static_cast<int>(sdBrowserScrollPx);
     const size_t start = static_cast<size_t>(scroll / MENU_CARD_STRIDE);
-    target.setClipRect(0, cardY, board::WIDTH, board::HEIGHT - displayCardY);
+    target.setClipRect(0, cardY, board::UI_WIDTH, board::UI_HEIGHT - displayCardY);
     for (size_t i = start; i < min(sdBrowserCount, start + MENU_VISIBLE_STATIONS + 1); ++i) {
         const SdBrowserEntry& entry = sdBrowserEntries.get()[i];
         const int x = MENU_CARD_X + static_cast<int>(i * MENU_CARD_STRIDE) - scroll;
@@ -6138,7 +6163,7 @@ void drawFirmwareInstallConfirmation() {
 
 void drawFirmwareUpdateProgress(uint8_t progress, bool opening, uint8_t previousProgress) {
     if (opening) {
-        display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
+        display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
         display.fillRoundRect(16, 48, 288, 112, 8, BROWSER_PANEL);
         display.drawRoundRect(16, 48, 288, 112, 8, BROWSER_CORAL);
         display.drawRoundRect(34, 112, 252, 12, 4, BROWSER_BORDER);
@@ -6183,7 +6208,7 @@ void drawSettingsButton(int x, uint16_t fill, uint16_t text,
 
 void drawWiFiSetupScreen() {
     setScreenMode(SCREEN_WIFI_SETUP);
-    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK);
+    display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -6424,7 +6449,7 @@ void selectRadio(size_t stationIndex) {
     trackTitle[0] = '\0';
     streamStationName[0] = '\0';
 
-    if (!audioInitialized) setRadioStatus("I2S initialization failed");
+    if (!audioInitialized) setRadioStatus(audioUnavailable);
     else if (!wifiConnected) setRadioStatus("Waiting for WiFi");
     else setRadioStatus("Connecting to radio");
     drawMainScreen();
@@ -6475,7 +6500,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
             requestPlayerStop();
             completePlayerStop();
             saveStationVolumesIfDue(millis());
-            display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK);
+            display.fillRect(0, 31, board::UI_WIDTH, board::UI_HEIGHT - 31, TFT_BLACK);
             display.setTextColor(TFT_WHITE, TFT_BLACK);
             display.drawString("Restarting ESP...", 10, 70);
             maintenanceRestartAt = millis() + 750;
@@ -7123,6 +7148,7 @@ void updateWiFi() {
 // ==========================================
 // AUDIO INITIALIZATION
 // ==========================================
+#ifndef H705_USB
 bool initAudio() {
     if (!startAudioPlaybackTask()) {
         recordSerialDiagnostic("[Audio] Could not start playback task");
@@ -7158,11 +7184,14 @@ bool initAudio() {
     return audioInitialized;
 }
 
+#endif
+
 void submitSdJob(SdMedia::Job job) {
     sdJobPending = true;
     SdMedia::submit(job);
 }
 
+#ifndef H705_USB
 void initSdCard() {
     sdGeneration = esp_random();
     sdWorkerReady = SdMedia::begin(board::PIN_SD_CS, board::PIN_SD_CLK, board::PIN_SD_MISO, board::PIN_SD_MOSI);
@@ -7174,6 +7203,7 @@ void initSdCard() {
     cardState = CardState::Probing;
     submitSdJob(SdMedia::Job::Probe);
 }
+#endif
 
 void sdEvent(const char* text) {
     sdLastEvent = text;
@@ -7658,7 +7688,14 @@ void updateRadio() {
 // ==========================================
 void initDisplay() {
 
+#ifdef H705_USB
+    if (!display.startPanel()) {
+        Serial.println("[H705] Display allocation or initialization failed");
+        while (true) delay(1000);
+    }
+#else
     display.begin();
+#endif
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.fillScreen(TFT_BLACK);
@@ -7666,7 +7703,7 @@ void initDisplay() {
     wifiTopBarSprite.setPsram(true);
     wifiTopBarSprite.setColorDepth(4);
     wifiTopBarSpriteReady =
-        wifiTopBarSprite.createSprite(board::WIDTH, 30) && wifiTopBarSprite.getPalette();
+        wifiTopBarSprite.createSprite(board::UI_WIDTH, 30) && wifiTopBarSprite.getPalette();
     if (wifiTopBarSpriteReady) {
         for (size_t i = 0; i < sizeof(TOP_BAR_COLORS) / sizeof(TOP_BAR_COLORS[0]); ++i) {
             wifiTopBarSprite.setPaletteColor(i, TOP_BAR_COLORS[i]);
@@ -7706,6 +7743,9 @@ void drawBootSplash(const char* status, bool firstFrame = false) {
     display.setTextColor(TFT_LIGHTGREY, background);
     display.setTextDatum(top_center);
     display.drawString(status, 160, 106);
+#ifdef H705_USB
+    display.present(true);
+#endif
     display.setTextDatum(top_left);
 }
 
@@ -7749,9 +7789,16 @@ void setup() {
     preloadTimeSettings();
     esp_sntp_set_time_sync_notification_cb(onNtpSync);
 
+#ifdef H705_USB
+    cardState = CardState::Absent;
+    sdLastEvent = "USB test - SD disabled";
+    setRadioStatus(audioUnavailable, false);
+    recordSerialDiagnostic("[H705] USB test - I2S and SD disabled");
+#else
     drawBootSplash("Preparing audio and SD card");
     initAudio();
     initSdCard();
+#endif
 
     if (wifiCredentialsConfigured) {
         drawBootSplash(wifiStartFailed ? "Wi-Fi start failed, will retry" :
@@ -8113,7 +8160,7 @@ const DiagnosticsRows* collectDiagnosticsRows(uint32_t now, bool installing) {
     row(CpuLoad, "CPU load     Unavailable");
 #endif
     if (!audioInitialized) {
-        row(AudioStatus, "I2S status   Initialization failed");
+        row(AudioStatus, "I2S status   %s", audioUnavailable);
     } else if (audio.i2sOutputRate) {
         row(AudioStatus, "I2S status   Clock %.20s / Enable %.20s",
             esp_err_to_name(audio.i2sClockResult), esp_err_to_name(audio.i2sEnableResult));
@@ -8334,7 +8381,7 @@ void sendDashboardMetrics() {
         d["capacity"] = a.bufferCapacity;
         d["tail"] = sd && a.sdBuffered;
     }
-    d["i2s"] = !audioInitialized ? "Initialization failed" :
+    d["i2s"] = !audioInitialized ? audioUnavailable :
         a.i2sOutputRate && (a.i2sClockResult != ESP_OK || a.i2sEnableResult != ESP_OK)
         ? "Configuration failed" : "Ready";
     d["mclk"] = board::PIN_MCLK >= 0;
@@ -8551,6 +8598,17 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
 }
 
 void loop() {
+#ifdef H705_USB
+    display.present();
+    // The serial dashboard can be disabled on a newly provisioned device.
+    static uint32_t lastUsbReport = 0;
+    if (millis() - lastUsbReport >= 5000 && Serial.availableForWrite() >= 100) {
+        lastUsbReport = millis();
+        Serial.printf("[H705 USB] touch=%d AP=%d connected=%d audio=%d SD=%d uptime=%lu\n",
+                      touchInitialized, wifiDnsActive, wifiConnected, audioInitialized,
+                      sdWorkerReady, static_cast<unsigned long>(lastUsbReport / 1000));
+    }
+#endif
     // Cancel background retries without waiting for the one-second Wi-Fi poll.
     if (networkClockReset.exchange(false)) stopNetworkClock();
     uint32_t now = millis();
