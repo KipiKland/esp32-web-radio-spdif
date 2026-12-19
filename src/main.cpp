@@ -36,7 +36,6 @@
 #include "radio_display.h"
 #include "audio_badges.h"
 #include "transport_icons.h"
-#include <TouchDrvCST.hpp>
 #include <Audio.h>
 #include "alac_sd.h"
 #include "sd_media.h"
@@ -230,30 +229,13 @@ bool nearbyWiFiScanComplete = false;
 // ==========================================
 // HARDWARE
 // ==========================================
-LilyGo_T_Display_S3 display;
+board::Display display;
 LGFX_Sprite mainTextSprite(&display);
 LGFX_Sprite wifiTopBarSprite(&display);
-TouchDrvCSTXXX touch;
+board::Touch touch;
 bool mainTextSpriteReady = false;
 bool wifiTopBarSpriteReady = false;
 
-// Touch I2C
-constexpr int TOUCH_SDA = 18;
-constexpr int TOUCH_SCL = 17;
-constexpr int TOUCH_IRQ = 16;
-constexpr int TOUCH_RST = 21;
-
-// WM8805 I2S
-constexpr int PIN_MCLK  = 1;
-constexpr int PIN_LRCK  = 2;
-constexpr int PIN_BCLK  = 10;
-constexpr int PIN_SDATA = 11;
-
-// SPI micro-SD module
-constexpr int PIN_SD_CS = 43;
-constexpr int PIN_SD_CLK = 44;
-constexpr int PIN_SD_MOSI = 12;
-constexpr int PIN_SD_MISO = 13;
 constexpr size_t SD_PATH_MAX = 256;
 
 // ==========================================
@@ -530,19 +512,19 @@ constexpr int WIFI_RESET_DIALOG_X = 28;
 constexpr int WIFI_RESET_DIALOG_Y = 45;
 constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
 constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
-constexpr int MENU_TILE_HEIGHT = 170 - MENU_CARD_Y;
+constexpr int MENU_TILE_HEIGHT = board::HEIGHT - MENU_CARD_Y;
 constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
 constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
 constexpr int RADIO_ICON_SIZE = 76;
 constexpr int MAIN_ICON_Y = 33;
 constexpr int MAIN_ICON_SIZE = 88;
-constexpr int MAIN_ICON_X = 320 - MAIN_ICON_SIZE - 8;
+constexpr int MAIN_ICON_X = board::WIDTH - MAIN_ICON_SIZE - 8;
 constexpr int TRANSPORT_Y = 126;
 constexpr int TRANSPORT_BUTTON_WIDTH = 56;
 constexpr int TRANSPORT_BUTTON_STRIDE = 62;
 constexpr int TRANSPORT_LEFT = 8;
-static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= 320);
-static_assert(TRANSPORT_ICON_HEIGHT <= 170 - TRANSPORT_Y);
+static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= board::WIDTH);
+static_assert(TRANSPORT_ICON_HEIGHT <= board::HEIGHT - TRANSPORT_Y);
 constexpr int VOLUME_TRACK_LEFT = 26;
 constexpr int VOLUME_TRACK_RIGHT = 204;
 constexpr int VOLUME_TRACK_Y = 91;
@@ -714,7 +696,7 @@ void drawTopBar() {
     if (frame) {
         frame->fillSprite(ink(BarBlack));
     } else {
-        display.fillRect(0, 0, 320, 30, TFT_BLACK);
+        display.fillRect(0, 0, board::WIDTH, 30, TFT_BLACK);
     }
 
     LovyanGFX* canvas = frame
@@ -724,7 +706,7 @@ void drawTopBar() {
     canvas->setTextSize(1);
     canvas->setTextColor(ink(BarCoral), ink(BarBlack));
     if (sdNoticeVisible) {
-        canvas->drawString(sdNotice, (320 - canvas->textWidth(sdNotice)) / 2, 8);
+        canvas->drawString(sdNotice, (board::WIDTH - canvas->textWidth(sdNotice)) / 2, 8);
     } else {
         canvas->drawString(headerClockText, 10, 8);
 
@@ -1398,7 +1380,7 @@ bool mainPlayerCanStart() {
 void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
     const int x = TRANSPORT_LEFT + index * TRANSPORT_BUTTON_STRIDE;
     display.pushImage(x + (TRANSPORT_BUTTON_WIDTH - TRANSPORT_ICON_WIDTH) / 2,
-                      TRANSPORT_Y + (170 - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
+                      TRANSPORT_Y + (board::HEIGHT - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
                       TRANSPORT_ICON_WIDTH, TRANSPORT_ICON_HEIGHT, icon);
 }
 
@@ -1498,7 +1480,7 @@ void drawMainScreen() {
 
     // Conserver la barre superieure
     display.fillRect(
-        0, 31, 320, 139, TFT_BLACK
+        0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK
     );
     codecBadgeDirty = true;
 
@@ -5621,7 +5603,7 @@ void renderMenuTile(size_t stationIndex, size_t slot) {
 void drawMenuCarousel() {
     clampMenuScrollPosition();
     if (!radioStationCount) {
-        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
+        display.fillRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
         display.setFont(&lgfx::fonts::Font2);
         display.setTextSize(1);
         display.setTextDatum(top_left);
@@ -5631,8 +5613,8 @@ void drawMenuCarousel() {
     }
     const int scrollPx = static_cast<int>(menuScrollPositionPx);
     if (!menuCarouselFrameReady) {
-        display.fillRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
-        display.setClipRect(0, MENU_CARD_Y, 320, MENU_TILE_HEIGHT);
+        display.fillRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
+        display.setClipRect(0, MENU_CARD_Y, board::WIDTH, MENU_TILE_HEIGHT);
         const size_t firstTile =
             menuFirstStation > 0 ? menuFirstStation - 1 : 0;
         const size_t lastTile = min(
@@ -5684,7 +5666,7 @@ void initMenuCarousel() {
     menuCarouselFrame.setPsram(true);
     menuCarouselFrame.setColorDepth(16);
     menuCarouselFrameReady =
-        menuCarouselFrame.createSprite(320, MENU_TILE_HEIGHT) != nullptr;
+        menuCarouselFrame.createSprite(board::WIDTH, MENU_TILE_HEIGHT) != nullptr;
     if (!menuCarouselFrameReady) {
         recordSerialDiagnostic("[Menu] Could not allocate carousel frame");
         return;
@@ -5896,7 +5878,7 @@ bool isVisibleSdEntry(const String& path, bool directory) {
 }
 
 void drawBrowserHeading(const char* title) {
-    display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
     display.setTextDatum(top_left);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
@@ -6021,7 +6003,7 @@ void setScreenMode(ScreenMode mode) {
     else if (mode == SCREEN_SD_BROWSER) {
         menuCarouselFrame.setPsram(true);
         menuCarouselFrame.setColorDepth(16);
-        menuCarouselFrameReady = menuCarouselFrame.createSprite(320, 139) != nullptr;
+        menuCarouselFrameReady = menuCarouselFrame.createSprite(board::WIDTH, board::HEIGHT - 31) != nullptr;
     }
 }
 
@@ -6029,7 +6011,7 @@ void drawMenuScreen(bool reusePreparedTiles) {
     setScreenMode(SCREEN_MENU);
     clampMenuScrollPosition();
 
-    display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
     if (!reusePreparedTiles) invalidateMenuTileCache();
     drawMenuCarousel();
 }
@@ -6045,7 +6027,7 @@ void drawSdBrowserScreen() {
     LovyanGFX& target = menuCarouselFrameReady
         ? static_cast<LovyanGFX&>(menuCarouselFrame) : display;
     target.startWrite();
-    target.fillRect(0, 31 - origin, 320, 139, BROWSER_BACKGROUND);
+    target.fillRect(0, 31 - origin, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
     target.setTextDatum(top_left);
     target.setFont(&lgfx::fonts::Font2);
     target.setTextSize(1);
@@ -6075,7 +6057,7 @@ void drawSdBrowserScreen() {
 
     const int scroll = static_cast<int>(sdBrowserScrollPx);
     const size_t start = static_cast<size_t>(scroll / MENU_CARD_STRIDE);
-    target.setClipRect(0, cardY, 320, 170 - displayCardY);
+    target.setClipRect(0, cardY, board::WIDTH, board::HEIGHT - displayCardY);
     for (size_t i = start; i < min(sdBrowserCount, start + MENU_VISIBLE_STATIONS + 1); ++i) {
         const SdBrowserEntry& entry = sdBrowserEntries.get()[i];
         const int x = MENU_CARD_X + static_cast<int>(i * MENU_CARD_STRIDE) - scroll;
@@ -6156,7 +6138,7 @@ void drawFirmwareInstallConfirmation() {
 
 void drawFirmwareUpdateProgress(uint8_t progress, bool opening, uint8_t previousProgress) {
     if (opening) {
-        display.fillRect(0, 31, 320, 139, BROWSER_BACKGROUND);
+        display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, BROWSER_BACKGROUND);
         display.fillRoundRect(16, 48, 288, 112, 8, BROWSER_PANEL);
         display.drawRoundRect(16, 48, 288, 112, 8, BROWSER_CORAL);
         display.drawRoundRect(34, 112, 252, 12, 4, BROWSER_BORDER);
@@ -6201,7 +6183,7 @@ void drawSettingsButton(int x, uint16_t fill, uint16_t text,
 
 void drawWiFiSetupScreen() {
     setScreenMode(SCREEN_WIFI_SETUP);
-    display.fillRect(0, 31, 320, 139, TFT_BLACK);
+    display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK);
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextColor(TFT_WHITE, TFT_BLACK);
@@ -6359,14 +6341,14 @@ void initTouch() {
 
     recordSerialDiagnostic("[Touch] Initializing...");
 
-    touch.setPins(TOUCH_RST, TOUCH_IRQ);
+    touch.setPins(board::TOUCH_RST, board::TOUCH_IRQ);
 
     // The T-Display-S3 usually uses CST816; CST328 is the fallback
     touchInitialized = touch.begin(
         Wire,
         CST816_SLAVE_ADDRESS,
-        TOUCH_SDA,
-        TOUCH_SCL
+        board::TOUCH_SDA,
+        board::TOUCH_SCL
     );
 
     // Try CST328 family if CST816 was not detected
@@ -6375,8 +6357,8 @@ void initTouch() {
         touchInitialized = touch.begin(
             Wire,
             CST328_SLAVE_ADDRESS,
-            TOUCH_SDA,
-            TOUCH_SCL
+            board::TOUCH_SDA,
+            board::TOUCH_SCL
         );
     }
 
@@ -6391,7 +6373,7 @@ void initTouch() {
     );
 
     // Coordinate from LilyGO example
-    touch.setCenterButtonCoordinate(85, 360);
+    touch.setCenterButtonCoordinate(board::HOME_X, board::HOME_Y);
 
     touch.setHomeButtonCallback(
         onHomeButton, nullptr
@@ -6493,7 +6475,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
             requestPlayerStop();
             completePlayerStop();
             saveStationVolumesIfDue(millis());
-            display.fillRect(0, 31, 320, 139, TFT_BLACK);
+            display.fillRect(0, 31, board::WIDTH, board::HEIGHT - 31, TFT_BLACK);
             display.setTextColor(TFT_WHITE, TFT_BLACK);
             display.drawString("Restarting ESP...", 10, 70);
             maintenanceRestartAt = millis() + 750;
@@ -7154,7 +7136,7 @@ bool initAudio() {
         // 480 stereo frames fit in one DMA descriptor at 32 bits per slot.
         // Sixteen descriptors give native 96 kHz playback about 80 ms.
         audio.settings.DMA_FRAME_NUM = 480;
-        initialized = audio.setPinout(PIN_BCLK, PIN_LRCK, PIN_SDATA, PIN_MCLK);
+        initialized = audio.setPinout(board::PIN_BCLK, board::PIN_LRCK, board::PIN_SDATA, board::PIN_MCLK);
         if (initialized) {
             audio.setAudioTaskCore(1);
             audio.setOutputSampleRate(Audio::SR_48000);
@@ -7183,7 +7165,7 @@ void submitSdJob(SdMedia::Job job) {
 
 void initSdCard() {
     sdGeneration = esp_random();
-    sdWorkerReady = SdMedia::begin(PIN_SD_CS, PIN_SD_CLK, PIN_SD_MISO, PIN_SD_MOSI);
+    sdWorkerReady = SdMedia::begin(board::PIN_SD_CS, board::PIN_SD_CLK, board::PIN_SD_MISO, board::PIN_SD_MOSI);
     if (!sdWorkerReady) {
         cardState = CardState::Error;
         sdLastEvent = "SD task unavailable";
@@ -7676,7 +7658,7 @@ void updateRadio() {
 // ==========================================
 void initDisplay() {
 
-    display.begin(1);
+    display.begin();
     display.setFont(&lgfx::fonts::Font2);
     display.setTextSize(1);
     display.fillScreen(TFT_BLACK);
@@ -7684,7 +7666,7 @@ void initDisplay() {
     wifiTopBarSprite.setPsram(true);
     wifiTopBarSprite.setColorDepth(4);
     wifiTopBarSpriteReady =
-        wifiTopBarSprite.createSprite(320, 30) && wifiTopBarSprite.getPalette();
+        wifiTopBarSprite.createSprite(board::WIDTH, 30) && wifiTopBarSprite.getPalette();
     if (wifiTopBarSpriteReady) {
         for (size_t i = 0; i < sizeof(TOP_BAR_COLORS) / sizeof(TOP_BAR_COLORS[0]); ++i) {
             wifiTopBarSprite.setPaletteColor(i, TOP_BAR_COLORS[i]);
@@ -8057,7 +8039,7 @@ const DiagnosticsRows* collectDiagnosticsRows(uint32_t now, bool installing) {
     if (playing && sampleRate) snprintf(sampleText, sizeof(sampleText), "%lu Hz", sampleRate);
     row(Depth, "Bit depth    %-24s Sample rate %s", depthText, sampleText);
 
-    if (PIN_MCLK < 0) {
+    if (board::PIN_MCLK < 0) {
         row(Mclk, "MCLK         Disabled");
     } else if (!playing || !audio.i2sOutputRate) {
         row(Mclk, "MCLK         --");
@@ -8355,7 +8337,7 @@ void sendDashboardMetrics() {
     d["i2s"] = !audioInitialized ? "Initialization failed" :
         a.i2sOutputRate && (a.i2sClockResult != ESP_OK || a.i2sEnableResult != ESP_OK)
         ? "Configuration failed" : "Ready";
-    d["mclk"] = PIN_MCLK >= 0;
+    d["mclk"] = board::PIN_MCLK >= 0;
     d["inBytes"] = a.incomingBytes;
     d["outBytes"] = a.consumedBytes;
     d["underruns"] = a.inputUnderruns;
