@@ -516,10 +516,25 @@ constexpr uint16_t BROWSER_BACKGROUND = board::amoled ? 0x0000 : 0x2945;
 constexpr uint16_t BROWSER_PANEL = board::amoled ? 0x10E4 : 0x18E3;
 constexpr uint16_t BROWSER_BORDER = board::amoled ? 0x29E8 : 0x39E8;
 constexpr uint16_t BROWSER_CORAL = board::amoled ? 0x55D8 : 0xFC92;
-constexpr int WIFI_RESET_DIALOG_X = 28;
-constexpr int WIFI_RESET_DIALOG_Y = 45;
-constexpr int WIFI_RESET_DIALOG_WIDTH = 264;
-constexpr int WIFI_RESET_DIALOG_HEIGHT = 112;
+namespace confirmation {
+struct Rect {
+    int x, y, w, h;
+    constexpr bool contains(int px, int py) const {
+        return px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+constexpr Rect panel = board::amoled ? Rect{24, 46, 488, 186} : Rect{28, 45, 264, 112};
+constexpr Rect cancel = board::amoled ? Rect{44, 147, 214, 66} : Rect{40, 106, 112, 38};
+constexpr Rect confirm = board::amoled ? Rect{278, 147, 214, 66} : Rect{168, 106, 112, 38};
+// Preserve the LCD's extra touch margins around its smaller buttons.
+constexpr Rect cancelHit = board::amoled ? cancel : Rect{34, 98, 124, 55};
+constexpr Rect confirmHit = board::amoled ? confirm : Rect{162, 98, 124, 55};
+static_assert(panel.x + panel.w <= board::UI_WIDTH && panel.y + panel.h <= board::UI_HEIGHT);
+static_assert(cancelHit.x + cancelHit.w <= confirmHit.x);
+static_assert(cancelHit.contains(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2));
+static_assert(confirmHit.contains(confirm.x + confirm.w / 2, confirm.y + confirm.h / 2));
+}
+
 static_assert(MENU_CARD_X + (MENU_VISIBLE_STATIONS - 1) * MENU_CARD_STRIDE + RADIO_CARD_SIZE <= board::UI_WIDTH);
 static_assert(MENU_CARD_Y + RADIO_CARD_SIZE + 36 <= board::UI_HEIGHT);
 constexpr int MENU_TILE_HEIGHT = board::UI_HEIGHT - MENU_CARD_Y;
@@ -607,6 +622,29 @@ bool menuSnapActive = false;
 
 constexpr uint32_t TOUCH_SCAN_MS = 40;
 constexpr uint32_t TOUCH_DEBOUNCE_MS = 450;
+
+#ifdef H705_USB
+// CST816T reports Home on every poll while held, with zero normal points.
+// Require a quiet startup and a stable release before another Home press.
+struct H705TouchGate {
+    uint8_t idleNeeded = 5;
+    unsigned homeSamples = 0, blocked = 0, toggles = 0, contacts = 0;
+    bool accept(bool home, bool point) {
+        // Only filter Home. Always forward screen contacts and releases.
+        if (!home) {
+            if (point) ++contacts;
+            else if (idleNeeded) --idleNeeded;
+            return true;
+        }
+        ++homeSamples;
+        const bool armed = idleNeeded == 0;
+        idleNeeded = 5;
+        if (!armed) ++blocked;
+        return armed;
+    }
+};
+H705TouchGate touchGate;
+#endif
 
 // Callback du bouton tactile Home
 void onHomeButton(void* userData) {
@@ -6144,34 +6182,34 @@ void drawSdBrowserScreen() {
     if (menuCarouselFrameReady) menuCarouselFrame.pushSprite(&display, 0, 31);
 }
 
-constexpr int dialogLeft = (board::UI_WIDTH - 320) / 2;
-constexpr int dialogTop = (board::UI_HEIGHT - 170) / 2;
 void drawSettingsConfirmation(bool restart) {
-    display.fillRoundRect(dialogLeft + WIFI_RESET_DIALOG_X, dialogTop + WIFI_RESET_DIALOG_Y,
-                          WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
-                          8, 0x2104);
-    display.drawRoundRect(dialogLeft + WIFI_RESET_DIALOG_X, dialogTop + WIFI_RESET_DIALOG_Y,
-                          WIFI_RESET_DIALOG_WIDTH, WIFI_RESET_DIALOG_HEIGHT,
-                          8, TFT_ORANGE);
-    display.setFont(&lgfx::fonts::Font2);
+    using namespace confirmation;
+    const int center = panel.x + panel.w / 2;
+    const auto box = [](Rect r, int radius, uint16_t fill, uint16_t edge) {
+        display.fillRoundRect(r.x, r.y, r.w, r.h, radius, fill);
+        display.drawRoundRect(r.x, r.y, r.w, r.h, radius, edge);
+    };
+    box(panel, board::amoled ? 16 : 8, 0x2104, TFT_ORANGE);
+    display.setFont(board::amoled ? &lgfx::fonts::Font4 : &lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextDatum(middle_center);
     display.setTextColor(TFT_WHITE, 0x2104);
-    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?", dialogLeft + 160, dialogTop + 61);
+    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?",
+                       center, board::amoled ? 76 : 61);
     display.drawString(sdEjectConfirm ? "Stop the track and eject the card?" :
                        restart ? "Playback will stop during restart" : wifiResetFailed
                            ? "Could not erase credentials"
                            : "Erase saved network and password?",
-                       dialogLeft + 160, dialogTop + 84);
-    display.fillRoundRect(dialogLeft + 40, dialogTop + 106, 112, 38, 5, 0x4208);
-    display.drawRoundRect(dialogLeft + 40, dialogTop + 106, 112, 38, 5, TFT_LIGHTGREY);
-    display.fillRoundRect(dialogLeft + 168, dialogTop + 106, 112, 38, 5, 0xA000);
-    display.drawRoundRect(dialogLeft + 168, dialogTop + 106, 112, 38, 5, TFT_RED);
-    display.setTextColor(TFT_WHITE, 0x4208);
-    display.drawString("Cancel", dialogLeft + 96, dialogTop + 125);
-    display.setTextColor(TFT_WHITE, 0xA000);
-    display.drawString(sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", dialogLeft + 224, dialogTop + 125);
+                       center, board::amoled ? 113 : 84);
+    const auto button = [&](Rect r, const char* label, uint16_t fill, uint16_t edge) {
+        box(r, board::amoled ? 12 : 5, fill, edge);
+        display.setTextColor(TFT_WHITE, fill);
+        display.drawString(label, r.x + r.w / 2, r.y + r.h / 2);
+    };
+    button(cancel, "Cancel", 0x4208, TFT_LIGHTGREY);
+    button(confirm, sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", 0xA000, TFT_RED);
     display.setTextDatum(top_left);
+    display.setFont(&lgfx::fonts::Font2);
 }
 
 void drawFirmwareInstallConfirmation() {
@@ -6525,15 +6563,12 @@ void rearmSdSlot() {
 
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
 #ifdef H705_USB
-    if (restartConfirmationVisible || wifiResetConfirmationVisible) {
-        if (screenX < dialogLeft || screenY < dialogTop) return;
-        screenX -= dialogLeft;
-        screenY -= dialogTop;
-        if (screenY < 106 || screenY >= 144 ||
-            !((screenX >= 40 && screenX < 152) || (screenX >= 168 && screenX < 280))) return;
-    } else if (screenX >= FIRMWARE_UPDATE_BUTTON_X &&
-               screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH) return;
+    if (!restartConfirmationVisible && !wifiResetConfirmationVisible && !sdEjectConfirm &&
+        screenX >= FIRMWARE_UPDATE_BUTTON_X &&
+        screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH) return;
 #endif
+    const bool cancelPressed = confirmation::cancelHit.contains(screenX, screenY);
+    const bool confirmPressed = confirmation::confirmHit.contains(screenX, screenY);
     recordSerialDiagnostic("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
                   screenX, screenY, wifiResetConfirmationVisible);
 
@@ -6547,11 +6582,10 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
     }
 
     if (restartConfirmationVisible) {
-        if (screenY < 98 || screenY >= 153) return;
-        if (screenX >= 34 && screenX < 158) {
+        if (cancelPressed) {
             restartConfirmationVisible = false;
             drawWiFiSetupScreen();
-        } else if (screenX >= 162 && screenX < 286) {
+        } else if (confirmPressed) {
             restartConfirmationVisible = false;
             expireSdUpload(millis());
             if (sdUpload.id) {
@@ -6572,14 +6606,12 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
     }
 
     if (wifiResetConfirmationVisible) {
-        if (screenY >= 98 && screenY < 153 &&
-            screenX >= 34 && screenX < 158) {
+        if (cancelPressed) {
             recordSerialDiagnostic("[Touch] Wi-Fi reset cancelled");
             wifiResetConfirmationVisible = false;
             wifiResetFailed = false;
             drawWiFiSetupScreen();
-        } else if (screenY >= 98 && screenY < 153 &&
-                   screenX >= 162 && screenX < 286) {
+        } else if (confirmPressed) {
             recordSerialDiagnostic("[Touch] Wi-Fi reset confirmed");
             if (eraseSavedWiFiCredentials()) {
                 recordSerialDiagnostic("[WiFi] Credentials erased; rebooting");
@@ -6713,7 +6745,8 @@ void updateTouch() {
 
     uint32_t now = millis();
 
-    if (now - lastTouchCheck < TOUCH_SCAN_MS) {
+    const uint32_t scanMs = board::amoled && currentScreen == SCREEN_WIFI_SETUP ? 20 : TOUCH_SCAN_MS;
+    if (now - lastTouchCheck < scanMs) {
         return;
     }
 
@@ -6722,6 +6755,13 @@ void updateTouch() {
     // Also triggers the Home callback.
     const TouchPoints& points = touch.getTouchPoints();
 
+#ifdef H705_USB
+    if (!touchGate.accept(homePending, points.hasPoints())) {
+        homePending = false;
+        wifiSetupTouchActive = false;
+        return;
+    }
+#endif
     if (homePending) {
 
         if (currentScreen == SCREEN_WIFI_SETUP) {
@@ -6737,6 +6777,9 @@ void updateTouch() {
             TOUCH_DEBOUNCE_MS) {
 
             lastHomeToggle = now;
+#ifdef H705_USB
+            ++touchGate.toggles;
+#endif
             toggleScreen();
         }
         return;
@@ -8686,6 +8729,10 @@ void loop() {
         Serial.printf("[H705 USB] touch=%d AP=%d connected=%d audio=%d SD=%d uptime=%lu\n",
                       touchInitialized, wifiDnsActive, wifiConnected, audioInitialized,
                       sdWorkerReady, static_cast<unsigned long>(lastUsbReport / 1000));
+        if (Serial.availableForWrite() >= 110)
+            Serial.printf("[H705 input] home=%u blocked=%u toggles=%u points=%u screen=%d scroll=%d\n",
+                          touchGate.homeSamples, touchGate.blocked, touchGate.toggles,
+                          touchGate.contacts, int(currentScreen), int(menuScrollPositionPx));
     }
 #endif
     // Cancel background retries without waiting for the one-second Wi-Fi poll.
