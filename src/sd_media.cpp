@@ -6,6 +6,12 @@
 
 namespace SdMedia {
 namespace {
+#ifdef H705_USB
+// The RM67162 uses SPI2. Keep probes, filesystem reads and CID checks on SPI3.
+SPIClass cardBus(HSPI);
+#else
+SPIClass& cardBus = SPI;
+#endif
 int chipSelect;
 TaskHandle_t worker;
 Job request;
@@ -29,27 +35,27 @@ uint8_t commandCrc(uint8_t command) {
 
 struct Transaction {
     explicit Transaction(bool reset) {
-        SPI.beginTransaction(SPISettings(reset ? 400000 : 4000000, MSBFIRST, SPI_MODE0));
+        cardBus.beginTransaction(SPISettings(reset ? 400000 : 4000000, MSBFIRST, SPI_MODE0));
         digitalWrite(chipSelect, HIGH);
-        for (int i = 0; i < (reset ? 10 : 1); ++i) SPI.transfer(0xff);
+        for (int i = 0; i < (reset ? 10 : 1); ++i) cardBus.transfer(0xff);
         digitalWrite(chipSelect, LOW);
     }
     ~Transaction() {
         digitalWrite(chipSelect, HIGH);
-        SPI.transfer(0xff);
-        SPI.endTransaction();
+        cardBus.transfer(0xff);
+        cardBus.endTransaction();
     }
     uint8_t send(uint8_t cmd) {
         // Give a recently written card a chance to release the busy line.
         const uint32_t start = micros();
-        while (cmd && SPI.transfer(0xff) != 0xff) {
+        while (cmd && cardBus.transfer(0xff) != 0xff) {
             if (micros() - start > 5000) return 0xff;
         }
-        SPI.transfer(0x40 | cmd);
-        for (int i = 0; i < 4; ++i) SPI.transfer(0);
-        SPI.transfer(commandCrc(cmd));
+        cardBus.transfer(0x40 | cmd);
+        for (int i = 0; i < 4; ++i) cardBus.transfer(0);
+        cardBus.transfer(commandCrc(cmd));
         for (int i = 0; i < 10; ++i) {
-            const uint8_t r = SPI.transfer(0xff);
+            const uint8_t r = cardBus.transfer(0xff);
             if (!(r & 0x80)) return r;
         }
         return 0xff;
@@ -76,21 +82,21 @@ uint64_t readIdentity() {
     const uint32_t start = micros();
     uint8_t token;
     do {
-        token = SPI.transfer(0xff);
+        token = cardBus.transfer(0xff);
         if (micros() - start > 10000) return 0;
     } while (token == 0xff);
     if (token != 0xfe) return 0;
     uint64_t hash = 14695981039346656037ULL;
     uint16_t crc = 0;
     for (int i = 0; i < 16; ++i) {
-        const uint8_t byte = SPI.transfer(0xff);
+        const uint8_t byte = cardBus.transfer(0xff);
         hash = (hash ^ byte) * 1099511628211ULL;
         crc ^= uint16_t(byte) << 8;
         for (int bit = 0; bit < 8; ++bit)
             crc = (crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0);
     }
-    const uint8_t high = SPI.transfer(0xff);
-    const uint8_t low = SPI.transfer(0xff);
+    const uint8_t high = cardBus.transfer(0xff);
+    const uint8_t low = cardBus.transfer(0xff);
     return crc == ((high << 8) | low) ? hash : 0;
 }
 
@@ -104,7 +110,7 @@ Info execute(Job job) {
     } else {
         for (const uint32_t hz : {20000000u, 10000000u, 4000000u}) {
             ++info.attempts;
-            if (!SD.begin(chipSelect, SPI, hz, "/sd", 10)) continue;
+            if (!SD.begin(chipSelect, cardBus, hz, "/sd", 10)) continue;
             info.hz = hz;
             info.capacity = SD.cardSize();
             info.identity = readIdentity();
@@ -144,7 +150,7 @@ bool matches(uint64_t identity) {
     Transaction bus(false);
     // CMD13 returns a two-byte status. A missing card cannot return R1=0.
     if (bus.send(13) != 0) return false;
-    SPI.transfer(0xff);
+    cardBus.transfer(0xff);
     return true;
 }
 
@@ -155,7 +161,7 @@ bool begin(int cs, int clk, int miso, int mosi) {
 #ifdef SD_DETECT_PIN
     pinMode(SD_DETECT_PIN, INPUT_PULLUP);
 #endif
-    if (!SPI.begin(clk, miso, mosi, cs)) return false;
+    if (!cardBus.begin(clk, miso, mosi, cs)) return false;
     return xTaskCreatePinnedToCore(run, "sdMedia", 6144, nullptr, 1, &worker, 0) == pdPASS;
 }
 

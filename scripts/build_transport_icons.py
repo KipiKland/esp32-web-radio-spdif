@@ -6,6 +6,7 @@ from pathlib import Path
 Import("env")
 
 WIDTH, HEIGHT = 54, 30
+ICON_WIDTH, ICON_HEIGHT = (90, 50) if env.subst("$PIOENV") == "h705-usb" else (WIDTH, HEIGHT)
 DIALOG_WIDTH, DIALOG_HEIGHT = 72, 40
 SUBPIXELS = (0.125, 0.375, 0.625, 0.875)
 PALETTES = {
@@ -102,8 +103,11 @@ icons = {
     "UNMUTE": ("violet", speaker),
 }
 
-lines = ["#pragma once", f"constexpr int TRANSPORT_ICON_WIDTH = {WIDTH};",
-         f"constexpr int TRANSPORT_ICON_HEIGHT = {HEIGHT};",
+for name in ("PREVIOUS", "STOP", "NEXT"):
+    icons[name + "_DISABLED"] = ("disabled", icons[name][1])
+
+lines = ["#pragma once", f"constexpr int TRANSPORT_ICON_WIDTH = {ICON_WIDTH};",
+         f"constexpr int TRANSPORT_ICON_HEIGHT = {ICON_HEIGHT};",
          f"constexpr int VOLUME_DIALOG_ICON_WIDTH = {DIALOG_WIDTH};",
          f"constexpr int VOLUME_DIALOG_ICON_HEIGHT = {DIALOG_HEIGHT};"]
 
@@ -117,7 +121,7 @@ def append_icon(name, color, glyph, width=WIDTH, height=HEIGHT):
 
 
 for name, (color, glyph) in icons.items():
-    append_icon("TRANSPORT_" + name, color, glyph)
+    append_icon("TRANSPORT_" + name, color, glyph, ICON_WIDTH, ICON_HEIGHT)
 for name in ("MUTE", "UNMUTE"):
     append_icon("VOLUME_DIALOG_" + name, *icons[name], DIALOG_WIDTH, DIALOG_HEIGHT)
 

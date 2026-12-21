@@ -11,16 +11,16 @@ body{width:100%;max-width:1140px;min-height:100vh;margin:0 auto;padding:max(18px
 [hidden]{display:none!important}
 /* shared-tabs */
 h2{margin:0 0 .85rem;font-size:1.15rem;letter-spacing:-.02em}
-button{min-height:44px;padding:.6rem .85rem;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--ink);font:inherit;font-weight:650;cursor:pointer;touch-action:manipulation}
+button{min-height:44px;padding:.6rem .85rem;border:1px solid var(--accent);border-radius:999px;background:var(--panel);color:var(--accent);font:inherit;font-weight:650;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.38;cursor:default}
-button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .panel{margin:1rem 0;padding:clamp(.85rem,3vw,1.4rem);background:var(--panel);border:1px solid var(--line);border-radius:1.2rem}
 .player-panel{background:linear-gradient(145deg,#2b2c30,var(--panel) 72%);box-shadow:0 12px 28px #0003}
 .now-playing{display:grid;grid-template-columns:clamp(7rem,25vw,12rem) minmax(0,1fr);gap:1.1rem;align-items:center}
-.art{position:relative;display:grid;place-items:center;aspect-ratio:1;border-radius:.9rem;background:var(--surface);color:var(--coral);font-size:clamp(2rem,8vw,4rem);font-weight:800;overflow:hidden}
-.now-playing .art{background:var(--gradient);color:var(--dark-ink);border:1px solid #ffffff35;box-shadow:inset 0 0 0 7px #fff2;font-size:clamp(1.45rem,5vw,3.5rem)}
+.art{position:relative;display:grid;place-items:center;aspect-ratio:1;border-radius:.9rem;background:var(--surface);color:var(--accent);font-size:clamp(2rem,8vw,4rem);font-weight:800;overflow:hidden}
+.now-playing .art{background:var(--accent);color:var(--dark-ink);border:1px solid #ffffff35;box-shadow:inset 0 0 0 7px #fff2;font-size:clamp(1.45rem,5vw,3.5rem)}
 .art img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.eyebrow{margin:0 0 .3rem;color:var(--coral);font-size:.875rem;font-weight:700}
+.eyebrow{margin:0 0 .3rem;color:var(--accent);font-size:.875rem;font-weight:700}
 .station-name{margin:0 0 .3rem;font-size:clamp(1.35rem,5vw,2rem);overflow-wrap:anywhere}
 .track{margin:.25rem 0;color:var(--ink);font-size:1.05rem;overflow-wrap:anywhere}
 .artist,.status{margin:.3rem 0;color:var(--muted);overflow-wrap:anywhere}
@@ -31,14 +31,14 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .pcm-badge{display:inline-flex;align-items:center;white-space:nowrap;font-variant-numeric:tabular-nums}
 .track-progress{display:grid;grid-template-columns:1fr 1fr;gap:.15rem .5rem;margin-top:1rem;color:var(--muted);font-size:.85rem;font-variant-numeric:tabular-nums}
 .track-progress[hidden]{display:none}
-#trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
+#trackPosition{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--accent)}
 #trackDuration{text-align:right}
 .controls{display:flex;align-items:center;gap:clamp(.85rem,4vw,2rem);margin-top:1.15rem}
 .transport{display:flex;justify-content:space-between;gap:clamp(.3rem,1.4vw,.65rem)}
-.transport button{display:grid;place-items:center;width:46px;height:46px;padding:0;border:0;border-radius:50%;background:var(--paper);color:var(--dark-ink);box-shadow:0 4px 10px #0005}
+.transport button{display:grid;place-items:center;width:46px;height:46px;padding:0;border:1px solid var(--accent);border-radius:50%;background:var(--panel);color:var(--accent);box-shadow:0 4px 10px #0005}
 .transport button:disabled{opacity:1;background:#35383b;color:#85878a;box-shadow:none}
-.transport #play:not(:disabled){background:var(--gradient);color:var(--dark-ink)}
-.transport #mute[aria-pressed="true"]:not(:disabled){background:var(--gradient)}
+.transport #play:not(:disabled){background:var(--accent);color:var(--dark-ink)}
+.transport #mute[aria-pressed="true"]:not(:disabled),.transport button:hover:not(:disabled){background:var(--accent);color:var(--dark-ink)}
 .transport-icon{position:relative;display:block;width:21px;height:21px}
 .transport-icon::before,.transport-icon::after{content:"";position:absolute}
 .icon-play::before{inset:2px 3px 2px 5px;background:currentColor;clip-path:polygon(0 0,100% 50%,0 100%)}
@@ -50,8 +50,7 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 .icon-volume::after{inset:3px 1px 3px auto;width:6px;border-right:2px solid currentColor;border-radius:50%}
 [aria-pressed="true"]>.icon-volume::after{inset:3px 1px 3px auto;width:2px;border:0;border-radius:0;background:currentColor;transform:rotate(-40deg)}
 .volume-control{flex:1;max-width:21rem;min-width:0;display:grid;grid-template-columns:1fr auto;align-content:center;column-gap:.5rem}
-.volume-control output{font-variant-numeric:tabular-nums}
-#volume{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--coral)}
+#volume{grid-column:1/-1;width:100%;margin:0;height:1.8rem;accent-color:var(--accent)}
 .station-grid{
   --row-height:clamp(7.5rem,21vw,10.5rem);
   --gap:clamp(.25rem,1.4vw,.8rem);
@@ -62,12 +61,13 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 }
 .station{display:grid;grid-template-rows:minmax(0,1fr) 2.6em;gap:.35rem;min-width:0;padding:.55rem;border:1px solid var(--line);border-radius:.8rem;background:var(--surface);color:var(--ink);text-align:left}
 .station:focus-visible{outline:2px solid var(--ink);outline-offset:-2px}
-.station.selected{border-color:var(--coral);background:#392b2e}
-.station:hover:not(:disabled),.file button:hover:not(:disabled),.toolbar button:hover:not(:disabled){border-color:var(--coral)}
+.station.selected{border-color:var(--accent);background:#19363c}
+.station:hover:not(:disabled){border-color:var(--accent)}
+button:not(.station):hover:not(:disabled),#sdUpload:not(:disabled){background:var(--accent);color:var(--dark-ink)}
 .station .art{height:100%;max-width:100%;justify-self:center;border-radius:.65rem;background:#36373a;font-size:clamp(1rem,4vw,2rem)}
-.station.selected .art{background:var(--gradient);color:var(--dark-ink)}
+.station.selected .art{background:var(--accent);color:var(--dark-ink)}
 .station .label{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;line-height:1.3;overflow-wrap:anywhere}
-#message,#sdStatus{margin:.75rem 0 0;color:var(--coral);overflow-wrap:anywhere}
+#message,#sdStatus{margin:.75rem 0 0;color:var(--accent);overflow-wrap:anywhere}
 #message:empty,#sdStatus:empty,.track:empty,.artist:empty,.eyebrow:empty{display:none}
 .directory-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:.65rem;margin-bottom:.75rem}
 .directory-header h2{margin:0}
@@ -77,13 +77,13 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 #sdPages:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:.4rem;flex-wrap:wrap}
 #sdFiles{display:grid;gap:.4rem;margin:.7rem 0 0;padding:0;list-style:none}
 .file{display:flex;align-items:center;justify-content:space-between;gap:.7rem;padding:.5rem .65rem;border:1px solid var(--line);border-radius:.7rem;background:var(--surface);min-width:0}
-.file::before{content:"";width:.75rem;height:.75rem;flex:none;border-radius:4px;background:var(--gradient)}
+.file::before{content:"";width:.75rem;height:.75rem;flex:none;border-radius:4px;background:var(--accent)}
 .file-name{flex:1;min-width:0;overflow-wrap:anywhere}
 .file-meta{display:block;color:var(--muted);font-size:.875rem}
 .file button{flex:none}
-.file.is-playing{border-color:var(--coral)}
-.file.is-playing [data-track-path]{opacity:1;color:var(--coral)}
-#sdFiles:hover .file.is-playing,#sdFiles:focus-within .file.is-playing{background:#472f34;border-color:var(--coral)}
+.file.is-playing{border-color:var(--accent)}
+.file.is-playing [data-track-path]{opacity:1;color:var(--accent)}
+#sdFiles:hover .file.is-playing,#sdFiles:focus-within .file.is-playing{background:#20434a;border-color:var(--accent)}
 .file-actions{display:flex;gap:.35rem;flex-wrap:wrap;justify-content:flex-end}
 .file-actions button{padding-inline:.55rem}
 #sdWriteHint{margin:.5rem 0;color:var(--muted);font-size:.875rem}
@@ -91,19 +91,19 @@ button:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
 #sdTransferStatus:empty{display:none}
 .sd-transfer{display:flex;align-items:center;gap:.75rem;margin:.7rem 0}
 .sd-transfer-details{display:grid;gap:.35rem;flex:1;min-width:0}
-.sd-transfer progress{display:block;width:100%;height:.55rem;appearance:none;border:0;border-radius:999px;overflow:hidden;background:var(--line);accent-color:var(--coral)}
+.sd-transfer progress{display:block;width:100%;height:.55rem;appearance:none;border:0;border-radius:999px;overflow:hidden;background:var(--line);accent-color:var(--accent)}
 .sd-transfer progress::-webkit-progress-bar{background:var(--line)}
-.sd-transfer progress::-webkit-progress-value{background:var(--gradient)}
-.sd-transfer progress::-moz-progress-bar{background:var(--gradient)}
+.sd-transfer progress::-webkit-progress-value{background:var(--accent)}
+.sd-transfer progress::-moz-progress-bar{background:var(--accent)}
 
 input[type=range]{appearance:none;-webkit-appearance:none;background:transparent;cursor:pointer}
 input[type=range]:disabled{opacity:.55;cursor:default}
-input[type=range]:focus-visible{outline:2px solid var(--coral);outline-offset:3px;border-radius:999px}
-input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:999px;background:linear-gradient(90deg,#ff4c62,#ff9a88) 0 0/var(--fill,0%) 100% no-repeat,#535559}
-input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:20px;height:20px;margin-top:-7px;border:4px solid var(--paper);border-radius:50%;background:#ff586c;box-shadow:0 2px 5px #0005}
+input[type=range]:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:999px}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:999px;background:linear-gradient(90deg,var(--accent),var(--accent)) 0 0/var(--fill,0%) 100% no-repeat,#535559}
+input[type=range]::-webkit-slider-thumb{appearance:none;-webkit-appearance:none;width:20px;height:20px;margin-top:-7px;border:4px solid var(--paper);border-radius:50%;background:var(--accent);box-shadow:0 2px 5px #0005}
 input[type=range]::-moz-range-track{height:6px;border-radius:999px;background:#535559}
-input[type=range]::-moz-range-progress{height:6px;border-radius:999px;background:var(--gradient)}
-input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(--paper);border-radius:50%;background:#ff586c}
+input[type=range]::-moz-range-progress{height:6px;border-radius:999px;background:var(--accent)}
+input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(--paper);border-radius:50%;background:var(--accent)}
 @media(min-width:850px){
  main{display:grid;grid-template-columns:minmax(19rem, .85fr) minmax(0, 1.35fr);gap:1.25rem;align-items:start}
  .panel{margin:0}
@@ -125,15 +125,16 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:4px solid var(
  .station-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
  .station{padding:.3rem;font-size:.875rem}
 }
-dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
+dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--accent);border-radius:1rem;background:var(--panel);color:var(--ink)}
 dialog.update-modal::backdrop{background:#000b}
 dialog.update-modal h2{margin-bottom:.75rem}
-dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
+dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--accent)}
 </style>
 </head>
 <body>
 <header class="page-header">
   <h1>ESP32 Web Radio</h1>
+  <time class="radio-clock" title="Radio local time"><span>--.--.----</span><strong>--:--:--</strong></time>
   <nav class="page-tabs" aria-label="Main navigation">
     <a id="radioTab" href="/">Radio</a>
     <a id="sdTab" href="/sd">SD Card</a>
@@ -141,6 +142,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
     <a id="diagnosticsTab" href="/diagnostics" hidden>Diagnostics</a>
   </nav>
 </header>
+<script>/* shared-clock */</script>
 <dialog id="firmwareUpdateModal" class="update-modal" aria-labelledby="firmwareModalTitle">
   <h2 id="firmwareModalTitle">Firmware update in progress</h2>
   <p id="firmwareModalMessage">Playback is stopped. Keep the radio powered on.</p>
@@ -176,7 +178,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
         <button id="mute" type="button" title="Mute" aria-label="Mute" aria-pressed="false" disabled><span class="transport-icon icon-volume" aria-hidden="true"></span></button>
       </div>
       <div class="volume-control">
-        <label for="volume">Volume</label><output id="volumeLevel" for="volume"></output>
+        <label for="volume">Volume</label>
         <input id="volume" type="range" min="0" step="1" disabled>
       </div>
     </div>
@@ -222,7 +224,6 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 const stationList=document.querySelector("#stations");
 const message=document.querySelector("#message");
 const volume=document.querySelector("#volume");
-const volumeLevel=document.querySelector("#volumeLevel");
 const trackProgress=document.querySelector("#trackProgress");
 const trackPosition=document.querySelector("#trackPosition");
 const trackElapsed=document.querySelector("#trackElapsed");
@@ -474,7 +475,7 @@ function updateSelection(){
   const artKey=playerState.sdPlayback
     ?(useSdArtwork?"sd:"+playerState.sdArtworkVersion:"sd-placeholder:"+name)
     :[station?.id,station?.iconVersion,name].join(":");
-  if(currentArt.dataset.key!==artKey&&playerState.deferArtwork){
+  if(currentArt.dataset.key!==artKey&&hasSelection&&playerState.deferArtwork){
     currentArt.textContent=initials(name);
     delete currentArt.dataset.key;
   }else if(currentArt.dataset.key!==artKey){
@@ -528,18 +529,21 @@ function updateSelection(){
   muteButton.setAttribute("aria-pressed",String(Boolean(playerState.muted)));
   muteButton.disabled=controlPending||!Number.isInteger(playerState.volumeMax);
   updateVolumeControl();
-  const playLabel=view==="sd"&&playerState.sdPlayback&&!playerState.sdPaused?"Pause":"Play";
+  const playLabel=playerState.sdPlayback&&!playerState.sdPaused?"Pause":"Play";
   playButton.title=playLabel;
   playButton.setAttribute("aria-label",playLabel);
   const playIcon=playButton.firstElementChild;
   playIcon.classList.toggle("icon-play",playLabel==="Play");
   playIcon.classList.toggle("icon-pause",playLabel==="Pause");
-  playButton.disabled=controlPending||(view==="sd"
-    ?!playerState.sdPlayback&&(!playerState.canStartPlayback||playerState.sdSelectionCleared||!sdStartTrack())
-    :!playerState.canStartPlayback||!stations.length);
-  stopButton.disabled=controlPending||!hasSelection||playerState.stopped;
-  previousButton.disabled=nextButton.disabled=controlPending||view!=="sd"||
-    !playerState.sdPlayback||playerState.sdNavigating;
+  playButton.disabled=controlPending||(!playerState.sdPlayback&&(!playerState.canStartPlayback||
+    (view==="sd"?playerState.sdSelectionCleared||!sdStartTrack():!stations.length)));
+  stopButton.disabled=controlPending||!(playerState.canStop??(hasSelection&&!playerState.stopped));
+  previousButton.disabled=nextButton.disabled=controlPending||!playerState.canNavigate;
+  for(const [button,direction] of [[previousButton,"Previous"],[nextButton,"Next"]]){
+    const label=direction+(playerState.sdPlayback?" track":" station");
+    button.title=label;
+    button.setAttribute("aria-label",label);
+  }
   updateSdRows();
   if(view==="radio"&&!initialSelectionApplied&&radioSelected){
     const selected=stationList.querySelector(".selected");
@@ -563,7 +567,6 @@ function updateVolumeControl(){
   if(volume.disabled||draggingVolume||volumeRequest)return;
   volume.max=playerState.volumeMax;
   volume.value=playerState.volume;
-  volumeLevel.value=volume.value+" / "+volume.max;
   paintRange(volume);
 }
 function changeVolume(value){
@@ -1061,21 +1064,25 @@ async function restoreSdUploadQueue(){
 }
 restoreSdUploadQueue();
 playButton.onclick=()=>{
-  if(view==="radio")sendControl({action:"play"});
-  else if(playerState.sdPlayback)sendControl({action:playerState.sdPaused?"resume":"pause"});
+  if(playerState.sdPlayback)sendControl({action:playerState.sdPaused?"resume":"pause"});
+  else if(view==="radio")sendControl({action:"play"});
   else playSdTrack(sdStartTrack());
 };
 stopButton.onclick=()=>sendControl({action:"stop"});
 muteButton.onclick=()=>sendControl({action:"mute",muted:!playerState.muted});
-previousButton.onclick=()=>sendControl({action:"previous",sdPlaybackId:playerState.sdPlaybackId});
-nextButton.onclick=()=>sendControl({action:"next",sdPlaybackId:playerState.sdPlaybackId});
+function navigatePlayback(direction){
+  sendControl(playerState.sdPlayback
+    ?{action:direction,sdPlaybackId:playerState.sdPlaybackId}
+    :{action:direction+"Station",stationId:playerState.stationId});
+}
+previousButton.onclick=()=>navigatePlayback("previous");
+nextButton.onclick=()=>navigatePlayback("next");
 volume.onpointerdown=()=>{draggingVolume=true;};
 window.addEventListener("pointerup",()=>{draggingVolume=false;});
 window.addEventListener("pointercancel",()=>{
   if(draggingVolume){draggingVolume=false;updateVolumeControl();}
 });
 volume.oninput=()=>{
-  volumeLevel.value=volume.value+" / "+volume.max;
   paintRange(volume);
 };
 volume.onchange=()=>changeVolume(Number(volume.value));

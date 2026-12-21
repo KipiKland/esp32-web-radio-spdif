@@ -118,6 +118,21 @@ setTimeout(async()=>{
    wrapped[0][0]=(-1000)>>>0;wrapped[1][0]=1000;
    accept({...frame(522),ms:1000,...page(2,2,43),history:wrapped});
    assert(samples.length===2&&samples[1].consumption===131.072,"millis rollover");
+   const originalTimeout=window.setTimeout;
+   window.setTimeout=(fn,ms)=>originalTimeout(fn,ms===5000?0:ms);
+   window.fetch=async url=>({ok:true,json:async()=>url.endsWith("?sample=42")
+     ?{elapsedUs:5000000,tasks:[["worker",-1,50000],["IDLE0",0,3000000]],omitted:1,
+       board:"H705 AMOLED",loop:[["drawClock()",5,1000,300],["display.present()",5000,1250000,50000]]}
+     :{sample:42}});
+   await $("measureTasks").onclick();
+   const report=$("taskResults").textContent;
+   const timings=$("loopResults").textContent;
+   assert(timings.includes("H705 AMOLED")&&timings.includes("25.00%")&&timings.includes("250.00")&&timings.indexOf("display.present")<timings.indexOf("drawClock"),"loop timings");
+   assert(report.includes("60.00%")&&report.includes("Any")&&report.indexOf("IDLE0")<report.indexOf("worker"),"task report");
+   window.fetch=async()=>({ok:false,json:async()=>({error:"Busy"})});
+   await $("measureTasks").onclick();
+   assert(!$("measureTasks").disabled&&!$("taskResults").textContent&&$("taskStatus").textContent==="Busy","task refusal");
+   window.setTimeout=originalTimeout;
    $("pause").click();suspend();window.fetch=async()=>({ok:false,status:403});await poll();
    assert(stopped&&!samples.length&&!events.length,"disabled");
    document.title=problem||"PASS "+innerWidth;
@@ -129,7 +144,7 @@ def main():
     chrome = (os.getenv("CHROME") or shutil.which("google-chrome") or
               shutil.which("chromium") or shutil.which("chrome") or
               r"C:\Program Files\Google\Chrome\Application\chrome.exe")
-    src = html.replace("<script>", "<script>"+mock+"</script>\n<script>")
+    src = html.replace("<script>", "<script>"+mock+"</script>\n<script>", 1)
     start = "refreshCharts();renderLog();poll();"
     src = src.replace(start, start+demo+tests)
     src = src.replace("document.title=problem||", "parent.document.title=problem||")

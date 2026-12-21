@@ -20,5 +20,7 @@ public:
 using Touch = TouchDrvCSTXXX;
 constexpr int WIDTH = 536, HEIGHT = 240;
 constexpr int TOUCH_SDA = 3, TOUCH_SCL = 2, TOUCH_IRQ = 21, TOUCH_RST = -1;
+// P6 pins 6 through 9, in header order.
+constexpr int PIN_SD_CS = 11, PIN_SD_MOSI = 12, PIN_SD_MISO = 13, PIN_SD_CLK = 14;
 constexpr uint8_t ROTATION = 1, BRIGHTNESS = 128;
 }

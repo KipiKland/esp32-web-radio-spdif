@@ -8,6 +8,7 @@
 #include <SD.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <lwip/sockets.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
 #include <esp_heap_caps.h>
@@ -56,7 +57,11 @@ constexpr char LATEST_RELEASE_API[] =
     "https://api.github.com/repos/KipiKland/esp32-web-radio-spdif/releases/latest";
 constexpr char RELEASE_ASSET_PREFIX[] =
     "https://github.com/KipiKland/esp32-web-radio-spdif/releases/download/";
+#ifdef H705_USB
+constexpr char RELEASE_ASSET_NAME[] = "firmware-h705-usb.bin";
+#else
 constexpr char RELEASE_ASSET_NAME[] = "firmware.bin";
+#endif
 constexpr uint32_t FIRMWARE_UPDATE_INTERVAL_MS = 60UL * 60UL * 1000UL;
 
 enum class FirmwareUpdateState : uint8_t {
@@ -125,7 +130,7 @@ const TimeZoneOption TIME_ZONE_OPTIONS[] = {
 };
 constexpr size_t TIME_ZONE_OPTION_COUNT =
     sizeof(TIME_ZONE_OPTIONS) / sizeof(TIME_ZONE_OPTIONS[0]);
-constexpr size_t NTP_SERVER_COUNT = 3;
+constexpr size_t NTP_SERVER_COUNT = 1;
 constexpr size_t NTP_SERVER_MAX_LENGTH = 253;
 using NtpServerName = char[NTP_SERVER_MAX_LENGTH + 1];
 // lwIP retains hostname pointers. Stage web edits separately from the active list.
@@ -236,9 +241,17 @@ constexpr char audioUnavailable[] = "USB test - audio disabled";
 board::Display display;
 constexpr char audioUnavailable[] = "I2S initialization failed";
 #endif
+// The LCD draws directly. The H705 presents its sprite on the next frame.
+inline void markDisplayDirty() {
+#ifdef H705_USB
+    display.invalidate();
+#endif
+}
 LGFX_Sprite mainTextSprite(&display);
 LGFX_Sprite wifiTopBarSprite(&display);
+#ifndef H705_USB
 board::Touch touch;
+#endif
 bool mainTextSpriteReady = false;
 bool wifiTopBarSpriteReady = false;
 
@@ -298,7 +311,6 @@ size_t requestedStationIndex = NO_STATION;
 int selectedStationIndex = -1;
 bool radioPlaybackStopped = false;
 bool radioPlaybackScreenPending = false;
-bool playerStopPending = false;
 RadioStartup radioStartup;
 uint32_t lastAudioInfoDraw = 0;
 uint32_t lastAudioBufferBarUpdate = 0;
@@ -366,9 +378,31 @@ const char* wifiProvisioningError = nullptr;
 uint32_t deviceHostnameRestartAt = 0;
 uint32_t maintenanceRestartAt = 0;
 bool wifiResetConfirmationVisible = false;
+bool restoreConfirmationVisible = false;
 bool restartConfirmationVisible = false;
 bool wifiResetFailed = false;
 bool firmwareInstallConfirmationVisible = false;
+#ifdef H705_USB
+bool updateDismissed = false;
+enum class UpdateLabel { Check, Checking, None, Available, Error };
+UpdateLabel drawnUpdateLabel = UpdateLabel::Check;
+UpdateLabel briefLabel = UpdateLabel::Check;
+uint32_t briefStarted = 0;
+
+void showBriefUpdateLabel(UpdateLabel label) {
+    briefLabel = label;
+    briefStarted = millis();
+}
+
+UpdateLabel updateButtonLabel(FirmwareUpdateState state) {
+    if (state == FirmwareUpdateState::Checking) return UpdateLabel::Checking;
+    if (briefLabel != UpdateLabel::Check && millis() - briefStarted < 2200)
+        return briefLabel;
+    if (state == FirmwareUpdateState::Available && !updateDismissed)
+        return UpdateLabel::Available;
+    return UpdateLabel::Check;
+}
+#endif
 char configuredWiFiSSID[33] = "";
 char configuredWiFiPassword[65] = "";
 char pendingWiFiSSID[33] = "";
@@ -503,15 +537,21 @@ constexpr int CONTENT_Y = HEADER_HEIGHT + 1;
 constexpr int MENU_CARD_X = board::amoled ? 7 : 16;
 constexpr int MENU_CARD_STRIDE = board::amoled ? 132 : 96;
 constexpr int MENU_CARD_Y = board::amoled ? 46 : 38;
-constexpr int SD_FOLDER_CARD_Y = 55;
-constexpr int MENU_CARD_SIZE = 82;
+constexpr int SD_FOLDER_CARD_Y = CONTENT_Y + 24;
 constexpr int RADIO_CARD_SIZE = board::amoled ? 126 : 92;
-constexpr int WIFI_RESET_BUTTON_X = board::amoled ? 18 : 12;
-constexpr int FIRMWARE_UPDATE_BUTTON_X = board::amoled ? 190 : 114;
-constexpr int RESTART_BUTTON_X = board::amoled ? 362 : 216;
-constexpr int WIFI_SETUP_BUTTON_Y = board::amoled ? 78 : 59;
-constexpr int SETTINGS_BUTTON_WIDTH = board::amoled ? 156 : 92;
-constexpr int SETTINGS_BUTTON_HEIGHT = board::amoled ? 96 : 69;
+constexpr int MENU_CARD_SIZE = board::amoled ? RADIO_CARD_SIZE : 82;
+static_assert(!board::amoled || SD_FOLDER_CARD_Y + MENU_CARD_SIZE + 49 <= board::UI_HEIGHT);
+constexpr int SETTINGS_CELL = board::UI_WIDTH / 4;
+constexpr int SETTINGS_INSET = 2;
+constexpr int SETTINGS_BUTTON_WIDTH = board::amoled ? SETTINGS_CELL - 2 * SETTINGS_INSET : 92;
+constexpr int SETTINGS_BUTTON_HEIGHT = board::amoled ? SETTINGS_BUTTON_WIDTH : 69;
+constexpr int FIRMWARE_UPDATE_BUTTON_X = board::amoled ? SETTINGS_INSET : 114;
+constexpr int RESTART_BUTTON_X = board::amoled ? SETTINGS_INSET + SETTINGS_CELL : 216;
+constexpr int WIFI_RESET_BUTTON_X = board::amoled ? SETTINGS_INSET + 2 * SETTINGS_CELL : 12;
+constexpr int RESTORE_BUTTON_X = SETTINGS_INSET + 3 * SETTINGS_CELL;
+constexpr int WIFI_SETUP_BUTTON_Y = board::amoled
+    ? CONTENT_Y + (board::UI_HEIGHT - CONTENT_Y - SETTINGS_BUTTON_HEIGHT) / 2 : 59;
+static_assert(!board::amoled || RESTORE_BUTTON_X + SETTINGS_BUTTON_WIDTH + SETTINGS_INSET == board::UI_WIDTH);
 constexpr uint16_t BROWSER_BACKGROUND = board::amoled ? 0x0000 : 0x2945;
 constexpr uint16_t BROWSER_PANEL = board::amoled ? 0x10E4 : 0x18E3;
 constexpr uint16_t BROWSER_BORDER = board::amoled ? 0x29E8 : 0x39E8;
@@ -523,14 +563,15 @@ struct Rect {
         return px >= x && px < x + w && py >= y && py < y + h;
     }
 };
-constexpr Rect panel = board::amoled ? Rect{24, 46, 488, 186} : Rect{28, 45, 264, 112};
-constexpr Rect cancel = board::amoled ? Rect{44, 147, 214, 66} : Rect{40, 106, 112, 38};
-constexpr Rect confirm = board::amoled ? Rect{278, 147, 214, 66} : Rect{168, 106, 112, 38};
+constexpr Rect panel = board::amoled ? Rect{24, 46, 488, 193} : Rect{28, 45, 264, 112};
+constexpr Rect cancel = board::amoled ? Rect{44, 175, 214, 55} : Rect{40, 106, 112, 38};
+constexpr Rect confirm = board::amoled ? Rect{278, 175, 214, 55} : Rect{168, 106, 112, 38};
 // Preserve the LCD's extra touch margins around its smaller buttons.
-constexpr Rect cancelHit = board::amoled ? cancel : Rect{34, 98, 124, 55};
-constexpr Rect confirmHit = board::amoled ? confirm : Rect{162, 98, 124, 55};
+constexpr Rect cancelHit = board::amoled ? Rect{38, 171, 226, 65} : Rect{34, 98, 124, 55};
+constexpr Rect confirmHit = board::amoled ? Rect{272, 171, 226, 65} : Rect{162, 98, 124, 55};
 static_assert(panel.x + panel.w <= board::UI_WIDTH && panel.y + panel.h <= board::UI_HEIGHT);
 static_assert(cancelHit.x + cancelHit.w <= confirmHit.x);
+static_assert(!board::amoled || SETTINGS_BUTTON_HEIGHT + WIFI_SETUP_BUTTON_Y <= board::UI_HEIGHT);
 static_assert(cancelHit.contains(cancel.x + cancel.w / 2, cancel.y + cancel.h / 2));
 static_assert(confirmHit.contains(confirm.x + confirm.w / 2, confirm.y + confirm.h / 2));
 }
@@ -542,14 +583,15 @@ constexpr size_t MENU_TILE_CACHE_SIZE = MENU_VISIBLE_STATIONS + 3;
 constexpr uint32_t MENU_MOTION_FRAME_MS = 25;
 constexpr int RADIO_ICON_SIZE = board::amoled ? 118 : 76;
 static_assert(RADIO_ICON_SIZE <= RADIO_CARD_SIZE && RADIO_CARD_SIZE <= MENU_CARD_STRIDE);
-static_assert(!board::amoled || MENU_CARD_Y + RADIO_CARD_SIZE + 50 <= board::UI_HEIGHT);
+static_assert(!board::amoled || MENU_TILE_HEIGHT >= RADIO_CARD_SIZE + 6 + 29 + 26);
 constexpr int MAIN_ICON_Y = board::amoled ? 40 : 33;
 constexpr int MAIN_ICON_SIZE = board::amoled ? 132 : 88;
 constexpr int MAIN_ICON_X = board::UI_WIDTH - MAIN_ICON_SIZE - 8;
 constexpr int TRANSPORT_Y = board::amoled ? 180 : 126;
-constexpr int TRANSPORT_BUTTON_WIDTH = board::amoled ? 92 : 56;
-constexpr int TRANSPORT_BUTTON_STRIDE = board::amoled ? 102 : 62;
-constexpr int TRANSPORT_LEFT = board::amoled ? 18 : 8;
+constexpr int TRANSPORT_BUTTON_WIDTH = board::amoled ? 100 : 56;
+constexpr int TRANSPORT_BUTTON_STRIDE = board::amoled ? 106 : 62;
+constexpr int TRANSPORT_LEFT = board::amoled ? 6 : 8;
+static_assert(TRANSPORT_ICON_WIDTH <= TRANSPORT_BUTTON_WIDTH);
 static_assert(TRANSPORT_LEFT + 4 * TRANSPORT_BUTTON_STRIDE + TRANSPORT_BUTTON_WIDTH <= board::UI_WIDTH);
 static_assert(TRANSPORT_ICON_HEIGHT <= board::UI_HEIGHT - TRANSPORT_Y);
 constexpr int VOLUME_TRACK_LEFT = 26;
@@ -561,7 +603,7 @@ constexpr int VOLUME_MUTE_TOUCH_LEFT = 224;
 bool volumePanelOpen = false;
 bool volumeDragging = false;
 constexpr int AUDIO_BUFFER_BAR_X = 10;
-constexpr int AUDIO_BUFFER_BAR_Y = 117;
+constexpr int AUDIO_BUFFER_BAR_Y = board::amoled ? 170 : 117;
 constexpr int AUDIO_BUFFER_BAR_WIDTH = 52;
 constexpr int AUDIO_BUFFER_BAR_HEIGHT = 4;
 constexpr uint16_t AUDIO_BUFFER_BAR_TRACK_COLOR = 0x422A;
@@ -620,30 +662,56 @@ uint32_t menuMotionLastAt = 0;
 bool menuMotionActive = false;
 bool menuSnapActive = false;
 
-constexpr uint32_t TOUCH_SCAN_MS = 40;
+constexpr uint32_t TOUCH_SCAN_MS = board::amoled ? 15 : 40;
+uint32_t touchScanIntervalMs() {
+    return board::amoled && currentScreen == SCREEN_WIFI_SETUP ? 10 : TOUCH_SCAN_MS;
+}
 constexpr uint32_t TOUCH_DEBOUNCE_MS = 450;
 
 #ifdef H705_USB
 // CST816T reports Home on every poll while held, with zero normal points.
 // Require a quiet startup and a stable release before another Home press.
 struct H705TouchGate {
-    uint8_t idleNeeded = 5;
+    static constexpr uint8_t releaseScans = (200 + TOUCH_SCAN_MS - 1) / TOUCH_SCAN_MS;
+    uint8_t idleNeeded = releaseScans;
+    unsigned presses = 0, invalid = 0;
+    int lastX = -1, lastY = -1;
+    bool down = false;
     unsigned homeSamples = 0, blocked = 0, toggles = 0, contacts = 0;
     bool accept(bool home, bool point) {
         // Only filter Home. Always forward screen contacts and releases.
         if (!home) {
+            if (point && !down) ++presses;
+            down = point;
             if (point) ++contacts;
             else if (idleNeeded) --idleNeeded;
             return true;
         }
         ++homeSamples;
         const bool armed = idleNeeded == 0;
-        idleNeeded = 5;
+        idleNeeded = releaseScans;
         if (!armed) ++blocked;
         return armed;
     }
 };
 H705TouchGate touchGate;
+
+// One action per physical contact, including across dialog redraws.
+struct SettingsTap {
+    bool down = false;
+    uint8_t released = 0;
+    bool pressed(bool contact) {
+        if (!contact) {
+            if (down && ++released >= 5) down = false;
+            return false;
+        }
+        released = 0;
+        const bool first = !down;
+        down = true;
+        return first;
+    }
+};
+SettingsTap settingsTap;
 #endif
 
 // Callback du bouton tactile Home
@@ -737,6 +805,7 @@ bool sdNoticeVisible = false;
 const char* sdNotice = SD_RATE_ERROR;
 
 void drawTopBar() {
+    markDisplayDirty();
     constexpr int WIFI_BARS_X = board::UI_WIDTH - (board::amoled ? 46 : 30);
     constexpr int WIFI_BAR_WIDTH = board::amoled ? 6 : 4;
     constexpr int WIFI_BAR_STRIDE = board::amoled ? 8 : 6;
@@ -880,6 +949,7 @@ void showStatus(const char* message,
 
     if (currentScreen != SCREEN_MAIN || volumePanelOpen) return;
 
+    markDisplayDirty();
     constexpr int statusWidth = MAIN_TEXT_WIDTH;
     display.fillRect(MAIN_TEXT_X, board::amoled ? 111 : 69, statusWidth, MAIN_TEXT_HEIGHT, TFT_BLACK);
     display.setTextColor(color, TFT_BLACK);
@@ -967,7 +1037,9 @@ void finishSdPlayback(const char* status, bool redraw = true) {
     else if (redraw && currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
 }
 
-void requestPlayerStop() {
+void stopPlayback() {
+    cancelSdNavigation();
+    volumePanelOpen = volumeDragging = false;
     selectedStationIndex = -1;
     radioPlaybackScreenPending = false;
     if (!sdPlaybackActive && audioInitialized) {
@@ -980,12 +1052,6 @@ void requestPlayerStop() {
         sdPlaybackName[0] = '\0';
     }
     finishSdPlayback("Playback stopped", false);
-    playerStopPending = true;
-}
-
-void completePlayerStop() {
-    if (!playerStopPending) return;
-    playerStopPending = false;
     if (audioInitialized && mainShowsSd) stopPlayerAudio();
     portENTER_CRITICAL(&audioInfoMux);
     pendingStationNameUpdate = false;
@@ -993,6 +1059,7 @@ void completePlayerStop() {
     portEXIT_CRITICAL(&audioInfoMux);
     if (currentScreen == SCREEN_MAIN) drawMainScreen();
     else if (currentScreen == SCREEN_SD_BROWSER) drawSdBrowserScreen();
+    else if (currentScreen == SCREEN_MENU) drawMenuCarousel();
 }
 
 void onAudioInfo(Audio::msg_t message) {
@@ -1099,6 +1166,7 @@ void updateAudioMetadata() {
 
 void clearAudioBufferBar(bool forceRedraw) {
     if (audioBufferBarVisible || forceRedraw) {
+        markDisplayDirty();
         display.fillRect(
             AUDIO_BUFFER_BAR_X, AUDIO_BUFFER_BAR_Y,
             AUDIO_BUFFER_BAR_WIDTH, AUDIO_BUFFER_BAR_HEIGHT,
@@ -1164,6 +1232,7 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
         return;
     }
 
+    markDisplayDirty();
     display.fillRect(
         AUDIO_BUFFER_BAR_X, AUDIO_BUFFER_BAR_Y,
         AUDIO_BUFFER_BAR_WIDTH, AUDIO_BUFFER_BAR_HEIGHT,
@@ -1181,6 +1250,8 @@ void updateAudioBufferBar(uint32_t now, bool forceRedraw = false) {
 
 constexpr int AUDIO_BADGE_X = 10;
 constexpr int AUDIO_BADGE_Y = board::amoled ? 143 : 89;
+static_assert(AUDIO_BADGE_Y + AUDIO_BADGE_HEIGHT <= AUDIO_BUFFER_BAR_Y);
+static_assert(AUDIO_BUFFER_BAR_Y + AUDIO_BUFFER_BAR_HEIGHT <= TRANSPORT_Y);
 constexpr int AUDIO_BADGE_GAP = 3;
 static_assert(AUDIO_BADGE_X + 3 * AUDIO_BADGE_WIDTH + 2 * AUDIO_BADGE_GAP <= MAIN_ICON_X,
               "Audio badges must fit beside the station artwork");
@@ -1218,8 +1289,22 @@ bool sdSelectionCleared() {
     return mainShowsSd && !sdPlaybackPath[0];
 }
 
+// Keep requestedStationIndex as a replay target, separate from visible selection.
+bool stationUnavailable() {
+    return !mainShowsSd && radioPlaybackStopped && !strcmp(radioStatus, "Station unavailable");
+}
+
+size_t visibleStationIndex() {
+    return !mainShowsSd && !sdPlaybackActive && (!radioPlaybackStopped || stationUnavailable()) &&
+           requestedStationIndex < radioStationCount ? requestedStationIndex : NO_STATION;
+}
+
+bool canStopPlayback() {
+    return sdPlaybackActive || (!radioPlaybackStopped && visibleStationIndex() != NO_STATION);
+}
+
 void drawAudioInfo() {
-    if (sdSelectionCleared()) return;
+    if (radioPlaybackStopped || sdSelectionCleared()) return;
     constexpr uint16_t BITRATES[] = {32, 64, 128, 160, 192, 224, 320};
     if ((!codecBadgeLocked || sdPlaybackActive) &&
         (selectedStationIndex >= 0 || sdPlaybackActive)) {
@@ -1307,6 +1392,7 @@ void drawAudioInfo() {
     }
 
     if (currentScreen != SCREEN_MAIN || volumePanelOpen || !codecBadgeDirty) return;
+    markDisplayDirty();
 
     display.fillRect(10, AUDIO_BADGE_Y, MAIN_ICON_X - 10, AUDIO_BADGE_HEIGHT, TFT_BLACK);
     if (const auto* icon = codecIcons[static_cast<size_t>(codecBadgeIcon)]) {
@@ -1366,6 +1452,7 @@ void drawMarqueeLine(MarqueeLine& line, const char* text, int y,
     }
 
     if (!forceRedraw) return;
+    markDisplayDirty();
 
     LGFX_Sprite* target = mainTextSpriteReady ? &mainTextSprite : nullptr;
     if (target) {
@@ -1409,7 +1496,7 @@ bool radioIsPlaying() {
 }
 
 const char* mainStationName() {
-    if (sdSelectionCleared()) return "No track selected";
+    if (!sdPlaybackActive && visibleStationIndex() == NO_STATION) return "No station or track selected";
     if (mainShowsSd) return trackTitle[0] ? trackTitle : sdPlaybackName;
     if (streamStationName[0]) return streamStationName;
     if (requestedStationIndex < radioStationCount) {
@@ -1419,8 +1506,7 @@ const char* mainStationName() {
 }
 
 void formatTrackCredit(char (&credit)[sizeof(artistMarquee.text)]) {
-    const char* artist = trackArtist[0] || sdPlaybackActive || sdSelectionCleared()
-        ? trackArtist : "Unknown";
+    const char* artist = trackArtist;
     const char* album = sdPlaybackActive ? trackAlbum : "";
     snprintf(credit, sizeof(credit), "%s%s%s", artist, *artist && *album ? " - " : "", album);
 }
@@ -1441,7 +1527,6 @@ void updateMainTextMarquees(uint32_t now) {
 }
 
 bool playerCanStart() {
-    if (playerStopPending) return false;
     if (!sdPlaybackActive && requestedStationIndex < radioStationCount) return radioPlaybackStopped;
     return !playbackState.running;
 }
@@ -1450,46 +1535,64 @@ bool mainPlayerCanStart() {
     return playerCanStart() && (mainShowsSd ? !sdSelectionCleared() : radioStationCount > 0);
 }
 
+bool canNavigatePlayback() {
+    return sdPlaybackActive ? !sdNavigationPending() : !mainShowsSd && radioStationCount > 1;
+}
+
+void navigatePlayback(int direction) {
+    if (!canNavigatePlayback()) return;
+    if (sdPlaybackActive) {
+        requestAdjacentSdTrack(direction);
+        return;
+    }
+    const size_t current = requestedStationIndex < radioStationCount ? requestedStationIndex : 0;
+    selectRadio((current + radioStationCount + direction) % radioStationCount);
+}
+
 void drawTransportIcon(int index, const lgfx::rgb565_t* icon) {
+    markDisplayDirty();
     const int x = TRANSPORT_LEFT + index * TRANSPORT_BUTTON_STRIDE;
-    if (board::amoled) display.drawRoundRect(x, TRANSPORT_Y, TRANSPORT_BUTTON_WIDTH,
-        board::UI_HEIGHT - TRANSPORT_Y - 4, 12, BROWSER_BORDER);
     display.pushImage(x + (TRANSPORT_BUTTON_WIDTH - TRANSPORT_ICON_WIDTH) / 2,
                       TRANSPORT_Y + (board::UI_HEIGHT - TRANSPORT_Y - TRANSPORT_ICON_HEIGHT) / 2,
                       TRANSPORT_ICON_WIDTH, TRANSPORT_ICON_HEIGHT, icon);
 }
 
-void updateTransportPlayButton(bool force = false) {
+// Compare icon pointers so the idle loop never redraws unchanged buttons.
+void updateTransportIcons(bool force = false) {
     if (currentScreen != SCREEN_MAIN) return;
-    const lgfx::rgb565_t* icon = sdPlaybackActive && !sdPaused ? TRANSPORT_PAUSE :
-        (sdPaused || mainPlayerCanStart()) ? TRANSPORT_PLAY : TRANSPORT_PLAY_DISABLED;
-    static const lgfx::rgb565_t* lastIcon = nullptr;
-    if (!force && icon == lastIcon) return;
-    drawTransportIcon(1, icon);
-    lastIcon = icon;
+    const bool navigate = canNavigatePlayback();
+    const lgfx::rgb565_t* icons[] = {
+        navigate ? TRANSPORT_PREVIOUS : TRANSPORT_PREVIOUS_DISABLED,
+        sdPlaybackActive && !sdPaused ? TRANSPORT_PAUSE :
+            (sdPaused || mainPlayerCanStart()) ? TRANSPORT_PLAY : TRANSPORT_PLAY_DISABLED,
+        canStopPlayback() ? TRANSPORT_STOP : TRANSPORT_STOP_DISABLED,
+        navigate ? TRANSPORT_NEXT : TRANSPORT_NEXT_DISABLED,
+        playbackState.muted ? TRANSPORT_MUTE : TRANSPORT_VOLUME
+    };
+    static const lgfx::rgb565_t* last[5] = {};
+    bool writing = false;
+    for (int i = 0; i < 5; ++i) {
+        if (!force && last[i] == icons[i]) continue;
+        if (!writing) display.startWrite();
+        writing = true;
+        drawTransportIcon(i, icons[i]);
+        last[i] = icons[i];
+    }
+    if (writing) display.endWrite();
 }
 
 void drawTransport() {
-    if (currentScreen != SCREEN_MAIN) return;
-    display.startWrite();
-    drawTransportIcon(0, TRANSPORT_PREVIOUS);
-    updateTransportPlayButton(true);
-    drawTransportIcon(2, TRANSPORT_STOP);
-    drawTransportIcon(3, TRANSPORT_NEXT);
-    drawTransportIcon(4, playbackState.muted ? TRANSPORT_MUTE : TRANSPORT_VOLUME);
-    display.endWrite();
+    updateTransportIcons(true);
 }
 
 void drawVolumeLevel() {
     if (currentScreen != SCREEN_MAIN || !volumePanelOpen) return;
+    markDisplayDirty();
     const int level = playbackState.volume;
     const int limit = max(1, static_cast<int>(playbackState.volumeSteps));
     const int knobX = VOLUME_TRACK_LEFT + level * (VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT) / limit;
-    char label[16];
-    snprintf(label, sizeof(label), "%d / %d", level, limit);
     display.fillRect(12, 57, VOLUME_MUTE_TOUCH_LEFT - 12, 59, TFT_BLACK);
     display.setTextColor(TFT_WHITE, TFT_BLACK);
-    display.drawString(label, VOLUME_TRACK_LEFT, 57);
     display.fillRoundRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 4,
                           VOLUME_TRACK_RIGHT - VOLUME_TRACK_LEFT + 1, 8, 4, TFT_DARKGREY);
     display.fillRect(VOLUME_TRACK_LEFT, VOLUME_TRACK_Y - 4,
@@ -1522,12 +1625,13 @@ void updateSdProgress(bool force = false) {
     static int lastFilled = -1;
     if (!force && filled == lastFilled) return;
     lastFilled = filled;
+    markDisplayDirty();
     display.fillRect(MAIN_TEXT_X, AUDIO_BUFFER_BAR_Y, width, 4, TFT_DARKGREY);
     if (filled) display.fillRect(MAIN_TEXT_X, AUDIO_BUFFER_BAR_Y, filled, 4, BROWSER_CORAL);
 }
 
 bool canWriteStationFlash() {
-    return !playbackState.running && !sdPlaybackActive && !playerStopPending &&
+    return !playbackState.running && !sdPlaybackActive &&
            (radioPlaybackStopped || requestedStationIndex >= radioStationCount);
 }
 
@@ -1550,6 +1654,7 @@ void setPlayerVolume(uint8_t level) {
 }
 
 void drawMainScreen() {
+    markDisplayDirty();
 
     setScreenMode(SCREEN_MAIN);
 
@@ -1574,11 +1679,19 @@ void drawMainScreen() {
                               8, BROWSER_PANEL);
         display.drawRoundRect(MAIN_ICON_X, MAIN_ICON_Y, MAIN_ICON_SIZE, MAIN_ICON_SIZE,
                               8, BROWSER_BORDER);
-        if (sdPlaybackActive || (!mainShowsSd && requestedStationIndex < radioStationCount)) {
+        if (sdPlaybackActive || visibleStationIndex() != NO_STATION) {
             const RadioStation* station = sdPlaybackActive ? nullptr : &radioStations[requestedStationIndex];
             char initials[3];
             getStationInitials(station ? station->name : sdPlaybackName, initials);
             drawPlaybackArtwork(station, initials);
+        } else {
+            // Empty artwork uses the same music-note placeholder as the web player.
+            constexpr int unit = MAIN_ICON_SIZE / 10;
+            constexpr int stem = MAIN_ICON_X + 6 * unit;
+            constexpr int top = MAIN_ICON_Y + 2 * unit;
+            display.fillRect(stem, top, unit / 2, 5 * unit, BROWSER_CORAL);
+            display.fillRect(stem, top, 2 * unit, unit, BROWSER_CORAL);
+            display.fillCircle(stem - unit / 2, top + 5 * unit, unit, BROWSER_CORAL);
         }
         drawAudioInfo();
         updateSdProgress(true);
@@ -2534,6 +2647,9 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
         }
     }
 
+    snprintf(version, versionCapacity, "%s", tag);
+    memcpy(releaseDate, publishedAt, 10);
+    releaseDate[10] = '\0';
     const char* binaryUrl = nullptr;
     for (JsonObjectConst asset : document["assets"].as<JsonArrayConst>()) {
         if (strcmp(asset["name"] | "", RELEASE_ASSET_NAME) == 0) {
@@ -2541,6 +2657,12 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
             break;
         }
     }
+#ifdef H705_USB
+    if (!binaryUrl) {
+        assetUrl[0] = 0;
+        return true; // LCD-only release
+    }
+#endif
     if (!binaryUrl || !binaryUrl[0]) {
         snprintf(error, errorCapacity,
                  "Latest release does not include %s", RELEASE_ASSET_NAME);
@@ -2559,9 +2681,6 @@ bool getLatestFirmwareRelease(char* version, size_t versionCapacity,
         return false;
     }
 
-    snprintf(version, versionCapacity, "%s", tag);
-    memcpy(releaseDate, publishedAt, 10);
-    releaseDate[10] = '\0';
     snprintf(assetUrl, assetUrlCapacity, "%s", binaryUrl);
     return true;
 }
@@ -2592,12 +2711,14 @@ TaskHandle_t prepareUpdateWorker(UpdateOperation operation, bool& memoryLimited)
     return worker;
 }
 
+bool deferBackgroundWork();
+
 bool queueFirmwareUpdateCheck(bool& memoryLimited) {
-#ifdef H705_USB
-    // Published releases currently target the LCD only.
     memoryLimited = false;
-    return false;
-#endif
+    if (deferBackgroundWork()) {
+        memoryLimited = true;
+        return false;
+    }
     struct tm timeInfo;
     if (!WiFi.isConnected() || !readLocalClock(timeInfo)) return false;
     const auto state = getFirmwareUpdateSnapshot().state;
@@ -2615,6 +2736,11 @@ bool queueFirmwareUpdateCheck(bool& memoryLimited) {
     firmwareAssetUrl[0] = '\0';
     portEXIT_CRITICAL(&firmwareUpdateMux);
 
+#ifdef H705_USB
+    updateDismissed = false;
+    briefLabel = UpdateLabel::Check;
+    firmwareInstallConfirmationVisible = false;
+#endif
     lastFirmwareUpdateCheck = millis();
     firmwareInitialCheckPending = false;
     xTaskNotify(worker, uint32_t(UpdateOperation::Check), eSetValueWithOverwrite);
@@ -2622,11 +2748,6 @@ bool queueFirmwareUpdateCheck(bool& memoryLimited) {
 }
 
 bool queueFirmwareUpdateInstall(bool& memoryLimited) {
-#ifdef H705_USB
-    // Published releases currently target the LCD only.
-    memoryLimited = false;
-    return false;
-#endif
     if (sdJobPending || !WiFi.isConnected() ||
         getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Available ||
         !firmwareAssetUrl[0]) return false;
@@ -2680,6 +2801,11 @@ void checkForFirmwareUpdate() {
         return;
     }
 
+    if (!assetUrl[0]) {
+        setFirmwareUpdateResult(FirmwareUpdateState::UpToDate, version, releaseDate,
+                                nullptr, "No compatible H705 USB update in this release");
+        return;
+    }
     setFirmwareUpdateResult(FirmwareUpdateState::Available, version,
                             releaseDate, assetUrl,
                             "A firmware update is available");
@@ -3574,7 +3700,7 @@ void requestAdjacentSdTrack(int direction) {
 }
 
 void updateSdNavigation(uint32_t now) {
-    if (!sdPlaybackActive || playerStopPending) {
+    if (!sdPlaybackActive) {
         if (sdNavigation.direction) cancelSdNavigation();
         return;
     }
@@ -3896,23 +4022,15 @@ void sendPlayerState() {
     JsonDocument document;
     const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
     document["stationListVersion"] = stationListVersion;
-    document["stationId"] =
-        !sdPlaybackActive && requestedStationIndex < radioStationCount
-            ? radioStations[requestedStationIndex].id
-            : 0U;
+    const size_t station = visibleStationIndex();
+    document["stationId"] = station != NO_STATION ? radioStations[station].id : 0U;
     document["stationName"] = mainStationName();
-    if (!sdPlaybackActive && requestedStationIndex < radioStationCount &&
-        radioStations[requestedStationIndex].iconExtension) {
-        document["stationIconVersion"] = radioStations[requestedStationIndex].iconVersion;
-    }
+    if (station != NO_STATION && radioStations[station].iconExtension)
+        document["stationIconVersion"] = radioStations[station].iconVersion;
     document["artist"] = trackArtist;
     document["album"] = sdPlaybackActive ? trackAlbum : "";
     document["title"] = trackTitle;
-#ifdef H705_USB
-    document["status"] = "USB test - audio and SD disabled";
-#else
     document["status"] = sdPaused ? "Paused" : radioStatus;
-#endif
     if (sdNoticeVisible) document["playbackNotice"] = sdNotice;
     document["codec"] = codecBadgeText;
     const auto* codecIcon = codecIcons[static_cast<size_t>(codecBadgeIcon)];
@@ -3938,6 +4056,8 @@ void sendPlayerState() {
     document["sdNavigating"] = sdNavigationPending();
     document["sdSelectionCleared"] = sdSelectionCleared();
     document["canStartPlayback"] = playerCanStart();
+    document["canNavigate"] = canNavigatePlayback();
+    document["canStop"] = canStopPlayback();
     document["sdWriteAvailable"] = canWriteSdCard();
     document["stationWriteAvailable"] = !stationImportPending && canWriteStationFlash() &&
         update.state != FirmwareUpdateState::Installing;
@@ -3961,7 +4081,7 @@ void sendPlayerState() {
         sdPlaybackActive && bool(sdArtwork);
     document["sdArtworkVersion"] = sdArtworkVersion;
     document["stopped"] = radioPlaybackStopped;
-    if (radioPlaybackStopped && !mainShowsSd && !strcmp(radioStatus, "Station unavailable"))
+    if (stationUnavailable())
         document["stationUnavailable"] = true;
     document["muted"] = playbackState.muted;
     document["volume"] = playbackState.volume;
@@ -4009,6 +4129,7 @@ void handlePlayerControl() {
     }
 
     const char* action = document["action"];
+    const bool changeStation = !strcmp(action, "previousStation") || !strcmp(action, "nextStation");
     const bool trackCommand = !strcmp(action, "pause") || !strcmp(action, "resume") ||
         !strcmp(action, "seek") || !strcmp(action, "next") || !strcmp(action, "previous") ||
         (!strcmp(action, "stop") && (sdPlaybackActive || document["sdPlaybackId"].is<uint32_t>()));
@@ -4040,14 +4161,22 @@ void handlePlayerControl() {
         }
         radioPlaybackStopped = false;
         selectRadio(stationIndex);
+    } else if (changeStation) {
+        if (!canNavigatePlayback() || sdPlaybackActive || !document["stationId"].is<uint32_t>() ||
+            document["stationId"].as<uint32_t>() !=
+            (visibleStationIndex() == NO_STATION ? 0U : radioStations[visibleStationIndex()].id)) {
+            sendJsonError(409, "The radio selection has changed");
+            return;
+        }
+        navigatePlayback(!strcmp(action, "nextStation") ? 1 : -1);
     } else if (strcmp(action, "previous") == 0 || strcmp(action, "next") == 0) {
         if (!sdPlaybackActive || document["sdPlaybackId"].as<uint32_t>() != sdPlaybackId) {
             sendJsonError(409, "The SD track has changed");
             return;
         }
-        requestAdjacentSdTrack(strcmp(action, "next") == 0 ? 1 : -1);
+        navigatePlayback(strcmp(action, "next") == 0 ? 1 : -1);
     } else if (strcmp(action, "stop") == 0) {
-        requestPlayerStop();
+        if (canStopPlayback()) stopPlayback();
     } else if (strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0) {
         if (!setSdPaused(strcmp(action, "pause") == 0)) {
             sendJsonError(409, "No SD track is ready");
@@ -4780,15 +4909,7 @@ void updateNetworkClock(bool settingsChanged = false) {
     }
     if (networkClockActive && !settingsChanged) return;
 
-    const char* servers[NTP_SERVER_COUNT] = {};
-    size_t count = 0;
-    if (ntpServers) {
-        for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
-            if (ntpServers[i][0]) servers[count++] = ntpServers[i];
-        }
-    }
-    if (!count) servers[0] = "pool.ntp.org";
-    configTzTime(getConfiguredTimeZone(), servers[0], servers[1], servers[2]);
+    configTzTime(getConfiguredTimeZone(), ntpServers && ntpServers[0][0] ? ntpServers[0] : "pool.ntp.org");
     activeNtpServers = ntpServers;
     networkClockActive = true;
 }
@@ -4804,9 +4925,6 @@ void loadTimeSettings() {
     }
     ntpServers = ntpServerLists[0];
     snprintf(ntpServers[0], sizeof(ntpServers[0]), "%s", "pool.ntp.org");
-    ntpServers[1][0] = '\0';
-    ntpServers[2][0] = '\0';
-    snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s", TZ_INFO);
 
     Preferences preferences;
     if (!preferences.begin("radio-time", true)) {
@@ -4825,29 +4943,19 @@ void loadTimeSettings() {
 
     JsonArrayConst servers = document["servers"].as<JsonArrayConst>();
     const char* timeZone = document["timezone"] | "";
-    if (servers.size() != NTP_SERVER_COUNT ||
+    if ((servers.size() != 1 && servers.size() != 3) ||
         !findTimeZoneOption(timeZone)) {
         recordSerialDiagnostic("[NTP] Saved time settings are invalid; using defaults");
         return;
     }
 
-    char loadedServers[NTP_SERVER_COUNT][NTP_SERVER_MAX_LENGTH + 1] = {};
-    bool hasServer = false;
-    for (size_t i = 0; i < NTP_SERVER_COUNT; ++i) {
-        const char* server = servers[i] | "";
-        if (!isValidNtpServer(server)) {
-            recordSerialDiagnostic("[NTP] Saved NTP server is invalid; using defaults");
-            return;
-        }
-        if (server[0]) hasServer = true;
-        snprintf(loadedServers[i], sizeof(loadedServers[i]), "%s", server);
+    // Older devices stored three entries, sometimes with a blank first field.
+    for (JsonVariantConst entry : servers) {
+        const char* server = entry | "";
+        if (!server[0] || !isValidNtpServer(server)) continue;
+        strlcpy(ntpServers[0], server, sizeof(ntpServers[0]));
+        break;
     }
-    if (!hasServer) {
-        recordSerialDiagnostic("[NTP] No saved NTP servers; using defaults");
-        return;
-    }
-
-    memcpy(ntpServers, loadedServers, sizeof(loadedServers));
     snprintf(configuredTimeZone, sizeof(configuredTimeZone), "%s", timeZone);
 }
 
@@ -5208,6 +5316,15 @@ void preloadTimeSettings() {
     }
 }
 
+// Send wall time in the radio's selected timezone, independent of the browser.
+void sendRadioClock() {
+    struct tm local;
+    char stamp[20] = {};
+    if (readLocalClock(local)) strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &local);
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    radioWebServer.send(200, "text/plain", stamp);
+}
+
 void sendTimeSettings() {
     if (preloadedTimeSettings.isEmpty()) preloadTimeSettings();
     if (preloadedTimeSettings.isEmpty()) {
@@ -5215,6 +5332,109 @@ void sendTimeSettings() {
         return;
     }
     radioWebServer.send(200, "application/json", preloadedTimeSettings);
+}
+
+// Probe the draft server independently. Never change the configured SNTP
+// peer or system clock, even if the browser disconnects during the test.
+struct TimeProbe {
+    NtpServerName server = {};
+    uint32_t id = 0;
+    time_t utc = 0;
+    const char* error = nullptr;
+    std::atomic<bool> running{false};
+};
+TimeProbe timeProbe;
+
+const char* queryTimeServer() {
+    IPAddress address;
+    if (!WiFi.hostByName(timeProbe.server, address) || address == IPAddress())
+        return "Cannot resolve the NTP server";
+    sockaddr_in peer = {};
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(123);
+    peer.sin_addr.s_addr = uint32_t(address);
+    const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) return "No UDP socket available";
+    timeval timeout = {6, 0};
+    uint8_t request[48] = {0x23}; // NTPv4 client
+    uint8_t reply[48] = {};
+    // The server echoes this transmit field in its originate timestamp.
+    esp_fill_random(request + 40, 8);
+    const bool sent = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+        connect(fd, reinterpret_cast<sockaddr*>(&peer), sizeof(peer)) == 0 &&
+        send(fd, request, sizeof(request), 0) == sizeof(request);
+    const int received = sent ? recv(fd, reply, sizeof(reply), 0) : -1;
+    close(fd);
+    if (!sent) return "Could not send the NTP request";
+    if (received < 0) return "No NTP reply. Check the server and network";
+    if (received < 48 || (reply[0] & 7) != 4 || (reply[0] >> 6) == 3 ||
+        !reply[1] || reply[1] > 15 || memcmp(reply + 24, request + 40, 8))
+        return "Invalid or unsynchronized NTP reply";
+    uint32_t seconds;
+    memcpy(&seconds, reply + 40, sizeof(seconds));
+    if (!seconds) return "Missing NTP timestamp";
+    timeProbe.utc = uint32_t(ntohl(seconds) - 2208988800UL);
+    return nullptr;
+}
+
+void timeProbeWorker(void*) {
+    timeProbe.error = queryTimeServer();
+    timeProbe.running.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+void sendTimeTest() {
+    if (!timeProbe.id || (radioWebServer.method() == HTTP_GET &&
+        radioWebServer.arg("id") != String(timeProbe.id))) {
+        sendJsonError(409, "Test expired. Please try again.");
+        return;
+    }
+    JsonDocument result;
+    result["id"] = timeProbe.id;
+    result["server"] = timeProbe.server;
+    const bool pending = timeProbe.running.load(std::memory_order_acquire);
+    result["pending"] = pending;
+    if (!pending) {
+        if (timeProbe.error) result["error"] = timeProbe.error;
+        else result["time"] = timeProbe.utc;
+    }
+    String body;
+    serializeJson(result, body);
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    radioWebServer.send(200, "application/json", body);
+}
+
+void startTimeTest() {
+    if (rejectDuringFirmwareInstall()) return;
+    if (wifiAPActive || !WiFi.isConnected()) {
+        sendJsonError(409, "Connect the radio to Wi-Fi first");
+        return;
+    }
+    if (timeProbe.running.load() || deferBackgroundWork() ||
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 32768) {
+        sendJsonError(503, "Radio busy. Try again shortly.");
+        return;
+    }
+    JsonDocument request;
+    if (deserializeJson(request, radioWebServer.arg("plain"))) {
+        sendJsonError(400, "Expected an NTP server");
+        return;
+    }
+    const char* server = request["server"] | "";
+    if (!*server || !isValidNtpServer(server)) {
+        sendJsonError(400, "Enter a valid hostname or IPv4 address");
+        return;
+    }
+    strlcpy(timeProbe.server, server, sizeof(timeProbe.server));
+    ++timeProbe.id;
+    timeProbe.running.store(true);
+    if (xTaskCreatePinnedToCore(timeProbeWorker, "ntpTest", 4096, nullptr, 1, nullptr, 0) != pdPASS) {
+        timeProbe.error = "Cannot start the NTP test";
+        timeProbe.running.store(false);
+        sendJsonError(503, timeProbe.error);
+        return;
+    }
+    sendTimeTest();
 }
 
 void handleSaveTimeSettings() {
@@ -5238,7 +5458,7 @@ void handleSaveTimeSettings() {
 
     JsonArrayConst servers = document["servers"].as<JsonArrayConst>();
     if (servers.isNull() || servers.size() != NTP_SERVER_COUNT) {
-        sendJsonError(400, "Exactly three NTP server fields are required");
+        sendJsonError(400, "One NTP server is required");
         return;
     }
 
@@ -5257,7 +5477,7 @@ void handleSaveTimeSettings() {
                  server);
     }
     if (!hasServer) {
-        sendJsonError(400, "At least one NTP server is required");
+        sendJsonError(400, "An NTP server is required");
         return;
     }
 
@@ -5305,6 +5525,7 @@ void handleSaveTimeSettings() {
 void sendDiagnosticsMetrics();
 void sendDashboardMetrics();
 void sendDashboardHistory();
+void sampleIdleTasks();
 void resetDashboardHistory();
 void releaseUnusedDiagnostics(uint8_t outputs);
 
@@ -5364,6 +5585,20 @@ void handleSaveDiagnosticsSettings() {
     sendDiagnosticsSettings();
 }
 
+bool restoreStationList(const StationList& defaults, bool& artworkRemoved) {
+    if (!persistRadioStations(defaults.get(), DEFAULT_RADIO_STATION_COUNT)) {
+        return false;
+    }
+    stationVolumesDirty = false;
+    for (size_t i = 0; i < radioStationCount; ++i) {
+        if (!deleteStationIcon(radioStations[i].id)) artworkRemoved = false;
+    }
+    for (const auto& station : DEFAULT_RADIO_STATIONS) {
+        if (!deleteStationIcon(station.id)) artworkRemoved = false;
+    }
+    return true;
+}
+
 void handleRadioMaintenance() {
     if (rejectDuringFirmwareInstall()) return;
     if (radioWebServer.header("X-Radio-Maintenance") != "1") {
@@ -5410,16 +5645,9 @@ void handleRadioMaintenance() {
         return;
     }
     if (resetStations) {
-        if (!persistRadioStations(defaults.get(), DEFAULT_RADIO_STATION_COUNT)) {
+        if (!restoreStationList(defaults, artworkRemoved)) {
             sendJsonError(500, "Could not save the factory station list");
             return;
-        }
-        stationVolumesDirty = false;
-        for (size_t i = 0; i < radioStationCount; ++i) {
-            if (!deleteStationIcon(radioStations[i].id)) artworkRemoved = false;
-        }
-        for (const auto& station : DEFAULT_RADIO_STATIONS) {
-            if (!deleteStationIcon(station.id)) artworkRemoved = false;
         }
     }
     maintenanceRestartAt = millis() + 1000;
@@ -5470,8 +5698,12 @@ void startRadioWebServer() {
     radioWebServer.on("/api/diagnostics", HTTP_POST, handleSaveDiagnosticsSettings);
     radioWebServer.on("/api/diagnostics/live", HTTP_GET, sendDashboardMetrics);
     radioWebServer.on("/api/diagnostics/history", HTTP_GET, sendDashboardHistory);
+    radioWebServer.on("/api/diagnostics/tasks", HTTP_POST, sampleIdleTasks);
     radioWebServer.on("/api/diagnostics/metrics", HTTP_GET, sendDiagnosticsMetrics);
     radioWebServer.on("/api/diagnostics/maintenance", HTTP_POST, handleRadioMaintenance);
+    radioWebServer.on("/api/time/test", HTTP_POST, startTimeTest);
+    radioWebServer.on("/api/time/test", HTTP_GET, sendTimeTest);
+    radioWebServer.on("/api/clock", HTTP_GET, sendRadioClock);
     radioWebServer.on("/api/time", HTTP_GET, sendTimeSettings);
     radioWebServer.on("/api/time", HTTP_POST, handleSaveTimeSettings);
     radioWebServer.on("/api/stations/import", HTTP_GET, sendStationImportStatus);
@@ -5642,9 +5874,52 @@ size_t drawCarouselLabel(LovyanGFX& target, const char* text, int x, int y,
     return length;
 }
 
+#ifdef H705_USB
+void drawStationLabel(LovyanGFX& target, const char* name, int x, int y) {
+    const int center = x + RADIO_CARD_SIZE / 2;
+    target.setFont(&lgfx::fonts::Font4);
+    target.setTextDatum(top_center);
+    target.setTextSize(1);
+    char line[sizeof(RadioStation::name)] = {};
+    strlcpy(line, name, sizeof(line));
+    int widest = target.textWidth(line);
+    char* split = nullptr;
+    // Balance both lines at word boundaries before narrowing the glyphs.
+    if (widest > RADIO_CARD_SIZE) {
+        for (char* p = line + 1; *p; ++p) {
+            if (*p != ' ' || !p[1]) continue;
+            *p = 0;
+            const int left = target.textWidth(line);
+            const int right = target.textWidth(p + 1);
+            *p = ' ';
+            if (max(left, right) < widest) {
+                widest = max(left, right);
+                split = p;
+            }
+        }
+    }
+    if (widest > RADIO_CARD_SIZE)
+        target.setTextSize(max(0.75f, float(RADIO_CARD_SIZE - 2) / widest), 1.0f);
+    if (split) {
+        *split = 0;
+        if (target.textWidth(line) > RADIO_CARD_SIZE) {
+            *split = ' ';
+            split = nullptr;
+        }
+    }
+    const size_t used = drawCarouselLabel(target, line, center, y + 6, RADIO_CARD_SIZE, false);
+    const char* rest = split ? split + 1 : line + used;
+    while (*rest == ' ') ++rest;
+    if (*rest) drawCarouselLabel(target, rest, center, y + 35, RADIO_CARD_SIZE);
+    target.setTextDatum(top_left);
+    target.setTextSize(1);
+    target.setFont(&lgfx::fonts::Font2);
+}
+#endif
+
 void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
                           int x, int y) {
-    const bool selected = stationIndex == requestedStationIndex;
+    const bool selected = stationIndex == visibleStationIndex();
     const uint16_t background = BROWSER_PANEL;
 
     target.setFont(&lgfx::fonts::Font2);
@@ -5671,20 +5946,23 @@ void drawMenuTileContents(LovyanGFX& target, size_t stationIndex,
 
     const char* name = radioStations[stationIndex].name;
     target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
-    if (board::amoled) target.setTextSize(1.25f);
-    const size_t firstLine = drawCarouselLabel(target, name, x, y + RADIO_CARD_SIZE + (board::amoled ? 7 : 3),
+#ifdef H705_USB
+    drawStationLabel(target, name, x, y + RADIO_CARD_SIZE);
+#else
+    const size_t firstLine = drawCarouselLabel(target, name, x, y + RADIO_CARD_SIZE + 3,
                                                RADIO_CARD_SIZE, false);
     const char* continuation = name + firstLine;
     while (*continuation == ' ') ++continuation;
     if (*continuation) {
-        drawCarouselLabel(target, continuation, x, y + RADIO_CARD_SIZE + (board::amoled ? 28 : 19), RADIO_CARD_SIZE);
+        drawCarouselLabel(target, continuation, x, y + RADIO_CARD_SIZE + 19, RADIO_CARD_SIZE);
     }
     target.setTextSize(1);
+#endif
 }
 
 void renderMenuTile(size_t stationIndex, size_t slot) {
     LGFX_Sprite& tile = menuTileSprites[slot];
-    const bool selected = stationIndex == requestedStationIndex;
+    const bool selected = stationIndex == visibleStationIndex();
     tile.fillSprite(BROWSER_BACKGROUND);
     drawMenuTileContents(tile, stationIndex, 0, 0);
 
@@ -5694,6 +5972,7 @@ void renderMenuTile(size_t stationIndex, size_t slot) {
 }
 
 void drawMenuCarousel() {
+    markDisplayDirty();
     clampMenuScrollPosition();
     if (!radioStationCount) {
         display.fillRect(0, MENU_CARD_Y, board::UI_WIDTH, MENU_TILE_HEIGHT, BROWSER_BACKGROUND);
@@ -5740,7 +6019,7 @@ void drawMenuCarousel() {
                  static_cast<int>(stationIndex) ||
              menuTileStationIds[slot] != radioStations[stationIndex].id ||
              menuTileSelected[slot] !=
-                 (stationIndex == requestedStationIndex))) {
+                 (stationIndex == visibleStationIndex()))) {
             renderMenuTile(stationIndex, slot);
         }
 
@@ -6080,6 +6359,10 @@ void onSdContentsChanged(const char* path, bool uploaded) {
 
 void setScreenMode(ScreenMode mode) {
     if (mode == currentScreen) return;
+#ifdef H705_USB
+    display.invalidatePage();
+    settingsTap = {};
+#endif
     volumePanelOpen = false;
     volumeDragging = false;
     if (currentScreen == SCREEN_MENU || currentScreen == SCREEN_SD_BROWSER) {
@@ -6096,7 +6379,7 @@ void setScreenMode(ScreenMode mode) {
     else if (mode == SCREEN_SD_BROWSER) {
         menuCarouselFrame.setPsram(true);
         menuCarouselFrame.setColorDepth(16);
-        menuCarouselFrameReady = menuCarouselFrame.createSprite(board::UI_WIDTH, board::UI_HEIGHT - 31) != nullptr;
+        menuCarouselFrameReady = menuCarouselFrame.createSprite(board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y) != nullptr;
     }
 }
 
@@ -6110,36 +6393,37 @@ void drawMenuScreen(bool reusePreparedTiles) {
 }
 
 void drawSdBrowserScreen() {
+    markDisplayDirty();
     if (currentScreen != SCREEN_SD_BROWSER) {
         setScreenMode(SCREEN_SD_BROWSER);
         if (!sdBrowserCount && !sdBrowserLoading && !sdBrowserError) resetSdBrowserFolder();
     }
     const int displayCardY = sdBrowserCardY();
-    const int origin = menuCarouselFrameReady ? 31 : 0;
+    const int origin = menuCarouselFrameReady ? CONTENT_Y : 0;
     const int cardY = displayCardY - origin;
     LovyanGFX& target = menuCarouselFrameReady
         ? static_cast<LovyanGFX&>(menuCarouselFrame) : display;
     target.startWrite();
-    target.fillRect(0, 31 - origin, board::UI_WIDTH, board::UI_HEIGHT - 31, BROWSER_BACKGROUND);
+    target.fillRect(0, CONTENT_Y - origin, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, BROWSER_BACKGROUND);
     target.setTextDatum(top_left);
     target.setFont(&lgfx::fonts::Font2);
     target.setTextSize(1);
     target.setTextColor(TFT_WHITE, BROWSER_BACKGROUND);
     if (displayCardY == SD_FOLDER_CARD_Y) {
         const bool paged = sdBrowserOffset || touchPage.more();
-        target.setClipRect(12, 31 - origin, paged ? 114 : 226, 22);
+        target.setClipRect(12, CONTENT_Y - origin, paged ? 114 : 226, 22);
         const char* folderLabel = sdBrowserCount && sdBrowserError
             ? sdBrowserError : sdEntryName(sdBrowserPath);
-        target.drawString(folderLabel, 12, 34 - origin);
+        target.drawString(folderLabel, 12, CONTENT_Y + 3 - origin);
         target.clearClipRect();
         if (paged) {
-            if (sdBrowserOffset) target.drawString("<", 140, 35 - origin);
-            target.drawString(String(1 + sdBrowserOffset / SD_PAGE_SIZE), 173, 35 - origin);
-            if (touchPage.more()) target.drawString(">", 222, 35 - origin);
+            if (sdBrowserOffset) target.drawString("<", 140, CONTENT_Y + 4 - origin);
+            target.drawString(String(1 + sdBrowserOffset / SD_PAGE_SIZE), 173, CONTENT_Y + 4 - origin);
+            if (touchPage.more()) target.drawString(">", 222, CONTENT_Y + 4 - origin);
         }
         if (strcmp(sdBrowserPath, "/")) {
-            target.fillRoundRect(250, 32 - origin, 57, 22, 9, BROWSER_PANEL);
-            target.drawString("Up", 271, 35 - origin);
+            target.fillRoundRect(250, CONTENT_Y + 1 - origin, 57, 22, 9, BROWSER_PANEL);
+            target.drawString("Up", 271, CONTENT_Y + 4 - origin);
         }
     }
     if (!sdBrowserCount || (sdBrowserError && displayCardY != SD_FOLDER_CARD_Y)) {
@@ -6158,15 +6442,42 @@ void drawSdBrowserScreen() {
         target.fillRoundRect(x, cardY, MENU_CARD_SIZE, MENU_CARD_SIZE, 10, BROWSER_PANEL);
         target.drawRoundRect(x, cardY, MENU_CARD_SIZE, MENU_CARD_SIZE, 10,
                               playing ? BROWSER_CORAL : BROWSER_BORDER);
+        const int cx = x + MENU_CARD_SIZE / 2, cy = cardY + MENU_CARD_SIZE / 2;
         if (entry.directory) {
-            target.fillRoundRect(x + 20, cardY + 29, 26, 12, 3, BROWSER_CORAL);
-            target.fillRoundRect(x + 20, cardY + 35, 42, 24, 4, BROWSER_CORAL);
+            constexpr int half = board::amoled ? 35 : 21;
+            target.fillRoundRect(cx - half, cy - (board::amoled ? 24 : 12),
+                                 board::amoled ? 37 : 26, board::amoled ? 20 : 12,
+                                 board::amoled ? 4 : 3, BROWSER_CORAL);
+            target.fillRoundRect(cx - half, cy - (board::amoled ? 13 : 6),
+                                 2 * half, board::amoled ? 40 : 24, board::amoled ? 7 : 4, BROWSER_CORAL);
         } else {
-            target.fillCircle(x + 41, cardY + 41, 22, BROWSER_CORAL);
-            target.fillTriangle(x + 36, cardY + 31, x + 36, cardY + 51,
-                                 x + 51, cardY + 41, BROWSER_PANEL);
+            constexpr int r = board::amoled ? 34 : 22;
+            constexpr int d = board::amoled ? 16 : 10;
+            target.fillCircle(cx, cy, r, BROWSER_CORAL);
+            target.fillTriangle(cx - d / 2, cy - d, cx - d / 2, cy + d, cx + d, cy, BROWSER_PANEL);
         }
         const char* name = sdEntryName(entry.path);
+#ifdef H705_USB
+        target.setFont(&lgfx::fonts::Font4);
+        target.setTextDatum(top_center);
+        target.setTextSize(0.80f);
+        const int labelY = cardY + MENU_CARD_SIZE + 4;
+        if (entry.directory) {
+            const size_t used = drawCarouselLabel(target, name, cx, labelY, MENU_CARD_SIZE, false);
+            const char* rest = name + used;
+            while (*rest == ' ') ++rest;
+            if (*rest) drawCarouselLabel(target, rest, cx, labelY + 23, MENU_CARD_SIZE);
+        } else {
+            const char* artist = playing && trackArtist[0] ? trackArtist : entry.artist;
+            if (playing && trackTitle[0]) name = trackTitle;
+            else if (entry.title[0]) name = entry.title;
+            drawCarouselLabel(target, artist[0] ? artist : "Unknown artist", cx, labelY, MENU_CARD_SIZE);
+            drawCarouselLabel(target, name, cx, labelY + 23, MENU_CARD_SIZE);
+        }
+        target.setTextDatum(top_left);
+        target.setTextSize(1);
+        target.setFont(&lgfx::fonts::Font2);
+#else
         if (!entry.directory) {
             const char* artist = playing && trackArtist[0] ? trackArtist : entry.artist;
             drawCarouselLabel(target, artist[0] ? artist : "Unknown artist",
@@ -6176,10 +6487,11 @@ void drawSdBrowserScreen() {
         }
         drawCarouselLabel(target, name, x,
                           cardY + MENU_CARD_SIZE + (entry.directory ? 2 : 16), MENU_CARD_SIZE);
+#endif
     }
     target.clearClipRect();
     target.endWrite();
-    if (menuCarouselFrameReady) menuCarouselFrame.pushSprite(&display, 0, 31);
+    if (menuCarouselFrameReady) menuCarouselFrame.pushSprite(&display, 0, CONTENT_Y);
 }
 
 void drawSettingsConfirmation(bool restart) {
@@ -6189,25 +6501,33 @@ void drawSettingsConfirmation(bool restart) {
         display.fillRoundRect(r.x, r.y, r.w, r.h, radius, fill);
         display.drawRoundRect(r.x, r.y, r.w, r.h, radius, edge);
     };
-    box(panel, board::amoled ? 16 : 8, 0x2104, TFT_ORANGE);
+    constexpr uint16_t panelFill = board::amoled ? BROWSER_PANEL : 0x2104;
+    box(panel, board::amoled ? 16 : 8, panelFill, board::amoled ? BROWSER_CORAL : TFT_ORANGE);
     display.setFont(board::amoled ? &lgfx::fonts::Font4 : &lgfx::fonts::Font2);
     display.setTextSize(1);
     display.setTextDatum(middle_center);
-    display.setTextColor(TFT_WHITE, 0x2104);
-    display.drawString(sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?",
-                       center, board::amoled ? 76 : 61);
-    display.drawString(sdEjectConfirm ? "Stop the track and eject the card?" :
+    display.setTextColor(TFT_WHITE, panelFill);
+    display.drawString(firmwareInstallConfirmationVisible ? "Install firmware update?" : restoreConfirmationVisible ? "Restore factory stations?" : sdEjectConfirm ? "Eject SD card?" : restart ? "Restart?" : "Reset Wi-Fi?",
+                       center, board::amoled ? 85 : 61);
+    display.drawString(firmwareInstallConfirmationVisible ? "The radio will restart after installation." : restoreConfirmationVisible ? "Replace stations and artwork?" : sdEjectConfirm ? "Stop the track and eject the card?" :
                        restart ? "Playback will stop during restart" : wifiResetFailed
                            ? "Could not erase credentials"
                            : "Erase saved network and password?",
-                       center, board::amoled ? 113 : 84);
-    const auto button = [&](Rect r, const char* label, uint16_t fill, uint16_t edge) {
+                       center, board::amoled ? 130 : 84);
+    const auto button = [&](Rect r, const char* label, uint16_t fill, uint16_t edge, uint16_t text) {
         box(r, board::amoled ? 12 : 5, fill, edge);
-        display.setTextColor(TFT_WHITE, fill);
+        display.setTextColor(text, fill);
         display.drawString(label, r.x + r.w / 2, r.y + r.h / 2);
     };
-    button(cancel, "Cancel", 0x4208, TFT_LIGHTGREY);
-    button(confirm, sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset", 0xA000, TFT_RED);
+    const char* action = firmwareInstallConfirmationVisible ? "Install" :
+        restoreConfirmationVisible ? "Restore" : sdEjectConfirm ? "Eject" : restart ? "Restart" : "Reset";
+    if (board::amoled) {
+        button(cancel, "Cancel", TFT_BLACK, BROWSER_CORAL, BROWSER_CORAL);
+        button(confirm, action, BROWSER_CORAL, BROWSER_CORAL, TFT_BLACK);
+    } else {
+        button(cancel, "Cancel", 0x4208, TFT_LIGHTGREY, TFT_WHITE);
+        button(confirm, action, 0xA000, TFT_RED, TFT_WHITE);
+    }
     display.setTextDatum(top_left);
     display.setFont(&lgfx::fonts::Font2);
 }
@@ -6232,6 +6552,26 @@ void drawFirmwareInstallConfirmation() {
 }
 
 void drawFirmwareUpdateProgress(uint8_t progress, bool opening, uint8_t previousProgress) {
+    markDisplayDirty();
+#ifdef H705_USB
+    if (opening) {
+        display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK);
+        display.setFont(&lgfx::fonts::Font4);
+        display.setTextSize(1);
+        display.setTextColor(TFT_WHITE, TFT_BLACK);
+        display.setTextDatum(middle_center);
+        display.drawString("Installing firmware", 268, 78);
+        display.drawString("Keep the radio powered on", 268, 198);
+        display.drawRoundRect(58, 143, 420, 16, 5, BROWSER_CORAL);
+    }
+    display.setTextDatum(middle_center);
+    display.setTextPadding(120);
+    display.drawString(String(progress) + "%", 268, 116);
+    display.setTextPadding(0);
+    display.setTextDatum(top_left);
+    display.fillRect(60, 145, 416 * progress / 100, 12, BROWSER_CORAL);
+    return;
+#endif
     if (opening) {
         display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, BROWSER_BACKGROUND);
         display.fillRoundRect(16, 48, 288, 112, 8, BROWSER_PANEL);
@@ -6267,16 +6607,18 @@ void drawSettingsButton(int x, uint16_t fill, uint16_t text,
     display.fillRoundRect(x, WIFI_SETUP_BUTTON_Y, SETTINGS_BUTTON_WIDTH,
                           SETTINGS_BUTTON_HEIGHT, 14, fill);
     display.drawRoundRect(x, WIFI_SETUP_BUTTON_Y, SETTINGS_BUTTON_WIDTH,
-                          SETTINGS_BUTTON_HEIGHT, 14, BROWSER_BORDER);
+                          SETTINGS_BUTTON_HEIGHT, 14, board::amoled ? BROWSER_CORAL : BROWSER_BORDER);
     display.setTextDatum(middle_center);
     display.setTextColor(text, fill);
     const int center = x + SETTINGS_BUTTON_WIDTH / 2;
-    display.drawString(firstLine, center, secondLine ? (board::amoled ? 110 : 82) : WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT / 2);
-    if (secondLine) display.drawString(secondLine, center, board::amoled ? 142 : 104);
+    constexpr int mid = WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT / 2;
+    display.drawString(firstLine, center, secondLine ? (board::amoled ? mid - 15 : 82) : mid);
+    if (secondLine) display.drawString(secondLine, center, board::amoled ? mid + 15 : 104);
     display.setTextDatum(top_left);
 }
 
 void drawWiFiSetupScreen() {
+    markDisplayDirty();
     setScreenMode(SCREEN_WIFI_SETUP);
     display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK);
     display.setFont(&lgfx::fonts::Font2);
@@ -6295,13 +6637,25 @@ void drawWiFiSetupScreen() {
         display.drawString(String("Device   /   ") + deviceHostname, 18, 198);
         return;
     }
-    display.drawString("Settings", 18, 39);
-    drawSettingsButton(WIFI_RESET_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Wi-Fi", "reset");
-    drawSettingsButton(FIRMWARE_UPDATE_BUTTON_X, BROWSER_PANEL, TFT_LIGHTGREY, "Updates", "disabled");
-    drawSettingsButton(RESTART_BUTTON_X, BROWSER_PANEL, TFT_WHITE, "Restart", nullptr);
+    drawnUpdateLabel = updateButtonLabel(getFirmwareUpdateSnapshot().state);
+    display.setTextSize(0.84f);
+    const char* first = "Check for";
+    const char* second = "update";
+    switch (drawnUpdateLabel) {
+        case UpdateLabel::Checking: first = "Checking"; second = nullptr; break;
+        case UpdateLabel::None: first = "No"; break;
+        case UpdateLabel::Available: first = "Update"; second = "now"; break;
+        case UpdateLabel::Error: first = "Try"; second = "again"; break;
+        case UpdateLabel::Check: break;
+    }
+    const bool invert = drawnUpdateLabel == UpdateLabel::Available;
+    drawSettingsButton(FIRMWARE_UPDATE_BUTTON_X, invert ? BROWSER_CORAL : TFT_BLACK,
+                       invert ? TFT_BLACK : TFT_WHITE, first, second);
+    drawSettingsButton(RESTART_BUTTON_X, TFT_BLACK, TFT_WHITE, "Restart", "radio");
+    drawSettingsButton(WIFI_RESET_BUTTON_X, TFT_BLACK, TFT_WHITE, "Reset", "Wi-Fi");
+    drawSettingsButton(RESTORE_BUTTON_X, TFT_BLACK, TFT_WHITE, "Restore", "stations");
+    display.setTextSize(1);
     display.setFont(&lgfx::fonts::Font2);
-    display.setTextColor(BROWSER_CORAL, TFT_BLACK);
-    display.drawString("USB preview    /    Audio and SD disabled", 18, 199);
 #else
     if (!wifiCredentialsConfigured) {
         display.drawString("Initial Wi-Fi setup", 10, 39);
@@ -6383,16 +6737,33 @@ void drawWiFiSetupScreen() {
     display.clearClipRect();
 
 #endif
-    if (wifiResetConfirmationVisible || restartConfirmationVisible || sdEjectConfirm) {
+    if (restoreConfirmationVisible || wifiResetConfirmationVisible || restartConfirmationVisible || sdEjectConfirm) {
         drawSettingsConfirmation(restartConfirmationVisible);
     } else if (firmwareInstallConfirmationVisible) {
-        drawFirmwareInstallConfirmation();
+        if (board::amoled) drawSettingsConfirmation(false);
+        else drawFirmwareInstallConfirmation();
     }
 }
 
 void refreshFirmwareUpdateDisplay() {
+#ifdef H705_USB
+    static FirmwareUpdateState previous = FirmwareUpdateState::Idle;
+    const auto state = getFirmwareUpdateSnapshot().state;
+    if (state != previous) {
+        if (state == FirmwareUpdateState::UpToDate)
+            showBriefUpdateLabel(UpdateLabel::None);
+        if (state == FirmwareUpdateState::Failed || state == FirmwareUpdateState::CheckUnavailable)
+            showBriefUpdateLabel(UpdateLabel::Error);
+        previous = state;
+    }
+    if (currentScreen == SCREEN_WIFI_SETUP && wifiCredentialsConfigured &&
+        !wifiResetConfirmationVisible && !restoreConfirmationVisible &&
+        !restartConfirmationVisible && !sdEjectConfirm && !firmwareInstallConfirmationVisible &&
+        drawnUpdateLabel != updateButtonLabel(state))
+        drawWiFiSetupScreen();
+#else
     if (currentScreen != SCREEN_WIFI_SETUP || wifiResetConfirmationVisible ||
-        restartConfirmationVisible || sdEjectConfirm) return;
+        restoreConfirmationVisible || restartConfirmationVisible || sdEjectConfirm) return;
 
     static bool hasPreviousState = false;
     static FirmwareUpdateState previousState = FirmwareUpdateState::Idle;
@@ -6412,6 +6783,7 @@ void refreshFirmwareUpdateDisplay() {
     snprintf(previousMessage, sizeof(previousMessage), "%s", update.message);
     firmwareUpdateTouchMessage[0] = '\0';
     drawWiFiSetupScreen();
+#endif
 }
 
 // ==========================================
@@ -6428,7 +6800,7 @@ void toggleScreen() {
         recordSerialDiagnostic("[Touch] Opening menu");
         drawMenuScreen();
 
-    } else if (currentScreen == SCREEN_MENU && sdMusicAvailable) {
+    } else if (currentScreen == SCREEN_MENU && (sdMusicAvailable || (board::amoled && sdCardReady))) {
         drawSdBrowserScreen();
     } else if (currentScreen == SCREEN_MENU || currentScreen == SCREEN_SD_BROWSER) {
         drawWiFiSetupScreen();
@@ -6440,6 +6812,7 @@ void toggleScreen() {
         wifiResetFailed = false;
         restartConfirmationVisible = false;
         firmwareInstallConfirmationVisible = false;
+        restoreConfirmationVisible = false;
         if (radioIsPlaying()) {
             recordSerialDiagnostic("[Touch] Returning to radio");
             drawMainScreen();
@@ -6453,10 +6826,51 @@ void toggleScreen() {
 // ==========================================
 // TOUCH INITIALIZATION
 // ==========================================
+#ifdef H705_USB
+// Same 100 kHz transactions as the H705 calibration sketch.
+constexpr uint8_t h705Address = 0x15;
+bool readH705Registers(uint8_t reg, uint8_t* bytes, size_t count) {
+    Wire.beginTransmission(h705Address);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) || Wire.requestFrom(h705Address, count) != count)
+        return false;
+    for (size_t i = 0; i < count; ++i) bytes[i] = Wire.read();
+    return true;
+}
+
+bool startH705Touch() {
+    uint8_t chip;
+    if (!readH705Registers(0xA7, &chip, 1) || chip != 0xB5) return false;
+    Wire.beginTransmission(h705Address);
+    Wire.write(0xFE);
+    Wire.write(0x01); // Disable automatic sleep for polling.
+    return Wire.endTransmission() == 0;
+}
+
+bool readH705Touch(TouchPoints& points) {
+    uint8_t b[5];
+    if (!readH705Registers(0x02, b, sizeof b)) return false;
+    if (!b[0]) return true;
+    if ((b[0] & 15) != 1) return false;
+    const int x = ((b[1] & 15) << 8) | b[2];
+    const int y = ((b[3] & 15) << 8) | b[4];
+    if (x == board::HOME_X && y == board::HOME_Y) homePending = true;
+    else points.addPoint(x, y);
+    return true;
+}
+#endif
+
 void initTouch() {
 
     recordSerialDiagnostic("[Touch] Initializing...");
 
+#ifdef H705_USB
+    Wire.begin(board::TOUCH_SDA, board::TOUCH_SCL, 100000);
+    pinMode(board::TOUCH_IRQ, INPUT_PULLUP);
+    touchInitialized = startH705Touch();
+    recordSerialDiagnostic(touchInitialized ? "[Touch] CST816T direct I2C ready" :
+                                               "[Touch] Waiting for CST816T");
+#else
     touch.setPins(board::TOUCH_RST, board::TOUCH_IRQ);
 
     // The T-Display-S3 usually uses CST816; CST328 is the fallback
@@ -6499,6 +6913,7 @@ void initTouch() {
     touch.disableAutoSleep();
 
     recordSerialDiagnostic("[Touch] Ready");
+#endif
 }
 
 // ==========================================
@@ -6563,19 +6978,56 @@ void rearmSdSlot() {
 
 void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
 #ifdef H705_USB
-    if (!restartConfirmationVisible && !wifiResetConfirmationVisible && !sdEjectConfirm &&
-        screenX >= FIRMWARE_UPDATE_BUTTON_X &&
-        screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH) return;
+    // Exclude the LCD-only SD control when no dialog is open.
+    if (!restartConfirmationVisible && !wifiResetConfirmationVisible &&
+        !restoreConfirmationVisible && !firmwareInstallConfirmationVisible && !sdEjectConfirm &&
+        (screenY < WIFI_SETUP_BUTTON_Y || screenY >= WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT))
+        return;
 #endif
+    const auto buttonHit = [&](int left) {
+        const int x = int(screenX) - left, y = int(screenY) - WIFI_SETUP_BUTTON_Y;
+        if (x < 0 || x >= SETTINGS_BUTTON_WIDTH || y < 0 || y >= SETTINGS_BUTTON_HEIGHT)
+            return false;
+        if (!board::amoled) return true;
+        constexpr int r = 14; // drawSettingsButton corner radius
+        const int dx = x - constrain(x, r, SETTINGS_BUTTON_WIDTH - 1 - r);
+        const int dy = y - constrain(y, r, SETTINGS_BUTTON_HEIGHT - 1 - r);
+        return dx * dx + dy * dy <= r * r;
+    };
     const bool cancelPressed = confirmation::cancelHit.contains(screenX, screenY);
     const bool confirmPressed = confirmation::confirmHit.contains(screenX, screenY);
     recordSerialDiagnostic("[Touch] Wi-Fi screen press x=%u y=%u dialog=%u\n",
                   screenX, screenY, wifiResetConfirmationVisible);
 
+#ifdef H705_USB
+    if (restoreConfirmationVisible) {
+        if (!cancelPressed && !confirmPressed) return;
+        restoreConfirmationVisible = false;
+        if (confirmPressed) {
+            expireSdUpload(millis());
+            bool removed = true;
+            StationList defaults;
+            if (!sdUpload.id && !audioInitialized && radioIconCacheReady &&
+                (defaults = createDefaultRadioStations()) && restoreStationList(defaults, removed)) {
+                maintenanceRestartAt = millis() + 1000;
+                strlcpy(firmwareUpdateTouchMessage, removed ? "Stations restored. Restarting..." :
+                    "Restored with artwork errors. Restarting...", sizeof(firmwareUpdateTouchMessage));
+            } else strlcpy(firmwareUpdateTouchMessage, "Could not restore stations", sizeof(firmwareUpdateTouchMessage));
+        }
+        drawWiFiSetupScreen();
+        return;
+    }
+    if (!sdEjectConfirm && !firmwareInstallConfirmationVisible &&
+        !restartConfirmationVisible && !wifiResetConfirmationVisible && buttonHit(RESTORE_BUTTON_X)) {
+        restoreConfirmationVisible = true;
+        drawWiFiSetupScreen();
+        return;
+    }
+#endif
     if (sdEjectConfirm) {
-        if (screenY < 98 || screenY >= 153 || screenX < 34 || screenX >= 286) return;
+        if (!cancelPressed && !confirmPressed) return;
         sdEjectConfirm = false;
-        if (screenX >= 162 && sdCardReady && !sdUpload.id && !sdSuspect &&
+        if (confirmPressed && sdCardReady && !sdUpload.id && !sdSuspect &&
             (!sdPlaybackActive || sdPlaybackId == sdConfirmTrack)) removeSdMedia(true);
         else drawWiFiSetupScreen();
         return;
@@ -6594,12 +7046,12 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                 drawWiFiSetupScreen();
                 return;
             }
-            requestPlayerStop();
-            completePlayerStop();
+            stopPlayback();
             saveStationVolumesIfDue(millis());
             display.fillRect(0, CONTENT_Y, board::UI_WIDTH, board::UI_HEIGHT - CONTENT_Y, TFT_BLACK);
             display.setTextColor(TFT_WHITE, TFT_BLACK);
             display.drawString("Restarting ESP...", 10, 70);
+            markDisplayDirty();
             maintenanceRestartAt = millis() + 750;
         }
         return;
@@ -6618,6 +7070,9 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                 display.fillScreen(TFT_BLACK);
                 display.setTextColor(TFT_WHITE, TFT_BLACK);
                 display.drawString("Wi-Fi reset; rebooting", 10, 70);
+#ifdef H705_USB
+                display.present(true);
+#endif
                 delay(500);
                 ESP.restart();
             } else {
@@ -6631,15 +7086,22 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
     }
 
     if (firmwareInstallConfirmationVisible) {
-        if (screenY >= 112 && screenY < 157 &&
-            screenX >= 28 && screenX < 154) {
+        if (board::amoled ? cancelPressed :
+            (screenY >= 112 && screenY < 157 && screenX >= 28 && screenX < 154)) {
+#ifdef H705_USB
+            updateDismissed = true;
+            briefLabel = UpdateLabel::Check;
+#endif
             firmwareInstallConfirmationVisible = false;
             drawWiFiSetupScreen();
-        } else if (screenY >= 112 && screenY < 157 &&
-                   screenX >= 166 && screenX < 292) {
+        } else if (board::amoled ? confirmPressed :
+                   (screenY >= 112 && screenY < 157 && screenX >= 166 && screenX < 292)) {
             firmwareInstallConfirmationVisible = false;
             bool memoryLimited = false;
             if (!queueFirmwareUpdateInstall(memoryLimited)) {
+#ifdef H705_USB
+                showBriefUpdateLabel(UpdateLabel::Error);
+#endif
                 snprintf(firmwareUpdateTouchMessage,
                          sizeof(firmwareUpdateTouchMessage),
                          "%s", memoryLimited ? "Low RAM. Retry installation later" :
@@ -6650,7 +7112,7 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         return;
     }
 
-    if (screenY >= 31 && screenY < 57 && screenX >= 192 && screenX < 314) {
+    if (!board::amoled && screenY >= 31 && screenY < 57 && screenX >= 192 && screenX < 314) {
         if (cardState == CardState::Ejected && !sdJobPending) rearmSdSlot();
         else if (sdUpload.id) showSdNotice("Finish or cancel upload first");
         else if (sdCardReady && !sdSuspect) {
@@ -6662,21 +7124,19 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
         }
         return;
     }
-    if (screenX >= WIFI_RESET_BUTTON_X &&
-        screenX < WIFI_RESET_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
-        screenY >= WIFI_SETUP_BUTTON_Y &&
-        screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
+    if (buttonHit(WIFI_RESET_BUTTON_X)) {
         recordSerialDiagnostic("[Touch] Opening Wi-Fi reset confirmation");
         wifiResetConfirmationVisible = true;
         wifiResetFailed = false;
         drawWiFiSetupScreen();
-    } else if (screenX >= FIRMWARE_UPDATE_BUTTON_X &&
-               screenX < FIRMWARE_UPDATE_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
-               screenY >= WIFI_SETUP_BUTTON_Y &&
-               screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
+    } else if (buttonHit(FIRMWARE_UPDATE_BUTTON_X)) {
         const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
         firmwareUpdateTouchMessage[0] = '\0';
+#ifdef H705_USB
+        if (drawnUpdateLabel == UpdateLabel::Available && update.state == FirmwareUpdateState::Available) {
+#else
         if (update.state == FirmwareUpdateState::Available) {
+#endif
             firmwareInstallConfirmationVisible = true;
         } else if (update.state != FirmwareUpdateState::Checking &&
                    update.state != FirmwareUpdateState::Installing) {
@@ -6696,23 +7156,23 @@ void handleWiFiSetupPress(uint16_t screenX, uint16_t screenY) {
                          "%s", memoryLimited ? "Low RAM. Retry update check later" :
                          "Could not start update check");
             }
+#ifdef H705_USB
+            if (firmwareUpdateTouchMessage[0]) showBriefUpdateLabel(UpdateLabel::Error);
+#endif
         }
         drawWiFiSetupScreen();
-    } else if (screenX >= RESTART_BUTTON_X &&
-               screenX < RESTART_BUTTON_X + SETTINGS_BUTTON_WIDTH &&
-               screenY >= WIFI_SETUP_BUTTON_Y &&
-               screenY < WIFI_SETUP_BUTTON_Y + SETTINGS_BUTTON_HEIGHT) {
+    } else if (buttonHit(RESTART_BUTTON_X)) {
         restartConfirmationVisible = true;
         drawWiFiSetupScreen();
     }
 }
 
 void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
-    if (y >= 31 && y < sdBrowserCardY() && x >= 124 && x < 246 && !sdBrowserLoading) {
+    if (y >= CONTENT_Y && y < sdBrowserCardY() && x >= 124 && x < 246 && !sdBrowserLoading) {
         if (x < 164 && sdBrowserOffset) resetSdBrowserFolder(sdBrowserOffset - SD_PAGE_SIZE);
         else if (x >= 206 && touchPage.more()) resetSdBrowserFolder(sdBrowserOffset + SD_PAGE_SIZE);
         else return;
-    } else if (x >= 250 && x < 307 && y >= 31 && y < sdBrowserCardY() &&
+    } else if (x >= 250 && x < 307 && y >= CONTENT_Y && y < sdBrowserCardY() &&
         strcmp(sdBrowserPath, "/") != 0) {
         char* slash = strrchr(sdBrowserPath, '/');
         if (slash == sdBrowserPath) ++slash;
@@ -6728,6 +7188,10 @@ void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
                 drawMainScreen();
                 return;
             }
+            if (!audioInitialized) {
+                showSdNotice(audioUnavailable);
+                return;
+            }
             const char* error = playSdFile(entry.path);
             if (!error || error == SD_RATE_ERROR) return;
             sdBrowserError = error;
@@ -6740,26 +7204,45 @@ void handleSdBrowserTap(int x, int y, size_t index, bool cardHit) {
 
 void updateTouch() {
 
+#ifdef H705_USB
+    if (!touchInitialized) {
+        static uint32_t lastAttempt = 0;
+        if (millis() - lastAttempt < 500) return;
+        lastAttempt = millis();
+        touchInitialized = startH705Touch();
+    }
+#endif
     if (!touchInitialized) return;
     if (getFirmwareUpdateSnapshot().state == FirmwareUpdateState::Installing) return;
 
     uint32_t now = millis();
 
-    const uint32_t scanMs = board::amoled && currentScreen == SCREEN_WIFI_SETUP ? 20 : TOUCH_SCAN_MS;
+    const uint32_t scanMs = touchScanIntervalMs();
     if (now - lastTouchCheck < scanMs) {
         return;
     }
 
     lastTouchCheck = now;
 
+#ifdef H705_USB
+    TouchPoints points;
+    if (!readH705Touch(points)) {
+        ++touchGate.invalid;
+        settingsTap.released = 0;
+        return; // A missing sample is not a release.
+    }
+#else
     // Also triggers the Home callback.
     const TouchPoints& points = touch.getTouchPoints();
+#endif
 
 #ifdef H705_USB
+    if (currentScreen == SCREEN_WIFI_SETUP && points.hasPoints())
+        touchGate.idleNeeded = H705TouchGate::releaseScans;
     if (!touchGate.accept(homePending, points.hasPoints())) {
         homePending = false;
-        wifiSetupTouchActive = false;
-        return;
+        if (currentScreen != SCREEN_WIFI_SETUP) return;
+        if (settingsTap.down) return;
     }
 #endif
     if (homePending) {
@@ -6788,7 +7271,13 @@ void updateTouch() {
 #ifdef H705_USB
     if (points.hasPoints()) {
         const auto& p = points.getPoint(0);
-        if (unsigned(p.x) >= board::WIDTH || unsigned(p.y) >= board::HEIGHT) return;
+        if (unsigned(p.x) >= board::WIDTH || unsigned(p.y) >= board::HEIGHT) {
+            ++touchGate.invalid;
+            settingsTap.released = 0;
+            return;
+        }
+        touchGate.lastX = p.x;
+        touchGate.lastY = p.y;
     }
 #endif
     if (menuIgnoreTouchUntilRelease) {
@@ -6807,6 +7296,16 @@ void updateTouch() {
             return;
         }
 
+#ifdef H705_USB
+        if (settingsTap.pressed(points.hasPoints())) {
+            const int x = touchGate.lastX, y = touchGate.lastY;
+            handleWiFiSetupPress(x, y);
+            if (Serial.availableForWrite() >= 96)
+                Serial.printf("[Settings] x=%d y=%d restart=%d wifi=%d restore=%d\n",
+                              x, y, restartConfirmationVisible, wifiResetConfirmationVisible,
+                              restoreConfirmationVisible);
+        }
+#else
         if (points.hasPoints()) {
             uint16_t screenX;
             uint16_t screenY;
@@ -6818,6 +7317,7 @@ void updateTouch() {
         } else {
             wifiSetupTouchActive = false;
         }
+#endif
         return;
     }
 
@@ -6850,9 +7350,8 @@ void updateTouch() {
                 volumePanelOpen = !volumePanelOpen;
                 drawMainScreen();
             } else if (button == 2) {
-                if (sdPlaybackActive || !radioPlaybackStopped) {
-                    requestPlayerStop();
-                    completePlayerStop();
+                if (canStopPlayback()) {
+                    stopPlayback();
                 }
             } else if (button == 1) {
                 if (sdPlaybackActive) setSdPaused(!sdPaused);
@@ -6862,13 +7361,7 @@ void updateTouch() {
                     selectRadio(requestedStationIndex < radioStationCount ? requestedStationIndex : 0);
                 }
             } else if (button == 0 || button == 3) {
-                const int direction = button == 0 ? -1 : 1;
-                if (sdPlaybackActive) requestAdjacentSdTrack(direction);
-                else if (!mainShowsSd && radioStationCount) {
-                    const size_t current = requestedStationIndex < radioStationCount ? requestedStationIndex : 0;
-                    const size_t target = (current + radioStationCount + direction) % radioStationCount;
-                    if (target != current) selectRadio(target);
-                }
+                navigatePlayback(button == 0 ? -1 : 1);
             }
         }
         return;
@@ -6945,14 +7438,16 @@ void updateTouch() {
             menuSnapActive = false;
             menuMotionLastAt = now;
         } else {
-            const float contentX = menuTouchStartX - MENU_CARD_X + scroll;
+            // Split the gap between adjacent AMOLED logos at its midpoint.
+            const int pad = board::amoled ? (MENU_CARD_STRIDE - RADIO_CARD_SIZE) / 2 : 0;
+            const float contentX = int(menuTouchStartX) - MENU_CARD_X + pad + scroll;
             const size_t index = contentX >= 0 ? static_cast<size_t>(contentX / MENU_CARD_STRIDE) : 0;
             const int cardY = browsingSd ? sdBrowserCardY() : MENU_CARD_Y;
             const int cardSize = browsingSd ? MENU_CARD_SIZE : RADIO_CARD_SIZE;
-            const bool cardHit = menuTouchStartX >= MENU_CARD_X && contentX >= 0 &&
-                static_cast<int>(contentX) % MENU_CARD_STRIDE < cardSize &&
+            const bool cardHit = menuTouchStartX >= MENU_CARD_X - pad && contentX >= 0 &&
+                static_cast<int>(contentX) % MENU_CARD_STRIDE < cardSize + 2 * pad &&
                 menuTouchStartY >= cardY &&
-                menuTouchStartY < cardY + cardSize + (browsingSd ? 30 : board::amoled ? 50 : 0);
+                menuTouchStartY < (board::amoled ? board::UI_HEIGHT : cardY + cardSize + (browsingSd ? 30 : 0));
             if (browsingSd) handleSdBrowserTap(menuTouchStartX, menuTouchStartY, index, cardHit);
             else if (cardHit && index < radioStationCount) selectRadio(index);
         }
@@ -7304,7 +7799,6 @@ void submitSdJob(SdMedia::Job job) {
     SdMedia::submit(job);
 }
 
-#ifndef H705_USB
 void initSdCard() {
     sdGeneration = esp_random();
     sdWorkerReady = SdMedia::begin(board::PIN_SD_CS, board::PIN_SD_CLK, board::PIN_SD_MISO, board::PIN_SD_MOSI);
@@ -7316,7 +7810,6 @@ void initSdCard() {
     cardState = CardState::Probing;
     submitSdJob(SdMedia::Job::Probe);
 }
-#endif
 
 void sdEvent(const char* text) {
     sdLastEvent = text;
@@ -7348,8 +7841,7 @@ void removeSdMedia(bool eject) {
     ++sdContentsVersion;
     cancelSdNavigation();
     if (sdPlaybackActive) {
-        requestPlayerStop();
-        completePlayerStop();
+        stopPlayback();
     }
     sdPlaybackName[0] = sdPlaybackPath[0] = 0;
     sdArtwork.reset();
@@ -7912,15 +8404,14 @@ void setup() {
     esp_sntp_set_time_sync_notification_cb(onNtpSync);
 
 #ifdef H705_USB
-    cardState = CardState::Absent;
-    sdLastEvent = "USB test - SD disabled";
+    drawBootSplash("Preparing SD card");
     setRadioStatus(audioUnavailable, false);
-    recordSerialDiagnostic("[H705] USB test - I2S and SD disabled");
+    recordSerialDiagnostic("[H705] SD on SPI3, I2S disabled");
 #else
     drawBootSplash("Preparing audio and SD card");
     initAudio();
-    initSdCard();
 #endif
+    initSdCard();
 
     if (wifiCredentialsConfigured) {
         drawBootSplash(wifiStartFailed ? "Wi-Fi start failed, will retry" :
@@ -8179,12 +8670,11 @@ const DiagnosticsRows* collectDiagnosticsRows(uint32_t now, bool installing) {
 
     const auto& audio = playbackState;
     const bool playing = radioIsPlaying();
-    const unsigned volume = audio.volumeSteps ? audio.volume * 100u / audio.volumeSteps : 0;
     row(Source, "Source       %-24s Playback    %s",
         sdPlaybackActive ? "SD card" : "Web radio",
         sdPaused ? "Paused" : playing ? "Playing" : radioStatus);
-    row(Station, "%-12s %-24.24s Volume      %u%%%s", sdPlaybackActive ? "File" : "Station",
-        sdPlaybackActive ? sdPlaybackName : mainStationName(), volume,
+    row(Station, "%-12s %-24.24s%s", sdPlaybackActive ? "File" : "Station",
+        sdPlaybackActive ? sdPlaybackName : mainStationName(),
         audio.muted ? " (muted)" : "");
     row(Track, "Track        %s%s%s", trackArtist, trackArtist[0] && trackTitle[0] ? " - " : "",
         trackTitle[0] ? trackTitle : trackArtist[0] ? "" : "--");
@@ -8401,6 +8891,118 @@ void sendDashboardJson(JsonDocument& d) {
     radioWebServer.setContentLength(length);
     radioWebServer.send(200, "application/json", "");
     radioWebServer.sendContent(body.get(), length);
+}
+
+// Two short snapshots requested by the browser. Never wait for the interval
+// in the HTTP handler or keep task handles/name pointers between snapshots.
+static uint32_t taskSampleStarted = 0;
+// All instrumentation and both snapshot requests run on loopTask.
+struct LoopTiming {
+    const char* name;
+    uint32_t calls, totalUs, maxUs;
+    LoopTiming* next;
+};
+static LoopTiming* loopTimings = nullptr;
+
+template<class Action>
+static inline void profileCall(const char* name, Action action) {
+    const uint32_t sample = taskSampleStarted;
+    if (!sample) return action();
+    // Each lambda has its own type and therefore its own persistent counter.
+    static LoopTiming timing{};
+    if (!timing.name) {
+        timing.name = name;
+        timing.next = loopTimings;
+        loopTimings = &timing;
+    }
+    const uint32_t start = micros();
+    action();
+    const uint32_t elapsed = micros() - start;
+    if (sample != taskSampleStarted) return; // Exclude the snapshot requests.
+    ++timing.calls;
+    timing.totalUs += elapsed;
+    if (elapsed > timing.maxUs) timing.maxUs = elapsed;
+}
+static bool taskSampleIdle() {
+    return !playbackState.running && !sdPlaybackActive && !sdPaused &&
+        !radioStartup.request && (radioPlaybackStopped || requestedStationIndex >= radioStationCount) &&
+        !sdUpload.id && getFirmwareUpdateSnapshot().state != FirmwareUpdateState::Installing &&
+        (diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS);
+}
+
+void sampleIdleTasks() {
+    radioWebServer.sendHeader("Cache-Control", "no-store");
+    if (!(diagnosticsOutputs.load(std::memory_order_relaxed) & WEB_DIAGNOSTICS))
+        return sendJsonError(403, "Web diagnostics are disabled");
+#if CONFIG_FREERTOS_USE_TRACE_FACILITY && CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER && !CONFIG_FREERTOS_SMP
+    if (!taskSampleIdle()) return sendJsonError(409, "Stop playback and transfers before measuring");
+    const uint32_t now = millis();
+    const uint32_t token = strtoul(radioWebServer.arg("sample").c_str(), nullptr, 10);
+    if (token && (token != taskSampleStarted || now - token > 15000))
+        return sendJsonError(409, "Sample interrupted or expired. Try again.");
+    if (taskSampleStarted && now - taskSampleStarted < 4500)
+        return sendJsonError(409, "Measurement already in progress");
+    constexpr unsigned capacity = 64;
+    struct Counter { UBaseType_t id; configRUN_TIME_COUNTER_TYPE ticks; };
+    static Counter baseline[capacity];
+    static unsigned count;
+    static int64_t startedUs;
+    if (ESP.getFreePsram() < 256 * 1024)
+        return sendJsonError(503, "Insufficient diagnostics memory");
+    std::unique_ptr<TaskStatus_t, decltype(&free)> tasks(
+        static_cast<TaskStatus_t*>(ps_calloc(capacity, sizeof(TaskStatus_t))), &free);
+    if (!tasks) return sendJsonError(503, "Insufficient diagnostics memory");
+    const unsigned n = uxTaskGetSystemState(tasks.get(), capacity, nullptr);
+    const int64_t us = esp_timer_get_time();
+    if (!n) return sendJsonError(503, "Task snapshot unavailable");
+    DashboardAllocator allocator;
+    JsonDocument d(&allocator);
+    if (!token) {
+        count = n;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& t = tasks.get()[i];
+            baseline[i] = {t.xTaskNumber, t.ulRunTimeCounter};
+        }
+        startedUs = us;
+        for (auto* t = loopTimings; t; t = t->next)
+            t->calls = t->totalUs = t->maxUs = 0;
+        taskSampleStarted = now ? now : 1;
+        d["sample"] = taskSampleStarted;
+    } else {
+        taskSampleStarted = 0;
+        d["elapsedUs"] = us - startedUs;
+        auto rows = d["tasks"].to<JsonArray>();
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& t = tasks.get()[i];
+            for (unsigned j = 0; j < count; ++j) {
+                if (baseline[j].id != t.xTaskNumber) continue;
+                auto row = rows.add<JsonArray>();
+                row.add(String(t.pcTaskName));
+#if CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID
+                row.add(t.xCoreID == 0 || t.xCoreID == 1 ? int(t.xCoreID) : -1);
+#else
+                row.add(-1);
+#endif
+                row.add(static_cast<configRUN_TIME_COUNTER_TYPE>(t.ulRunTimeCounter - baseline[j].ticks));
+                break;
+            }
+        }
+        d["omitted"] = count + n - 2 * rows.size();
+        d["board"] = board::amoled ? "H705 AMOLED" : "T-Display S3 LCD";
+        auto timings = d["loop"].to<JsonArray>();
+        for (auto* t = loopTimings; t; t = t->next) {
+            if (!t->calls) continue;
+            auto row = timings.add<JsonArray>();
+            row.add(t->name);
+            row.add(t->calls);
+            row.add(t->totalUs);
+            row.add(t->maxUs);
+        }
+    }
+    sendDashboardJson(d);
+#else
+    sendJsonError(501, "Task counters unavailable in this build");
+#endif
 }
 
 void sendDashboardHistory() {
@@ -8719,20 +9321,50 @@ void updateSerialDashboard(uint32_t now, bool installing = false) {
     if (visible) memcpy(previous, rows, sizeof(previous));
 }
 
+#ifdef H705_USB
+// Only lengthen the final yield when the H705 has no latency-sensitive work.
+static uint32_t h705LoopDelayMs() {
+    if (playbackState.running || sdPlaybackActive || sdPaused || radioStartup.request ||
+        (!radioPlaybackStopped && requestedStationIndex < radioStationCount) ||
+        radioPlaybackScreenPending || !wifiConnected || wifiDnsActive ||
+        stationImportPending || radioIconUploadStarted || sdUpload.id ||
+        sdJobPending || sdSuspect || sdIndexing || sdRootPending || !sdMusicSearch.empty() ||
+        (currentScreen == SCREEN_SD_BROWSER && sdBrowserLoading) ||
+        touchGate.down || settingsTap.down || volumeDragging || menuTouchActive ||
+        menuMotionActive || menuIgnoreTouchUntilRelease) return 1;
+    for (const auto& page : webPages)
+        if (page.path[0] && !page.ready && !page.error) return 1;
+
+    const uint32_t now = millis();
+    if (now - lastHomeToggle < 200) return 1;
+    const uint32_t elapsed = now - lastTouchCheck;
+    const uint32_t interval = touchScanIntervalMs();
+    if (elapsed >= interval) return 1;
+    return std::min<uint32_t>(5, interval - elapsed);
+}
+#endif
+
+#define PROFILE_CALL(expr) profileCall(#expr, [&] { expr; })
 void loop() {
 #ifdef H705_USB
-    display.present();
+    PROFILE_CALL(display.present());
     // The serial dashboard can be disabled on a newly provisioned device.
     static uint32_t lastUsbReport = 0;
     if (millis() - lastUsbReport >= 5000 && Serial.availableForWrite() >= 100) {
         lastUsbReport = millis();
-        Serial.printf("[H705 USB] touch=%d AP=%d connected=%d audio=%d SD=%d uptime=%lu\n",
+        const IPAddress local = WiFi.localIP();
+        Serial.printf("[H705 USB] touch=%d AP=%d connected=%d audio=%d SD=%s uptime=%lu ip=%u.%u.%u.%u\n",
                       touchInitialized, wifiDnsActive, wifiConnected, audioInitialized,
-                      sdWorkerReady, static_cast<unsigned long>(lastUsbReport / 1000));
+                      sdStateName(), static_cast<unsigned long>(lastUsbReport / 1000),
+                      local[0], local[1], local[2], local[3]);
         if (Serial.availableForWrite() >= 110)
             Serial.printf("[H705 input] home=%u blocked=%u toggles=%u points=%u screen=%d scroll=%d\n",
                           touchGate.homeSamples, touchGate.blocked, touchGate.toggles,
                           touchGate.contacts, int(currentScreen), int(menuScrollPositionPx));
+        if (Serial.availableForWrite() >= 84)
+            Serial.printf("[H705 touch] presses=%u x=%d y=%d invalid=%u down=%d\n",
+                          touchGate.presses, touchGate.lastX, touchGate.lastY,
+                          touchGate.invalid, touchGate.down);
     }
 #endif
     // Cancel background retries without waiting for the one-second Wi-Fi poll.
@@ -8743,8 +9375,10 @@ void loop() {
         delay(1);
         return;
     }
-    playbackState = audioPlaybackState();
+    PROFILE_CALL(playbackState = audioPlaybackState());
     static bool firmwareModalVisible = false;
+    if (taskSampleStarted && (now - taskSampleStarted > 15000 || !taskSampleIdle()))
+        taskSampleStarted = 0;
     static uint8_t lastFirmwareProgress = 101;
     const FirmwareUpdateSnapshot update = getFirmwareUpdateSnapshot();
     if (update.state == FirmwareUpdateState::Installing) {
@@ -8774,30 +9408,29 @@ void loop() {
         drawTopBar();
     }
 
-    updateSdMedia(now);
+    PROFILE_CALL(updateSdMedia(now));
     // Touch: cycle through the available screens
-    updateTouch();
+    PROFILE_CALL(updateTouch());
     if (maintenanceRestartAt) return;
-    updateMenuMotion(now);
+    PROFILE_CALL(updateMenuMotion(now));
 
     // WiFi management
-    updateWiFi();
-    updateRadio();
-    if (!sdSuspect) updateSdNavigation(now);
-    updateStationImport();
-    updateSdBrowser(now);
-    if (sdCardReady && !sdSuspect) updateWebPages(now);
-    expireSdUpload(now);
-    updateAudioBufferBar(millis());
-    updateSdProgress();
-    updateMainTextMarquees(now);
-    updateTransportPlayButton();
+    PROFILE_CALL(updateWiFi());
+    PROFILE_CALL(updateRadio());
+    if (!sdSuspect) PROFILE_CALL(updateSdNavigation(now));
+    PROFILE_CALL(updateStationImport());
+    PROFILE_CALL(updateSdBrowser(now));
+    if (sdCardReady && !sdSuspect) PROFILE_CALL(updateWebPages(now));
+    PROFILE_CALL(expireSdUpload(now));
+    PROFILE_CALL(updateAudioBufferBar(millis()));
+    PROFILE_CALL(updateSdProgress());
+    PROFILE_CALL(updateMainTextMarquees(now));
+    PROFILE_CALL(updateTransportIcons());
     if (wifiDnsActive) {
-        wifiDnsServer.processNextRequest();
+        PROFILE_CALL(wifiDnsServer.processNextRequest());
     }
-    radioWebServer.service();
-    completePlayerStop();
-    refreshFirmwareUpdateDisplay();
+    PROFILE_CALL(radioWebServer.service());
+    PROFILE_CALL(refreshFirmwareUpdateDisplay());
     if (deviceHostnameRestartAt &&
         static_cast<int32_t>(millis() - deviceHostnameRestartAt) >= 0) {
         recordSerialDiagnostic("[WiFi] Rebooting to apply the new hostname");
@@ -8808,7 +9441,7 @@ void loop() {
     // Display the local clock; synchronization runs independently.
     if (now - lastClockDraw >= 1000) {
         lastClockDraw = now;
-        drawClock();
+        PROFILE_CALL(drawClock());
         static uint32_t deferredAt = 0;
         if (!deferBackgroundWork() && (firmwareInitialCheckPending ||
              now - lastFirmwareUpdateCheck >= FIRMWARE_UPDATE_INTERVAL_MS) &&
@@ -8823,8 +9456,13 @@ void loop() {
         }
     }
 
-    sampleDashboardHistory(millis());
-    updateSerialDashboard(millis());
+    PROFILE_CALL(sampleDashboardHistory(millis()));
+    PROFILE_CALL(updateSerialDashboard(millis()));
 
+#ifdef H705_USB
+    delay(h705LoopDelayMs());
+#else
     delay(1);
+#endif
 }
+#undef PROFILE_CALL

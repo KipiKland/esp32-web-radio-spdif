@@ -12,13 +12,15 @@
 :root{--green:#67dfb2;--amber:#ffbd6a;--red:#ff6579;--blue:#77c5ff;--violet:#bc9fff;--soft:#a3aab2;--bg:#191c1f;font-variant-numeric:tabular-nums}
 body{max-width:1232px;margin:auto;padding:24px clamp(14px,3vw,34px) 64px}
 .page-header{padding-bottom:20px;border-bottom:1px solid #ffffff16;margin-bottom:26px}
-a{color:var(--coral)}
+a{color:var(--accent)}
 h2,h3,p,dl,dd{margin:0}
 h2{font-size:clamp(1.6rem,4vw,2.1rem);line-height:1.15;letter-spacing:-.04em}
 h3,summary{font-weight:650;font-size:1rem;letter-spacing:-.015em}
 button,select{font:inherit;color:inherit;border:1px solid var(--line);background:var(--surface);border-radius:10px;min-height:38px;padding:8px 13px;font-size:.83rem;font-weight:600;cursor:pointer;touch-action:manipulation}
-button:hover,select:hover{border-color:var(--soft)}
-button:focus-visible,select:focus-visible,canvas:focus-visible,summary:focus-visible{outline:2px solid var(--coral);outline-offset:3px}
+.actions button{border-color:var(--accent);color:var(--accent)}
+.actions button:hover:not(:disabled),#pause{background:var(--accent);color:var(--dark-ink)}
+select:hover{border-color:var(--accent)}
+button:focus-visible,select:focus-visible,canvas:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 button:disabled{opacity:.45;cursor:default}
 svg{display:block}
 button svg{width:16px;height:16px;display:inline-block;vertical-align:-3px;margin-right:7px}
@@ -42,18 +44,18 @@ article h3 svg{color:var(--soft);width:18px;height:18px}
 .label,.chip,.tag,.section{font-size:.7rem;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--soft)}
 .chip,.tag{font-size:.67rem;border-radius:6px;padding:5px 8px;background:#ffffff0c;letter-spacing:.05em;color:#dae0e5}
 .tag{background:#67dfb214;color:var(--green)}
-#playback{background:radial-gradient(ellipse at top left,#ff8c8111,transparent 75%),var(--bg);display:flex;flex-direction:column;justify-content:space-between;gap:14px}
+#playback{background:radial-gradient(ellipse at top left,#52bac511,transparent 75%),var(--bg);display:flex;flex-direction:column;justify-content:space-between;gap:14px}
 #track{display:flex;gap:16px;align-items:center}
-#cover{position:relative;width:clamp(76px,8vw,104px);aspect-ratio:1;flex:none;border-radius:13px;overflow:hidden;background:linear-gradient(145deg,#fd5368,#ffb294);display:grid;place-items:center}
-#cover:before{content:"";width:82%;height:82%;border-radius:50%;background:radial-gradient(circle,#242424 0 4%,#ff9b83 5% 21%,transparent 22%),repeating-radial-gradient(#262329 0 2px,#3b3539 2px 3px);box-shadow:1px 4px 8px #522a3870}
+#cover{position:relative;width:clamp(76px,8vw,104px);aspect-ratio:1;flex:none;border-radius:13px;overflow:hidden;background:linear-gradient(145deg,var(--accent),#97e2e8);display:grid;place-items:center}
+#cover:before{content:"";width:82%;height:82%;border-radius:50%;background:radial-gradient(circle,#242424 0 4%,var(--accent) 5% 21%,transparent 22%),repeating-radial-gradient(#262329 0 2px,#3b3539 2px 3px);box-shadow:1px 4px 8px #103e4670}
 #cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:var(--surface)}
 #track>div+div{min-width:0}
 #title{font-weight:700;font-size:1.16rem;letter-spacing:-.024em;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere}
 #artist,#album{font-size:.83rem;color:var(--muted);margin-top:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #album{color:var(--soft);font-size:.77rem}
-.chip{text-transform:none}.chips{gap:6px}.chip:first-child{color:var(--coral);background:#ff939012}
+.chip{text-transform:none}.chips{gap:6px}.chip:first-child{color:var(--accent);background:#52bac512}
 .progress{height:6px;background:#393e44;border-radius:20px;overflow:hidden;margin:7px 0}
-.progress i{display:block;width:0;height:100%;border-radius:20px;background:var(--tint,var(--coral));transition:width .55s}
+.progress i{display:block;width:0;height:100%;border-radius:20px;background:var(--tint,var(--accent));transition:width .55s}
 .dials{display:flex;justify-content:space-evenly;align-items:center;gap:10px;margin:13px 0}
 .dial{position:relative;max-width:122px;width:100%;color:var(--tint)}
 .dial svg{width:100%;transform:rotate(-90deg);overflow:visible}
@@ -70,7 +72,7 @@ article h3 svg{color:var(--soft);width:18px;height:18px}
 .section{margin:30px 0 0}
 .range{gap:3px;border-radius:12px;background:var(--bg);padding:4px}
 .range button{border:0;background:transparent;color:var(--soft);padding:5px 13px;min-height:32px}
-.range button[aria-pressed=true]{background:#414348;color:var(--ink);box-shadow:0 1px 4px #0002}
+.range button[aria-pressed=true]{background:var(--accent);color:var(--dark-ink);box-shadow:0 1px 4px #0002}
 .chart{position:relative}
 .key{gap:6px 16px;margin:10px 0 6px}
 .key button{border:none;min-height:32px;display:flex;align-items:center;gap:6px;padding:0;background:none;font-weight:500;color:var(--muted)}
@@ -118,9 +120,11 @@ footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
 </head>
 <body>
 <header class="page-header"><h1>ESP32 Web Radio</h1>
-<nav class="page-tabs" aria-label="Main navigation">
+<time class="radio-clock" title="Radio local time"><span>--.--.----</span><strong>--:--:--</strong></time>
+  <nav class="page-tabs" aria-label="Main navigation">
 <a href="/">Radio</a><a href="/sd">SD Card</a><a href="/settings">Settings</a><a aria-current="page" href="/diagnostics">Diagnostics</a>
 </nav></header>
+<script>/* shared-clock */</script>
 <main>
 <div class="head"><div><h2>System diagnostics</h2><p class="subtitle" id="meta">ESP32-S3</p></div>
 <div class="actions"><span class="status" id="live" role="status">Connecting</span>
@@ -139,6 +143,13 @@ footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
 </section>
 <div class="head" id="history"><h3>Performance history</h3><div class="range" aria-label="History window"><button data-min="1">1 min</button><button data-min="5">5 min</button><button data-min="15">15 min</button></div></div>
 <div class="charts" id="charts"></div>
+<details><summary>CPU by task · idle only</summary>
+<p class="hint">Stop playback first. Use Pause above to compare with live monitoring off. Each percentage is relative to one core. IDLE rows show spare time. Affinity shows where a task can run. Interrupts are not listed separately.</p>
+<button id="measureTasks">Measure for 5 seconds</button>
+<p id="taskStatus" role="status"></p>
+<pre id="taskResults" style="overflow:auto"></pre>
+<p class="hint">Check that the physical display shows the menu or player. Loop timings include waits and preemption, so they are not CPU percentages. The final delay is excluded. Display calls include checks that skip a refresh.</p>
+<pre id="loopResults" style="overflow:auto"></pre></details>
 <div class="section">Device resources</div>
 <section class="resources">
 <article><h3>Memory</h3><div id="ramMeters"></div><dl id="ramInfo"></dl>
@@ -162,7 +173,7 @@ footer{margin-top:20px;color:var(--soft);font-size:.76rem;line-height:1.6}
 <script>
 "use strict";
 const $=id=>document.getElementById(id);
-const colors={green:"#67dfb2",amber:"#ffbd6a",red:"#ff6579",blue:"#77c5ff",violet:"#bc9fff",coral:"#ff9390",soft:"#a3aab2"};
+const colors={green:"#67dfb2",amber:"#ffbd6a",red:"#ff6579",blue:"#77c5ff",violet:"#bc9fff",accent:getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(),soft:"#a3aab2"};
 const finite=Number.isFinite, dash="—";
 const show=(id,text)=>{$(id).textContent=text??dash};
 function element(tag,text,cls){
@@ -220,7 +231,7 @@ function meter(container,label,tint){
   };
 }
 const ram=meter("ramMeters","Internal RAM",colors.violet),ps=meter("ramMeters","PSRAM",colors.blue),
-      flash=meter("flashMeters","Firmware slot",colors.coral),fs=meter("flashMeters","LittleFS",colors.amber);
+      flash=meter("flashMeters","Firmware slot",colors.accent),fs=meter("flashMeters","LittleFS",colors.amber);
 function list(id,data){
   $(id).replaceChildren(...Object.entries(data).map(([label,value])=>{
     const row=element("div",null,"row");
@@ -278,7 +289,7 @@ function playback(s){
   $("chips").replaceChildren(...badges.filter(Boolean).map(v=>element("span",v,"chip")));
   $("progress").parentElement.hidden=!s.sd;
   $("progress").style.width=(pct(s.elapsed,s.duration)||0)+"%";
-  show("elapsed",s.sd?clock(s.elapsed):s.muted?"Muted":"Volume "+s.volume+" / "+s.steps);
+  show("elapsed",s.sd?clock(s.elapsed):s.muted?"Muted":"");
   show("duration",s.sd?clock(s.duration||null):"S/PDIF optical");
   const color=s.level==="critical"?colors.red:s.level==="low"?colors.amber:active?colors.green:colors.soft;
   bufferDial(s.buffer,color);
@@ -301,13 +312,13 @@ function resources(s){
   const card=s.total>0;
   tag("cardState",s.card,s.card==="error"?colors.red:card?colors.green:colors.soft);
   $("sdUsage").hidden=!card;
-  sdDial(pct(s.used,s.total),colors.coral);
+  sdDial(pct(s.used,s.total),colors.accent);
   $("capacity").replaceChildren(element("div",cardSize(s.used)+" used"),element("div",cardSize(s.total-s.used)+" free"));
   list("cardInfo",{...(card?{"Capacity":cardSize(s.cardSize),"SPI bus":s.spi+" MHz","Indexed folders":s.folders+" / "+s.limit,"SD reads":fmt(s.readSpeed," KiB/s"),"Mean read time":finite(s.latency)&&s.latency<1?Math.round(s.latency*1000)+" \u00b5s":fmt(s.latency," ms"),"Peak read time":s.sd?fmt(s.peakReadUs/1000," ms"):dash,"Generation":s.generation}:{}),"Errors / mount attempts":s.errors+" / "+s.attempts,"Last event":s.cardEvent});
   const ok=s.i2s==="Ready";
   tag("i2s","I²S "+s.i2s,ok?colors.green:colors.red);
   show("input",s.sd?"SD":"Radio");$("signal").classList.toggle("off",!s.playing||!ok);
-  list("audioInfo",{"Volume":s.muted?"Muted":s.volume+" / "+s.steps,"Source":rate(s.rate)+(s.bits?" · "+s.bits+" bit":""),"S/PDIF output":ok?rate(s.output):dash,
+  list("audioInfo",{"Muted":s.muted?"Yes":"No","Source":rate(s.rate)+(s.bits?" · "+s.bits+" bit":""),"S/PDIF output":ok?rate(s.output):dash,
     "Master clock":!s.mclk?"Disabled":s.output&&ok?+(s.output*256/1e6).toFixed(6)+" MHz · 256 × Fs":dash,
     "Rate conversion":s.rate&&s.output&&ok?s.rate===s.output?"Same rate":"Different rates":dash,
     "Usable input":size(s.usable/1024),"Decoder threshold":size(s.block/1024),"Startup target":s.prefill?size(s.prefill/1024):dash,
@@ -464,7 +475,7 @@ function chart(title,lines){
 chart("Audio buffer",[series("buffer","Filled",colors.green),series("reserve","Reserve",colors.amber," s")]);
 chart("Processor load",[series("cpu0","Core 0",colors.blue),series("cpu1","Core 1",colors.violet)]);
 chart("Memory usage",[series("ramUsed","RAM",colors.violet),series("psUsed","PSRAM",colors.blue)]);
-chart("Audio throughput",[series("input","Input",colors.green," kbps"),series("consumption","Consumed",colors.coral," kbps")]);
+chart("Audio throughput",[series("input","Input",colors.green," kbps"),series("consumption","Consumed",colors.accent," kbps")]);
 chart("Output reserve",[series("pcmMs","Decoded PCM",colors.blue," ms"),series("dmaMs","DMA est.",colors.violet," ms")]);
 chart("Wi-Fi signal",[series("rssi","Signal",colors.green," dBm")]);
 function historyRows(){return samples.filter(s=>s.t>=previous.t-historyMinutes*60000);}
@@ -659,6 +670,38 @@ $("pause").onclick=()=>{
 document.addEventListener("visibilitychange",()=>document.hidden?suspend():poll());
 window.addEventListener("pagehide",suspend);
 window.addEventListener("pageshow",e=>{if(e.persisted)poll();});
+$("measureTasks").onclick=async()=>{
+  const button=$("measureTasks");
+  button.disabled=true;
+  show("taskResults","");
+  show("loopResults","");
+  show("taskStatus","Measuring…");
+  async function snapshot(query){
+    const response=await fetch("/api/diagnostics/tasks"+query,{method:"POST",cache:"no-store",signal:AbortSignal.timeout(6000)});
+    const data=await response.json();
+    if(!response.ok)throw new Error(data.error||"Measurement failed");
+    return data;
+  }
+  try{
+    const first=await snapshot("");
+    await new Promise(resolve=>setTimeout(resolve,5000));
+    const result=await snapshot("?sample="+first.sample);
+    const lines=result.tasks.sort((a,b)=>b[2]-a[2]).map(([name,core,time])=>
+      name.padEnd(20)+String(core<0?"Any":core).padEnd(10)+(100*time/result.elapsedUs).toFixed(2).padStart(6)+"%");
+    show("taskResults",["Task                Affinity     Time",...lines].join("\n"));
+    if(result.loop){
+      const timings=result.loop.sort((a,b)=>b[2]-a[2]).map(([expr,count,total,peak])=>{
+        const name=expr.split("(")[0].split(" = ").pop();
+        return name.padEnd(29)+(count*1e6/result.elapsedUs).toFixed(1).padStart(9)+
+          (total/1000).toFixed(2).padStart(11)+(total/count).toFixed(2).padStart(10)+
+          String(peak).padStart(10)+(100*total/result.elapsedUs).toFixed(2).padStart(9)+"%";
+      });
+      show("loopResults",[result.board+" · loopTask","Function                       Calls/s   Total ms   Mean µs    Max µs   Elapsed",...timings].join("\n"));
+    }
+    show("taskStatus",(result.elapsedUs/1e6).toFixed(2)+" s · "+lines.length+" tasks · "+result.omitted+" started or ended during measurement");
+  }catch(error){show("taskStatus",error.message);}
+  finally{button.disabled=false;}
+};
 refreshCharts();renderLog();poll();
 </script>
 </body></html>

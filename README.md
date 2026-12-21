@@ -26,7 +26,7 @@ Open the radio's IP address in a browser. The **Radio**, **SD Card**, and **Sett
 - **SD Card:** browse folders, check free space, and play supported audio files. Use Previous and Next within the playing track's folder or seek with the timeline when the track supports it. The player shows sample rate and bit depth for FLAC and ALAC, plus artist, album, and cover art when available.
 - **Station editor:** manage up to 64 stations; add, edit, remove, reorder, and upload station artwork. Export or restore station names, stream URLs, and per-station volume as a JSON file; artwork is not included.
 - **Artwork:** upload JPEG or PNG files up to 256 KiB. Large images can be resized to fit 192 x 192 pixels, and saved artwork can be optimized in place.
-- **Device settings:** set the hostname advertised on the local network, up to three NTP servers, and a time zone. Time synchronization starts once the radio has joined the saved Wi-Fi network and received an IPv4 address. It pauses if the connection or address is lost and resumes on reconnection. The setup hotspot does not start NTP.
+- **Device settings:** set the hostname advertised on the local network, one NTP server, and a time zone. Time synchronization starts once the radio has joined the saved Wi-Fi network and received an IPv4 address. It pauses if the connection or address is lost and resumes on reconnection. The setup hotspot does not start NTP. Choose **Test time sync** to query the entered server before saving. This test does not set the clock or change the saved server. Older settings keep the first valid server.
 - **Wi-Fi provisioning:** on first boot, scan nearby networks and connect through the radio's setup access point. Hidden network names can be entered manually.
 - **Diagnostics:** enable **Web diagnostics** in Settings to open the graphical **Diagnostics** tab at `/diagnostics`. The web and USB serial switches are independent and saved across restarts. Both are available during Wi-Fi setup and default to off once setup completes.
 - **Network & clock** shows the reset reason, Wi-Fi channel, modem sleep verification, firmware connection attempts and disconnect events since boot. Disconnects include failed associations. The HTTP timing maxima separate time spent serving clients from time spent between service calls. Large transfers can raise the first value. An idle socket is released only if another client is queued and the first has sent no data for at least 250 ms.
@@ -55,7 +55,7 @@ The bottom row stays available when the volume dialog is open. Press Home to bro
 
 ### Web diagnostics
 
-Under **Settings > Diagnostics**, enable **Web diagnostics** and select the **Diagnostics** tab. The page works offline on the local network. Use the chart legends to hide individual lines and inspect points by touch, mouse or arrow keys. Pause freezes the dashboard without pausing playback. Export the selected 1, 5 or 15 minutes of measurements and the event log as separate CSV files.
+Under **Settings > Firmware updates & diagnostics**, enable **Web diagnostics** and select the **Diagnostics** tab. The page works offline on the local network. Use the chart legends to hide individual lines and inspect points by touch, mouse or arrow keys. Pause freezes the dashboard without pausing playback. Export the selected 1, 5 or 15 minutes of measurements and the event log as separate CSV files.
 
 ### Playback buffering
 
@@ -77,7 +77,7 @@ Run `python test/diagnostics_browser.py` with Chrome installed to check the page
 
 The PlatformIO monitor passes ANSI cursor commands through in raw mode. If you already have the monitor open, close it and reopen it in the VS Code integrated terminal so it picks up the project settings.
 
-Enable **Serial diagnostics** under **Settings > Diagnostics** and open the USB serial port at 115200 baud in an ANSI/VT100-compatible terminal. Use a window at least 80 columns wide and 37 rows tall. The SD rows report state, SPI speed, mount generation, space, indexed folders, errors, mount attempts and the last card event using cached data. The fixed dashboard updates playback, codec, bit depth, sample rate, MCLK, input buffer, and DMA recovery details in place. It shows the station for web radio and the file name and elapsed time for SD playback. Both modes show the Wi-Fi status and device IP. The NTP peer IP comes from the last successful time sync. ESP status, internal RAM, PSRAM, flash, filesystem, and NTP have dedicated rows. The last diagnostic event stays visible until another event replaces it. The M3U/XSPF section shows the latest resolved stream URL and its result, plus two earlier attempts. Long URLs are shortened. Firmware image size and filesystem usage are sampled while playback is idle.
+Enable **Serial diagnostics** under **Settings > Firmware updates & diagnostics** and open the USB serial port at 115200 baud in an ANSI/VT100-compatible terminal. Use a window at least 80 columns wide and 37 rows tall. The SD rows report state, SPI speed, mount generation, space, indexed folders, errors, mount attempts and the last card event using cached data. The fixed dashboard updates playback, codec, bit depth, sample rate, MCLK, input buffer, and DMA recovery details in place. It shows the station for web radio and the file name and elapsed time for SD playback. Both modes show the Wi-Fi status and device IP. The NTP peer IP comes from the last successful time sync. ESP status, internal RAM, PSRAM, flash, filesystem, and NTP have dedicated rows. The last diagnostic event stays visible until another event replaces it. The M3U/XSPF section shows the latest resolved stream URL and its result, plus two earlier attempts. Long URLs are shortened. Firmware image size and filesystem usage are sampled while playback is idle.
 
 ## Hardware
 
@@ -140,14 +140,14 @@ The project wiring uses GPIO 10 and GPIO 11 for I2S. Do not attach another perip
 
 Connect the SPI microSD module with a common ground and 3.3 V power. Use a module that accepts a 3.3 V supply and 3.3 V SPI signals.
 
-| SD module signal | T-Display-S3 pin |
-| --- | --- |
-| CS | P1-10 / GPIO 43 |
-| CLK / SCK | P1-9 / GPIO 44 |
-| MOSI / DI | P2-6 / GPIO 12 |
-| MISO / DO | P2-5 / GPIO 13 |
-| VCC | P2-12 / 3.3 V |
-| GND | P2-2 / common ground |
+| SD module signal | T-Display-S3 LCD | H705 AMOLED Touch 1.91" |
+| --- | --- | --- |
+| CS | P1-10 / GPIO 43 | P6-6 / GPIO 11 |
+| CLK / SCK | P1-9 / GPIO 44 | P6-9 / GPIO 14 |
+| MOSI / DI | P2-6 / GPIO 12 | P6-7 / GPIO 12 |
+| MISO / DO | P2-5 / GPIO 13 | P6-8 / GPIO 13 |
+| VCC | P2-12 / 3.3 V | P6-1 / 3.3 V |
+| GND | P2-2 / common ground | P6-11 / common ground |
 
 Format the card as FAT32. Insert it before or after boot. The radio detects the card and mounts it in the background. Open the radio's **SD card** page at `/sd` to browse folders, check capacity and free space, and play supported files: `.aac`, `.mp3`, `.ogg`, `.wav`, `.flac`, `.opus`, and `.m4a`, plus Apple Lossless tracks named `.alac` or `.caf`.
 
@@ -190,7 +190,14 @@ pio device monitor
 
 The project uses the custom dual-OTA/LittleFS layout in [`partitions.csv`](partitions.csv). Firmware dependencies and build settings are in [`platformio.ini`](platformio.ini).
 
-For an already-running radio, the latest stable public GitHub release is checked automatically. Releases must include an application image named `firmware.bin` for OTA. For a fresh installation, use `firmware.factory.bin` from the [latest release](https://github.com/KipiKland/esp32-web-radio-spdif/releases/latest) and follow that release's flashing instructions. Keep `FIRMWARE_VERSION` in [`src/main.cpp`](src/main.cpp) synchronized with the release tag.
+The radio checks the latest stable public GitHub release automatically. Keep `FIRMWARE_VERSION` in [`src/main.cpp`](src/main.cpp) synchronized with the release tag. Attach the application image for each supported board under its own OTA filename.
+
+| PlatformIO environment | Application image | GitHub release filename |
+| --- | --- | --- |
+| `lilygo-t-display-s3-touch` | `.pio/build/lilygo-t-display-s3-touch/firmware.bin` | `firmware.bin` |
+| `h705-usb` | `.pio/build/h705-usb/firmware.bin` | `firmware-h705-usb.bin` |
+
+The H705 USB build enables microSD storage and leaves audio disabled. It offers **Update now** only when a newer release includes its own image. **Cancel** returns to **Check for update**. For a fresh LCD installation, use `firmware.factory.bin` from the [latest release](https://github.com/KipiKland/esp32-web-radio-spdif/releases/latest) and follow that release's flashing instructions.
 
 ## Storage and notes
 

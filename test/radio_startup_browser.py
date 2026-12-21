@@ -38,6 +38,29 @@ try {
   check(command.action==="stop","cancel");
   applyPlayerState({...state,stopped:true,status:"Playback stopped",canStartPlayback:true});
   check(!stationList.querySelector(".selected"),"stop clears selection");
+  check(!document.querySelector("#currentArt img")&&document.querySelector("#codec").hidden,"stop clears art and codec");
+  check(!playButton.disabled&&stopButton.disabled,"immediate replay");
+  applyPlayerState({...state,canNavigate:true,canStop:true,muted:true});
+  check(muteButton.getAttribute("aria-pressed")==="true","mute");
+  nextButton.click();
+  check(command.action==="nextStation"&&command.stationId===1,"radio navigation");
+  const sd={...state,stationId:0,sdPlayback:true,playing:true,sdPlaybackId:42,
+    canNavigate:true,canStop:true,sdArtworkAvailable:true,sdArtworkVersion:2};
+  applyPlayerState(sd);
+  check(playButton.querySelector(".icon-pause")&&!playButton.disabled,"SD pause on radio tab");
+  playButton.click();
+  check(command.action==="pause","pause command");
+  applyPlayerState({...sd,sdPaused:true,playing:false});
+  check(playButton.querySelector(".icon-play")&&!playButton.disabled,"SD resume");
+  playButton.click();
+  check(command.action==="resume","resume command");
+  previousButton.click();
+  check(command.action==="previous"&&command.sdPlaybackId===42,"SD navigation");
+  view="sd";
+  applyPlayerState({...state,stationId:0,stopped:true,sdSelectionCleared:true,
+    canStartPlayback:true,canStop:false,canNavigate:false,deferArtwork:true});
+  check(playButton.disabled&&stopButton.disabled&&nextButton.disabled,"SD stop controls");
+  check(!document.querySelector("#currentArt img")&&document.querySelector("#currentArt").textContent==="♪","SD stop artwork");
   document.title="PASS";
 } catch(error) { document.title="FAIL "+error.message; }
 """

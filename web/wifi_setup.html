@@ -7,7 +7,7 @@
 <meta name="theme-color" content="#101820">
 <title>Wi-Fi setup - ESP32 Web Radio</title>
 <style>
-:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
+:root{--accent:#52bac5;accent-color:var(--accent);color-scheme:dark;font:16px system-ui,sans-serif;background:#101820;color:#edf2f7}
 *{box-sizing:border-box}
 body{width:100%;max-width:560px;min-height:100vh;margin:0 auto;padding:24px 16px calc(24px + env(safe-area-inset-bottom))}
 h1{margin:.5rem 0;font-size:clamp(1.6rem,6vw,2rem)}
@@ -18,12 +18,12 @@ p{color:#b9c5d0;line-height:1.5}
 label{font-weight:600}
 input,select,button{box-sizing:border-box;width:100%;min-height:48px;font:inherit;font-size:16px}
 input,select{padding:.75rem;border:1px solid #536576;border-radius:.55rem;background:#101820;color:#fff}
-button{padding:.75rem 1rem;border:0;border-radius:.55rem;background:#18a878;color:#fff;font-weight:700;cursor:pointer;touch-action:manipulation}
+button{padding:.75rem 1rem;border:0;border-radius:.55rem;background:var(--accent);color:#101820;font-weight:700;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.6}
 .hint{font-size:.9rem}
 #setupDiagnostics summary{cursor:pointer;font-weight:600}
 #setupMetrics{overflow:auto;max-width:100%;font-size:.8rem;line-height:1.5}
-#wifiStatus{min-height:2.8em;margin-top:1rem;color:#8ce0be;line-height:1.45}
+#wifiStatus{min-height:2.8em;margin-top:1rem;color:var(--accent);line-height:1.45}
 @media(min-width:600px){body{padding-top:48px}.card{padding:1.4rem}}
 </style>
 </head>

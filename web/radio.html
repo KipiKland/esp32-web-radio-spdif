@@ -16,40 +16,43 @@ p{color:var(--muted);line-height:1.5}
 .hostname-fields{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.7rem;align-items:end}
 .hostname-fields label,.time-fields label{display:block;margin-bottom:.4rem;font-weight:600}
 input,select{width:100%;min-width:0;min-height:48px;padding:.7rem;border:1px solid var(--line);border-radius:.5rem;background:var(--surface);color:#fff;font:inherit;font-size:16px}
-.time-fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.7rem}
-.time-fields .timezone-field{grid-column:1/-1}
+.time-fields{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:.7rem}
+.time-fields .timezone-field{grid-column:auto}
 section.station-row{display:grid;grid-template-columns:2rem minmax(9rem,1fr) minmax(14rem,2fr) minmax(10rem,1fr) auto;gap:.6rem;align-items:center;margin:.75rem 0;padding:.8rem;background:var(--panel);border-radius:.7rem}
 .station-number{color:var(--muted);font-weight:700;text-align:center}
 .station-order{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.4rem}
 .station-order button{min-height:36px;padding:.35rem .65rem}
 .drag-handle{display:inline-flex;align-items:center;padding:.35rem .65rem;min-height:36px;cursor:grab;touch-action:none;user-select:none}
-.station-row.drop-target{outline:2px solid var(--coral)}
+.station-row.drop-target{outline:2px solid var(--accent)}
 .station-row.dragging{opacity:.65}
 button.remove{background:#64353d;color:var(--ink)}
 button.secondary{background:var(--surface);color:var(--ink)}
-button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
-button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:999px;background:var(--gradient);color:var(--dark-ink);font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button{min-height:48px;padding:.7rem 1rem;border:0;border-radius:999px;background:var(--accent);color:var(--dark-ink);font:inherit;font-weight:700;cursor:pointer;touch-action:manipulation}
 button:disabled{opacity:.6}
 .remove{white-space:nowrap}
 .station-icon{display:flex;align-items:center;gap:.5rem;min-width:0}
 .station-icon img{flex:none;width:3rem;height:3rem;object-fit:contain;background:#fff;border-radius:.3rem}
-.station-icon input[type=file]{flex:1;width:0;min-width:0;padding:.4rem;font-size:16px}
+.icon-picker{position:relative;min-width:0;flex:1;text-align:center;border-radius:999px;background:var(--accent);color:var(--dark-ink);font-size:.85rem;font-weight:700;padding:.8rem .3rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.icon-picker:hover{filter:brightness(1.1)}
+.icon-picker:focus-within{outline:2px solid var(--accent);outline-offset:3px}
+.station-icon input[type=file]{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
 .actions{display:flex;gap:.7rem;flex-wrap:wrap;margin:1rem 0}
 #stationEditor{border:0;margin:0;padding:0;min-width:0}
-#status{min-height:1.5em;color:var(--coral)}
-#hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:var(--coral)}
+#status{min-height:1.5em;color:var(--accent)}
+#hostnameStatus,#diagnosticsStatus{min-height:1.5em;margin:.7rem 0 0;color:var(--accent)}
 .maintenance-actions{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.8rem}
-#maintenanceStatus{margin:.7rem 0 0;color:var(--coral)}
+#maintenanceStatus{margin:.7rem 0 0;color:var(--accent)}
 #maintenanceStatus:empty{display:none}
 .diagnostics-toggles{display:flex;flex-wrap:wrap;gap:.6rem 1.25rem}
 .diagnostics-toggles input{width:auto;min-height:0}
 #dashboardSettings{margin-top:1rem}
 #dashboardSettings select{margin-top:.35rem}
-#dashboardSettings a{color:var(--coral);font-weight:650}
-dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--coral);border-radius:1rem;background:var(--panel);color:var(--ink)}
+#diagnostics .diagnostics-toggles{margin-top:.9rem}
+dialog.update-modal{width:min(28rem,calc(100% - 2rem));padding:1.5rem;border:1px solid var(--accent);border-radius:1rem;background:var(--panel);color:var(--ink)}
 dialog.update-modal::backdrop{background:#000b}
 dialog.update-modal h2{margin-bottom:.75rem}
-dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
+dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--accent)}
 /* shared-tabs */
 @media(max-width:800px){
   body{padding:max(14px,env(safe-area-inset-top)) max(14px,env(safe-area-inset-right)) calc(20px + env(safe-area-inset-bottom)) max(14px,env(safe-area-inset-left))}
@@ -78,11 +81,13 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 <body>
 <header class="page-header">
   <h1>ESP32 Web Radio</h1>
+  <time class="radio-clock" title="Radio local time"><span>--.--.----</span><strong>--:--:--</strong></time>
   <nav class="page-tabs" aria-label="Main navigation">
     <a href="/">Radio</a><a href="/sd">SD Card</a><a href="/settings" aria-current="page">Settings</a>
     <a href="/diagnostics" id="diagnosticsTab" hidden>Diagnostics</a>
   </nav>
 </header>
+<script>/* shared-clock */</script>
 <p>Manage your radio stations and device name. Changes are saved on the radio.</p>
 <div class="panel">
   <h2>Device hostname</h2>
@@ -96,18 +101,11 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   </div>
   <div id="hostnameStatus" role="status" aria-live="polite"></div>
 </div>
-<div class="panel">
-  <h2>Firmware updates</h2>
-  <p>Updates are checked automatically every hour. Installing an update restarts the radio.</p>
-  <div class="actions">
-    <button id="checkUpdates" class="secondary" type="button">Check for updates</button>
-    <button id="installUpdate" type="button" hidden>Install update</button>
-  </div>
-  <p id="currentFirmware" role="status">Installed firmware: loading…</p>
-  <div id="updateStatus" role="status" aria-live="polite">Checking update status…</div>
-</div>
 <div class="panel" id="diagnostics">
-  <h2>Diagnostics</h2>
+  <h2>Firmware updates &amp; diagnostics</h2>
+  <p id="currentFirmware" role="status">Loading firmware information...</p>
+  <div id="updateStatus" role="status" aria-live="polite"></div>
+  <button id="installUpdate" type="button" hidden>Install update</button>
   <div class="diagnostics-toggles">
     <label><input id="webDiagnostics" type="checkbox" disabled> Web diagnostics</label>
     <label><input id="serialDiagnostics" type="checkbox" disabled> Serial diagnostics</label>
@@ -118,10 +116,10 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
       <label>History window<select id="historyWindow"><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option></select></label>
     </div>
     <p>These preferences apply to this browser. Monitoring slows down when the audio buffer runs low.</p>
-    <a href="/diagnostics">Open live dashboard &rarr;</a>
   </div>
   <div id="diagnosticsStatus" role="status" aria-live="polite"></div>
   <div class="maintenance-actions">
+    <button id="checkUpdates" type="button">Check GitHub for updates</button>
     <button type="button" data-maintenance="restart">Restart radio</button>
     <button type="button" data-maintenance="reset-wifi">Reset Wi-Fi</button>
     <button type="button" data-maintenance="reset-stations">Restore factory stations</button>
@@ -130,11 +128,9 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
 </div>
 <div class="panel">
   <h2>Time</h2>
-  <p>NTP servers are tried in order. Leave optional fields blank to skip them.</p>
+  <p>Test the server before saving. The test leaves the radio clock and saved settings unchanged.</p>
   <div class="time-fields">
-    <label>NTP server 1<input id="ntpServer1" class="ntp-server" maxlength="253" value="pool.ntp.org" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
-    <label>NTP server 2<input id="ntpServer2" class="ntp-server" maxlength="253" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
-    <label>NTP server 3<input id="ntpServer3" class="ntp-server" maxlength="253" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
+    <label>NTP server<input id="ntpServer1" class="ntp-server" maxlength="253" value="pool.ntp.org" autocapitalize="none" autocorrect="off" spellcheck="false"></label>
     <label class="timezone-field">Time zone
       <select id="timeZone" aria-describedby="timeZoneHint">
         <option value="CET-1CEST,M3.5.0,M10.5.0/3">UTC+01:00 / +02:00 | Central Europe (Zurich, Paris, Berlin) - default</option>
@@ -143,6 +139,7 @@ dialog.update-modal progress{width:100%;height:1.2rem;accent-color:var(--coral)}
   </div>
   <p id="timeZoneHint">Zones are sorted by their standard UTC offset. A second offset shows local time during daylight saving.</p>
   <div class="actions">
+    <button id="testTime" type="button" class="secondary">Test time sync</button>
     <button id="saveTime" type="button">Save time settings</button>
   </div>
   <div id="timeStatus" role="status" aria-live="polite"></div>
@@ -220,6 +217,34 @@ const maintenanceButtons=document.querySelectorAll("[data-maintenance]");
 const maintenanceStatus=document.querySelector("#maintenanceStatus");
 let maintenancePending=false;
 const timeStatus=document.querySelector("#timeStatus");
+const ntpField=document.querySelector("#ntpServer1");
+const testTime=document.querySelector("#testTime");
+testTime.onclick=async()=>{
+  const server=ntpField.value.trim();
+  if(!server){timeStatus.textContent="Enter an NTP server first.";ntpField.focus();return;}
+  const save=document.querySelector("#saveTime");
+  testTime.disabled=save.disabled=ntpField.disabled=true;
+  timeStatus.textContent="Testing "+server+"...";
+  try{
+    let id;
+    for(let i=0;i<=20;i++){
+      if(i)await new Promise(resolve=>setTimeout(resolve,1000));
+      const response=await fetch("/api/time/test"+(i?"?id="+id:""),{
+        method:i?"GET":"POST",cache:"no-store",signal:AbortSignal.timeout(5000),
+        headers:{"Content-Type":"application/json"},body:i?undefined:JSON.stringify({server})
+      });
+      const result=await response.json();
+      if(!response.ok||result.error)throw new Error(result.error||"Time sync test failed");
+      id=result.id;
+      if(!result.pending){
+        timeStatus.textContent=server+" replied at "+new Date(result.time*1000).toISOString()+". Settings unchanged.";
+        return;
+      }
+    }
+    throw new Error("No NTP reply within 20 seconds.");
+  }catch(error){timeStatus.textContent=server+" - "+error.message;}
+  finally{testTime.disabled=save.disabled=ntpField.disabled=false;}
+};
 const maintenancePrompts={
   restart:"Stop playback and restart the radio?",
   "reset-wifi":"Erase saved Wi-Fi credentials, stop playback and restart? Reconnect through the radio’s setup hotspot.",
@@ -283,7 +308,7 @@ function renderFirmwareUpdate(result){
   checkUpdatesButton.disabled=result.state==="checking"||result.state==="installing";
   installUpdateButton.hidden=!result.updateAvailable;
   installUpdateButton.disabled=result.state==="installing";
-  updateStatus.textContent=result.state==="available"
+  updateStatus.textContent=result.state==="available"&&!result.updateAvailable ? result.message : result.state==="available"
     ?`Version ${result.latestVersion}${latestDate?` (released ${latestDate})`:""} is available. Install it to flash and restart the radio.`
     :result.state==="upToDate"
       ?"Firmware is up to date."
@@ -486,7 +511,13 @@ function addRow(station={id:0,name:"",url:"",hasIcon:false}){
   file.type="file";
   file.accept="image/jpeg,image/png";
   file.setAttribute("aria-label","Choose JPEG or PNG icon");
-  icon.append(file);
+  const picker=document.createElement("label");
+  picker.className="icon-picker";
+  const caption=document.createElement("span");
+  caption.textContent="Choose icon";
+  file.onchange=()=>{caption.textContent=picker.title=file.files[0]?.name||"Choose icon";};
+  picker.append(caption,file);
+  icon.append(picker);
   row.append(icon);
   const remove=document.createElement("button");
   remove.className="remove";
@@ -600,7 +631,7 @@ async function loadTimeSettings(){
 }
 document.querySelector("#saveTime").onclick=async()=>{
   const button=document.querySelector("#saveTime");
-  button.disabled=true;
+  button.disabled=testTime.disabled=ntpField.disabled=true;
   timeStatus.textContent="Saving time settings…";
   try{
     const response=await fetch("/api/time",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({
@@ -609,11 +640,12 @@ document.querySelector("#saveTime").onclick=async()=>{
     })});
     const result=await response.json();
     if(!response.ok)throw new Error(result.error||"Could not save time settings");
+    window.dispatchEvent(new Event("radio-time-change"));
     timeStatus.textContent="Time settings saved. NTP synchronization will use them.";
   }catch(error){
     timeStatus.textContent=error.message;
   }finally{
-    button.disabled=false;
+    button.disabled=testTime.disabled=ntpField.disabled=false;
   }
 };
 document.querySelector("#saveHostname").onclick=async()=>{
@@ -991,6 +1023,7 @@ document.querySelector("#save").onclick=async()=>{
       if(!file)continue;
       await uploadStationIcon(row,await prepareStationIcon(file),file.name);
       input.value="";
+      input.onchange();
     }
     status.textContent="Saved.";
   }catch(error){
