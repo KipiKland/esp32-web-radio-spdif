@@ -64,6 +64,7 @@ the following dashboard readings at approximately 2.1-second intervals.
 | After optimization | 5 | 21.0% | 0.2% |
 | Follow-up | 12 | 18.4% | 0.25% |
 | Adaptive idle delay | 12 | 10.58% | 0.25% |
+| Adaptive delay and GPIO21 touch interrupt | 12 | 8.83% | 0.17% |
 
 The adaptive delay is specific to the H705. At rest the loop yields for
 up to 5 ms, capped by the next touch scan. Touch gestures, scrolling,
@@ -78,6 +79,14 @@ loop frequency from 895 to 256 calls/s. Twelve local GET requests to
 During separate five-second task profiles, time spent inside
 `display.present()` fell from 28.97% to 1.25% of elapsed time.
 Repeat these measurements with I2S enabled before comparing audio builds.
+
+The GPIO21 falling edge signals new CST816T data. The main loop reads I2C
+and tracks gestures at the original 10–15 ms intervals. A 60 ms idle poll
+checks for missed contacts. If a new contact arrives without an edge, normal
+polling resumes until a new contact signals an interrupt. The USB test
+recorded 160 edges and zero missed contacts reported by the fallback during
+scrolling, Home navigation and Restart/Cancel tests. The polling baseline
+is commit `ed45066`.
 
 ## microSD storage
 

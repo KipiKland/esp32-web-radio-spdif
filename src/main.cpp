@@ -6829,6 +6829,34 @@ void toggleScreen() {
 #ifdef H705_USB
 // Same 100 kHz transactions as the H705 calibration sketch.
 constexpr uint8_t h705Address = 0x15;
+// GPIO21 only signals new data. Keep Wire and gesture processing on loopTask.
+static portMUX_TYPE touchEdgeMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t touchEdges = 0;
+static uint32_t handledEdges = 0, touchReads = 0, missedEdges = 0;
+static bool touchPollOnly = false, retryTouchRead = false;
+static void ARDUINO_ISR_ATTR signalH705Touch() {
+    portENTER_CRITICAL_ISR(&touchEdgeMux);
+    ++touchEdges;
+    portEXIT_CRITICAL_ISR(&touchEdgeMux);
+}
+
+static uint32_t touchEdgeCount() {
+    portENTER_CRITICAL(&touchEdgeMux);
+    const uint32_t count = touchEdges;
+    portEXIT_CRITICAL(&touchEdgeMux);
+    return count;
+}
+
+static bool h705TrackContact() {
+    return touchGate.down || touchGate.idleNeeded || settingsTap.down ||
+           menuTouchActive || volumeDragging || menuIgnoreTouchUntilRelease || retryTouchRead;
+}
+
+static uint32_t h705ScanInterval() {
+    if (h705TrackContact()) return touchScanIntervalMs();
+    if (touchEdgeCount() != handledEdges) return 0;
+    return touchPollOnly ? touchScanIntervalMs() : 60;
+}
 bool readH705Registers(uint8_t reg, uint8_t* bytes, size_t count) {
     Wire.beginTransmission(h705Address);
     Wire.write(reg);
@@ -6867,6 +6895,7 @@ void initTouch() {
 #ifdef H705_USB
     Wire.begin(board::TOUCH_SDA, board::TOUCH_SCL, 100000);
     pinMode(board::TOUCH_IRQ, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(board::TOUCH_IRQ), signalH705Touch, FALLING);
     touchInitialized = startH705Touch();
     recordSerialDiagnostic(touchInitialized ? "[Touch] CST816T direct I2C ready" :
                                                "[Touch] Waiting for CST816T");
@@ -7217,7 +7246,11 @@ void updateTouch() {
 
     uint32_t now = millis();
 
+#ifdef H705_USB
+    const uint32_t scanMs = h705ScanInterval();
+#else
     const uint32_t scanMs = touchScanIntervalMs();
+#endif
     if (now - lastTouchCheck < scanMs) {
         return;
     }
@@ -7226,10 +7259,21 @@ void updateTouch() {
 
 #ifdef H705_USB
     TouchPoints points;
-    if (!readH705Touch(points)) {
+    const uint32_t edges = touchEdgeCount();
+    const bool signalled = edges != handledEdges;
+    handledEdges = edges;
+    const bool tracking = h705TrackContact();
+    ++touchReads;
+    retryTouchRead = !readH705Touch(points);
+    if (retryTouchRead) {
         ++touchGate.invalid;
         settingsTap.released = 0;
         return; // A missing sample is not a release.
+    }
+    // A new contact found by the safety poll means IRQ cannot be relied on.
+    if (!tracking && (homePending || points.hasPoints())) {
+        touchPollOnly = !signalled;
+        if (!signalled) ++missedEdges;
     }
 #else
     // Also triggers the Home callback.
@@ -9338,7 +9382,7 @@ static uint32_t h705LoopDelayMs() {
     const uint32_t now = millis();
     if (now - lastHomeToggle < 200) return 1;
     const uint32_t elapsed = now - lastTouchCheck;
-    const uint32_t interval = touchScanIntervalMs();
+    const uint32_t interval = h705ScanInterval();
     if (elapsed >= interval) return 1;
     return std::min<uint32_t>(5, interval - elapsed);
 }
@@ -9361,6 +9405,10 @@ void loop() {
             Serial.printf("[H705 input] home=%u blocked=%u toggles=%u points=%u screen=%d scroll=%d\n",
                           touchGate.homeSamples, touchGate.blocked, touchGate.toggles,
                           touchGate.contacts, int(currentScreen), int(menuScrollPositionPx));
+        if (Serial.availableForWrite() >= 84)
+            Serial.printf("[H705 IRQ] edges=%u reads=%u missed=%u polling=%d\n",
+                          unsigned(touchEdgeCount()),
+                          unsigned(touchReads), unsigned(missedEdges), touchPollOnly);
         if (Serial.availableForWrite() >= 84)
             Serial.printf("[H705 touch] presses=%u x=%d y=%d invalid=%u down=%d\n",
                           touchGate.presses, touchGate.lastX, touchGate.lastY,
